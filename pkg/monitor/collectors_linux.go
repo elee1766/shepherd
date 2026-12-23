@@ -219,9 +219,7 @@ func readProcMeminfo(path string) (totalBytes, availBytes uint64, err error) {
 	}
 	defer f.Close()
 
-	var memTotalKB, memAvailKB, memFreeKB, buffersKB, cachedKB uint64
-	var hasAvail bool
-
+	var memTotalKB, memAvailKB uint64
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
@@ -237,17 +235,7 @@ func readProcMeminfo(path string) (totalBytes, availBytes uint64, err error) {
 			memTotalKB = v
 		case "MemAvailable:":
 			memAvailKB = v
-			hasAvail = true
-		case "MemFree:":
-			memFreeKB = v
-		case "Buffers:":
-			buffersKB = v
-		case "Cached:":
-			cachedKB = v
 		}
-	}
-	if !hasAvail {
-		memAvailKB = memFreeKB + buffersKB + cachedKB
 	}
 	return memTotalKB * 1024, memAvailKB * 1024, nil
 }

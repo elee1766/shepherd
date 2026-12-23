@@ -66,9 +66,6 @@ type TSDB struct {
 	wg      sync.WaitGroup
 }
 
-// Collector is an alias for TSDB for callers referring to the metrics collector.
-type Collector = TSDB
-
 // NewTSDB creates a TSDB backed by telemetry.db.
 func NewTSDB(tel *store.TelemetryStore, cfg TSDBConfig) *TSDB {
 	if cfg.Retention10s <= 0 {
@@ -94,11 +91,6 @@ func NewTSDB(tel *store.TelemetryStore, cfg TSDBConfig) *TSDB {
 		rollupInterval: cfg.RollupInterval,
 		logger:         cfg.Logger,
 	}
-}
-
-// NewCollector creates a metrics Collector backed by telemetry.db.
-func NewCollector(tel *store.TelemetryStore, cfg TSDBConfig) *Collector {
-	return NewTSDB(tel, cfg)
 }
 
 // SampleSnapshot carries a single 10s telemetry tick across all Shepherd subsystems.
@@ -132,19 +124,6 @@ func (t *TSDB) Record(ctx context.Context, points []model.MetricPoint) error {
 		return nil
 	}
 	return t.store.InsertMetrics(ctx, Resolution10s, points)
-}
-
-// RecordSample persists a single 10s metric sample.
-func (t *TSDB) RecordSample(ctx context.Context, ts time.Time, series, label string, value float64) error {
-	if ts.IsZero() {
-		ts = time.Now().UTC()
-	}
-	return t.Record(ctx, []model.MetricPoint{{
-		Timestamp: ts.UTC(),
-		Series:    series,
-		Label:     label,
-		Value:     value,
-	}})
 }
 
 // RecordSnapshot converts a SampleSnapshot into 10s metric points and writes them atomically.

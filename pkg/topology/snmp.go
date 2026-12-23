@@ -23,10 +23,9 @@ const (
 	OIDDot1dBasePortTable   = "1.3.6.1.2.1.17.1.4.1"
 	OIDDot1dTpFdbTable      = "1.3.6.1.2.1.17.4.3.1"
 	OIDDot1qTpFdbTable      = "1.3.6.1.2.1.17.7.1.2.2.1"
-	OIDLLDPLocPortTable     = "1.0.8802.1.1.2.1.3.7.1"
-	OIDLLDPRemTable         = "1.0.8802.1.1.2.1.4.1.1"
+	OIDLLDPLocPortTable      = "1.0.8802.1.1.2.1.3.7.1"
+	OIDLLDPRemTable          = "1.0.8802.1.1.2.1.4.1.1"
 	OIDZyxelWLANStationTable = "1.3.6.1.4.1.890.1.15.3.5.1"
-	OIDZyxelWLANLegacyTable = "1.3.6.1.4.1.890.1.6.22"
 )
 
 // SNMPVar represents a single OID/Value binding returned from an SNMP walk.
@@ -190,14 +189,7 @@ func (w *GoSNMPWalker) Walk(ctx context.Context, node model.InfraNode, rootOID s
 
 	pdus, err := g.BulkWalkAll(rootOID)
 	if err != nil {
-		// Some older Zyxel firmwares fail on GETBULK for specific enterprise tables; retry with GETNEXT.
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		pdus, err = g.WalkAll(rootOID)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 
 	out := make([]SNMPVar, 0, len(pdus))
@@ -341,16 +333,10 @@ func PollInfraNode(ctx context.Context, walker SNMPWalker, node model.InfraNode)
 		res.LLDPNeighbors = parseLLDPRemTable(remVars, locPortNames, basePortToIf, res.Ports)
 	}
 
-	// 5. Zyxel AP Wireless Client MIBs (gracefully degrade if unsupported/empty).
-	kind := strings.ToLower(strings.TrimSpace(node.Kind))
-	if kind == "ap" || kind == "other" || kind == "" {
+	// 5. Zyxel NWA/WAX Enterprise WLAN Station Table (ZYXEL-ES-WIRELESS-MIB).
+	if strings.EqualFold(strings.TrimSpace(node.Kind), "ap") {
 		if wVars, err := walker.Walk(ctx, node, OIDZyxelWLANStationTable); err == nil && len(wVars) > 0 {
-			res.WiFiClients = append(res.WiFiClients, parseZyxelWLANTable(wVars, OIDZyxelWLANStationTable)...)
-		}
-		if len(res.WiFiClients) == 0 {
-			if legacyVars, err := walker.Walk(ctx, node, OIDZyxelWLANLegacyTable); err == nil && len(legacyVars) > 0 {
-				res.WiFiClients = append(res.WiFiClients, parseZyxelWLANTable(legacyVars, OIDZyxelWLANLegacyTable)...)
-			}
+			res.WiFiClients = parseZyxelWLANStationTable(wVars)
 		}
 	}
 
@@ -698,56 +684,56 @@ func decodeSNMPChassisOrPort(subtype int, val any, isChassis bool) (string, stri
 	return fmt.Sprint(val), ""
 }
 
-// parseZyxelWLANTable decodes associated Wi-Fi stations from Zyxel Enterprise MIBs:
-//   - ZYXEL-ES-WIRELESS-MIB (1.3.6.1.4.1.890.1.15.3.5.1[.1].<col>.<rowIdx...>)
-//   - Legacy Zyxel Wireless (1.3.6.1.4.1.890.1.6.22[.1[.1[.1]]].<col>.<rowIdx...>)
-//
-// It tolerates firmware differences in entry nesting and column ordering.
-func parseZyxelWLANTable(vars []SNMPVar, rootOID string) []WiFiClient {
-	type colVal struct {
-		col int
-		val any
-	}
-	rows := make(map[string][]colVal)
-	rowParts := make(map[string][]int)
+// parseZyxelWLANStationTable decodes associated wireless stations from
+// ZYXEL-ES-WIRELESS-MIB (1.3.6.1.4.1.890.1.15.3.5.1.1.<col>.<idx...>):
+//   - col 2: wlanStationMacAddress
+//   - col 3: wlanStationSsid
+//   - col 4: wlanStationSignalStrength (dBm; negative or positive magnitude)
+//   - col 5: wlanStationBand or radio channel
+func parseZyxelWLANStationTable(vars []SNMPVar) []WiFiClient {
+	rows := make(map[string]*WiFiClient)
 
 	for _, v := range vars {
-		parts, ok := splitPrefixParts(v.OID, rootOID)
-		if !ok || len(parts) < 2 {
+		parts, ok := splitPrefixParts(v.OID, OIDZyxelWLANStationTable)
+		if !ok || len(parts) < 3 || parts[0] != 1 {
 			continue
 		}
-
-		// Strip entry wrapper sub-identifiers (e.g. .1.<col>.<idx> or .1.1.1.<col>.<idx>).
-		if rootOID == OIDZyxelWLANStationTable {
-			// Standard: 1.3.6.1.4.1.890.1.15.3.5.1.1.<col>.<idx...>
-			if len(parts) >= 3 && parts[0] == 1 {
-				parts = parts[1:]
-			}
-		} else if rootOID == OIDZyxelWLANLegacyTable {
-			// Common legacy table paths: ...6.22.1.1.1.<col>.<idx...> or ...6.22.1.1.<col>.<idx...>
-			for len(parts) >= 3 && parts[0] == 1 {
-				// Stop stripping once remaining length is 2 (col + idx) or next part isn't 1.
-				if len(parts) == 3 && parts[1] > 1 {
-					parts = parts[1:]
-					break
-				}
-				if parts[1] == 1 && len(parts) >= 4 {
-					parts = parts[1:]
-					continue
-				}
-				parts = parts[1:]
-				break
-			}
+		col := parts[1]
+		idxKey := joinInts(parts[2:])
+		cli, exists := rows[idxKey]
+		if !exists {
+			cli = &WiFiClient{}
+			rows[idxKey] = cli
 		}
 
-		if len(parts) < 2 {
-			continue
+		switch col {
+		case 2: // MAC address
+			if mac := snmpValueToMAC(v.Value); mac != "" {
+				cli.MAC = mac
+			}
+		case 3: // SSID
+			if s := snmpValueToString(v.Value); s != "" {
+				cli.SSID = s
+			}
+		case 4: // RSSI (dBm)
+			if num, ok := snmpTryInt64(v.Value); ok {
+				if num < 0 && num >= -120 {
+					cli.RSSI = int(num)
+				} else if num > 0 && num <= 100 {
+					cli.RSSI = -int(num)
+				}
+			}
+		case 5: // Radio band or channel
+			if num, ok := snmpTryInt64(v.Value); ok {
+				if b := inferBandFromNumber(int(num)); b != "" {
+					cli.Band = b
+				}
+			} else if s := snmpValueToString(v.Value); s != "" {
+				if b := normalizeWiFiBand(s); b != "" {
+					cli.Band = b
+				}
+			}
 		}
-		col := parts[0]
-		idxParts := parts[1:]
-		idxKey := joinInts(idxParts)
-		rows[idxKey] = append(rows[idxKey], colVal{col: col, val: v.Value})
-		rowParts[idxKey] = idxParts
 	}
 
 	idxKeys := make([]string, 0, len(rows))
@@ -756,103 +742,18 @@ func parseZyxelWLANTable(vars []SNMPVar, rootOID string) []WiFiClient {
 	}
 	sort.Strings(idxKeys)
 
-	seen := make(map[string]struct{})
+	seen := make(map[string]struct{}, len(rows))
 	out := make([]WiFiClient, 0, len(rows))
-
 	for _, idxKey := range idxKeys {
-		cols := rows[idxKey]
-		sort.Slice(cols, func(i, j int) bool { return cols[i].col < cols[j].col })
-		colMap := make(map[int]any, len(cols))
-		for _, cv := range cols {
-			colMap[cv.col] = cv.val
-		}
-
-		var cli WiFiClient
-		macCol := 0
-
-		// 1. Extract MAC: check columns 2, 1, then any column holding a valid MAC, then OID suffix.
-		for _, c := range []int{2, 1} {
-			if val, ok := colMap[c]; ok {
-				if mac := snmpValueToMAC(val); mac != "" {
-					cli.MAC = mac
-					macCol = c
-					break
-				}
-			}
-		}
-		if cli.MAC == "" {
-			for _, cv := range cols {
-				if mac := snmpValueToMAC(cv.val); mac != "" {
-					cli.MAC = mac
-					macCol = cv.col
-					break
-				}
-			}
-		}
-		if cli.MAC == "" {
-			// Check if row index ends with 6 MAC octets.
-			ip := rowParts[idxKey]
-			if len(ip) >= 6 {
-				if mac, ok := partsToMAC(ip[len(ip)-6:]); ok {
-					cli.MAC = mac
-					macCol = 0
-				}
-			}
-		}
+		cli := rows[idxKey]
 		if cli.MAC == "" {
 			continue
 		}
-
-		// 2. Extract SSID from expected column immediately following MAC column first
-		// (so SSIDs like "HomeWiFi-5G" are never misclassified as a radio band).
-		ssidCol := macCol + 1
-		if val, ok := colMap[ssidCol]; ok {
-			if s := snmpValueToString(val); s != "" && snmpValueToMAC(val) != cli.MAC {
-				cli.SSID = s
-			}
-		}
-
-		// 3. Extract RSSI, Band, and fallback SSID from remaining columns.
-		for _, cv := range cols {
-			if cv.col == macCol || (cli.SSID != "" && cv.col == ssidCol) {
-				continue
-			}
-			if snmpValueToMAC(cv.val) == cli.MAC {
-				continue
-			}
-			// Check numeric values first (RSSI or channel/radio).
-			if num, isNum := snmpTryInt64(cv.val); isNum {
-				if num < 0 && num >= -120 {
-					cli.RSSI = int(num)
-					continue
-				}
-				if cv.col == macCol+2 && num > 0 && num <= 100 && cli.RSSI == 0 {
-					cli.RSSI = -int(num)
-					continue
-				}
-				if cv.col >= macCol+3 && cli.Band == "" {
-					if b := inferBandFromNumber(int(num)); b != "" {
-						cli.Band = b
-					}
-				}
-				continue
-			}
-
-			// String values: distinguish strict Band token vs SSID.
-			if s := snmpValueToString(cv.val); s != "" {
-				if b := normalizeWiFiBand(s); b != "" {
-					cli.Band = b
-				} else if cli.SSID == "" && cv.col > macCol {
-					cli.SSID = s
-				}
-			}
-		}
-
 		if _, dup := seen[cli.MAC]; dup {
 			continue
 		}
 		seen[cli.MAC] = struct{}{}
-		out = append(out, cli)
+		out = append(out, *cli)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].MAC < out[j].MAC })
 	return out

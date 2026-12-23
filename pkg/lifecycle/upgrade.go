@@ -333,30 +333,6 @@ func (m *UpgradeManager) ListenUDP(ctx context.Context, addr string) (net.Packet
 	return pc, nil
 }
 
-// RegisterListener tracks an externally created net.Listener so its FD is passed on upgrade.
-func (m *UpgradeManager) RegisterListener(network, requestedAddr string, ln net.Listener) error {
-	if ln == nil {
-		return errors.New("listener is nil")
-	}
-	if _, ok := ln.(filer); !ok {
-		return fmt.Errorf("listener %T does not support File()", ln)
-	}
-	m.recordSocket(network, requestedAddr, ln.Addr().String(), ln)
-	return nil
-}
-
-// RegisterPacketConn tracks an externally created net.PacketConn so its FD is passed on upgrade.
-func (m *UpgradeManager) RegisterPacketConn(network, requestedAddr string, pc net.PacketConn) error {
-	if pc == nil {
-		return errors.New("packet conn is nil")
-	}
-	if _, ok := pc.(filer); !ok {
-		return fmt.Errorf("packet conn %T does not support File()", pc)
-	}
-	m.recordSocket(network, requestedAddr, pc.LocalAddr().String(), pc)
-	return nil
-}
-
 func (m *UpgradeManager) recordSocket(network, requestedAddr, localAddr string, sock any) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -411,10 +387,9 @@ func isEquivalentHost(a, b string) bool {
 	return isWildcard(a) && isWildcard(b)
 }
 
-// MarkReady signals the parent process that this child has bound all listeners, passed its
-// readiness self-check, and is actively serving traffic. Any unclaimed inherited FDs are closed.
-func (m *UpgradeManager) MarkReady() error {
+func (m *UpgradeManager) takeReadyAndUnused() (*os.File, []*os.File) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	pipe := m.readyPipe
 	m.readyPipe = nil
 	var unused []*os.File
@@ -424,8 +399,13 @@ func (m *UpgradeManager) MarkReady() error {
 			unused = append(unused, entry.file)
 		}
 	}
-	m.mu.Unlock()
+	return pipe, unused
+}
 
+// MarkReady signals the parent process that this child has bound all listeners, passed its
+// readiness self-check, and is actively serving traffic. Any unclaimed inherited FDs are closed.
+func (m *UpgradeManager) MarkReady() error {
+	pipe, unused := m.takeReadyAndUnused()
 	for _, f := range unused {
 		_ = f.Close()
 	}
@@ -443,18 +423,7 @@ func (m *UpgradeManager) MarkReady() error {
 
 // Close releases any unclaimed inherited FDs or open readiness pipe.
 func (m *UpgradeManager) Close() {
-	m.mu.Lock()
-	pipe := m.readyPipe
-	m.readyPipe = nil
-	var unused []*os.File
-	for _, entry := range m.inheritedFDs {
-		if !entry.used && entry.file != nil {
-			entry.used = true
-			unused = append(unused, entry.file)
-		}
-	}
-	m.mu.Unlock()
-
+	pipe, unused := m.takeReadyAndUnused()
 	if pipe != nil {
 		_ = pipe.Close()
 	}
@@ -537,10 +506,12 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 			_ = f.Close()
 		}
 	}
+	defer func() {
+		closeDups()
+	}()
 	for i, s := range sockets {
 		f, err := dupSocketFile(s.sock)
 		if err != nil {
-			closeDups()
 			return fail(fmt.Errorf("dup listener %s://%s: %w", s.network, s.localAddr, err))
 		}
 		dupFiles = append(dupFiles, f)
@@ -556,26 +527,22 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 	payload := m.buildHandoffPayload()
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
-		closeDups()
 		return fail(fmt.Errorf("marshal handoff payload: %w", err))
 	}
 	fdsMetaJSON, err := json.Marshal(fdMetas)
 	if err != nil {
-		closeDups()
 		return fail(fmt.Errorf("marshal inherited fd metadata: %w", err))
 	}
 
 	// Create handoff and readiness pipes
 	handoffR, handoffW, err := os.Pipe()
 	if err != nil {
-		closeDups()
 		return fail(fmt.Errorf("create handoff pipe: %w", err))
 	}
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		_ = handoffR.Close()
 		_ = handoffW.Close()
-		closeDups()
 		return fail(fmt.Errorf("create ready pipe: %w", err))
 	}
 
@@ -595,7 +562,6 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 		_ = handoffW.Close()
 		_ = readyR.Close()
 		_ = readyW.Close()
-		closeDups()
 		return fail(fmt.Errorf("start child binary %q: %w", bin, err))
 	}
 
@@ -603,6 +569,7 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 	_ = handoffR.Close()
 	_ = readyW.Close()
 	closeDups()
+	dupFiles = nil
 
 	childPID := cmd.Process.Pid
 	m.mu.Lock()
@@ -653,13 +620,7 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 		}
 
 		// Child closed ready pipe or sent invalid response before READY.
-		_ = cmd.Process.Kill()
-		var exitErr error
-		select {
-		case exitErr = <-waitCh:
-		case <-time.After(2 * time.Second):
-		}
-		if exitErr != nil {
+		if exitErr := killAndReap(cmd, waitCh); exitErr != nil {
 			return fail(fmt.Errorf("child (pid %d) failed before READY: %v (pipe: %v)", childPID, exitErr, res.err))
 		}
 		return fail(fmt.Errorf("child (pid %d) sent invalid readiness response %q (err: %v)", childPID, strings.TrimSpace(res.line), res.err))
@@ -672,22 +633,24 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 		return fail(fmt.Errorf("child (pid %d) exited before sending READY: %w", childPID, exitErr))
 
 	case <-timer.C:
-		_ = cmd.Process.Kill()
 		_ = readyR.Close()
-		select {
-		case <-waitCh:
-		case <-time.After(2 * time.Second):
-		}
+		_ = killAndReap(cmd, waitCh)
 		return fail(fmt.Errorf("child (pid %d) timed out after %s waiting for READY", childPID, m.opts.ReadyTimeout))
 
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
 		_ = readyR.Close()
-		select {
-		case <-waitCh:
-		case <-time.After(2 * time.Second):
-		}
+		_ = killAndReap(cmd, waitCh)
 		return fail(fmt.Errorf("upgrade canceled before child (pid %d) became READY: %w", childPID, ctx.Err()))
+	}
+}
+
+func killAndReap(cmd *exec.Cmd, waitCh <-chan error) error {
+	_ = cmd.Process.Kill()
+	select {
+	case err := <-waitCh:
+		return err
+	case <-time.After(2 * time.Second):
+		return nil
 	}
 }
 

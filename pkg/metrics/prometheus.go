@@ -120,14 +120,10 @@ func PrometheusHandler(deps PrometheusDeps) http.Handler {
 
 					writeHeader(&buf, "shepherd_dns_upstream_healthy", "gauge", "DNS upstream health status (1=healthy, 0=unhealthy)")
 					for _, u := range ups {
-						val := 0.0
-						if u.Healthy {
-							val = 1.0
-						}
 						writeSample(&buf, "shepherd_dns_upstream_healthy", []promLabel{
 							{k: "upstream", v: u.Address},
 							{k: "protocol", v: u.Protocol},
-						}, val)
+						}, boolGauge(u.Healthy))
 					}
 
 					writeHeader(&buf, "shepherd_dns_upstream_latency_ms", "gauge", "DNS upstream EWMA latency in milliseconds")
@@ -181,12 +177,8 @@ func PrometheusHandler(deps PrometheusDeps) http.Handler {
 		if deps.WAN != nil {
 			if wan := deps.WAN(); wan != nil {
 				lbls := []promLabel{{k: "interface", v: wan.Interface}}
-				upVal := 0.0
-				if wan.Up {
-					upVal = 1.0
-				}
 				writeHeader(&buf, "shepherd_wan_up", "gauge", "WAN connectivity status (1=up, 0=down)")
-				writeSample(&buf, "shepherd_wan_up", lbls, upVal)
+				writeSample(&buf, "shepherd_wan_up", lbls, boolGauge(wan.Up))
 
 				writeHeader(&buf, "shepherd_wan_latency_ms", "gauge", "WAN probe latency in milliseconds")
 				writeSample(&buf, "shepherd_wan_latency_ms", lbls, wan.LatencyMs)
@@ -267,14 +259,10 @@ func PrometheusHandler(deps PrometheusDeps) http.Handler {
 
 				writeHeader(&buf, "shepherd_device_online", "gauge", "Device online presence status (1=online, 0=offline)")
 				for _, dev := range sorted {
-					val := 0.0
-					if dev.Online {
-						val = 1.0
-					}
 					writeSample(&buf, "shepherd_device_online", []promLabel{
 						{k: "device_id", v: dev.DeviceID},
 						{k: "hostname", v: dev.Hostname},
-					}, val)
+					}, boolGauge(dev.Online))
 				}
 			}
 		}
@@ -342,6 +330,13 @@ func writeSample(buf *bytes.Buffer, name string, labels []promLabel, val float64
 	buf.WriteByte(' ')
 	buf.WriteString(strconv.FormatFloat(val, 'f', -1, 64))
 	buf.WriteByte('\n')
+}
+
+func boolGauge(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func escapeLabelValue(s string) string {

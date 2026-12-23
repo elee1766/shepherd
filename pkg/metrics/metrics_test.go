@@ -31,7 +31,7 @@ func ptrFloat(v float64) *float64 { return &v }
 func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStores(t)
-	tsdb := metrics.NewCollector(st.Telemetry, metrics.TSDBConfig{})
+	tsdb := metrics.NewTSDB(st.Telemetry, metrics.TSDBConfig{})
 
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	snap := metrics.SampleSnapshot{

@@ -800,29 +800,37 @@ func TestTopologyEngine_ZyxelSwitchAPTrunkDisambiguationAndManualOverride(t *tes
 	}
 }
 
-func TestPollInfraNode_ZyxelLegacyWLANAndGracefulDegradation(t *testing.T) {
+func TestPollInfraNode_ZyxelWLANAndGracefulDegradation(t *testing.T) {
 	ctx := context.Background()
 	walker := newFakeSNMPWalker()
 	apNode := model.InfraNode{
-		ID:           "ap-legacy",
-		Name:         "Zyxel NWA1123",
+		ID:           "ap-wax",
+		Name:         "Zyxel WAX630S",
 		Kind:         "ap",
 		Vendor:       "zyxel",
 		ManagementIP: "192.168.0.5",
 		SNMPEnabled:  true,
 	}
 
-	// Primary Zyxel table (890.1.15.3.5.1) returns empty; legacy table (890.1.6.22) returns a station.
-	walker.setSubtree("ap-legacy", OIDIfTable, []SNMPVar{
+	// Standard IF-MIB + Zyxel NWA/WAX Enterprise WLAN Station Table (1.3.6.1.4.1.890.1.15.3.5.1).
+	walker.setSubtree("ap-wax", OIDIfTable, []SNMPVar{
 		{OID: "1.3.6.1.2.1.2.2.1.2.1", Value: "eth0"},
 		{OID: "1.3.6.1.2.1.2.2.1.8.1", Value: 1},
 		{OID: "1.3.6.1.2.1.2.2.1.5.1", Value: uint32(1_000_000_000)},
 	})
-	walker.setSubtree("ap-legacy", OIDZyxelWLANLegacyTable, []SNMPVar{
-		{OID: "1.3.6.1.4.1.890.1.6.22.1.1.1.1.1", Value: "de:ad:be:ef:00:01"},
-		{OID: "1.3.6.1.4.1.890.1.6.22.1.1.1.2.1", Value: "GuestWiFi"},
-		{OID: "1.3.6.1.4.1.890.1.6.22.1.1.1.3.1", Value: -63},
-		{OID: "1.3.6.1.4.1.890.1.6.22.1.1.1.4.1", Value: "5GHz"},
+	walker.setSubtree("ap-wax", OIDZyxelWLANStationTable, []SNMPVar{
+		// Station 1: ASCII MAC, string band, negative dBm RSSI
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.1.1", Value: 1},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.2.1", Value: "de:ad:be:ef:00:01"},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.3.1", Value: "GuestWiFi"},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.4.1", Value: -63},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.5.1", Value: "5GHz"},
+		// Station 2: raw 6-byte MAC, numeric channel (36 -> 5GHz), positive magnitude RSSI (58 -> -58 dBm)
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.1.2", Value: 2},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.2.2", Value: mustMACBytes("de:ad:be:ef:00:02")},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.3.2", Value: "HomeWiFi-5G"},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.4.2", Value: 58},
+		{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.5.2", Value: 36},
 	})
 
 	res, err := PollInfraNode(ctx, walker, apNode)
@@ -832,19 +840,23 @@ func TestPollInfraNode_ZyxelLegacyWLANAndGracefulDegradation(t *testing.T) {
 	if !res.Online {
 		t.Fatalf("expected AP online")
 	}
-	if len(res.WiFiClients) != 1 {
-		t.Fatalf("expected 1 legacy Wi-Fi client, got %+v", res.WiFiClients)
+	if len(res.WiFiClients) != 2 {
+		t.Fatalf("expected 2 Wi-Fi clients, got %+v", res.WiFiClients)
 	}
-	cli := res.WiFiClients[0]
-	if cli.MAC != "de:ad:be:ef:00:01" || cli.SSID != "GuestWiFi" || cli.RSSI != -63 || cli.Band != "5GHz" {
-		t.Errorf("unexpected legacy Wi-Fi client: %+v", cli)
+	c0 := res.WiFiClients[0]
+	if c0.MAC != "de:ad:be:ef:00:01" || c0.SSID != "GuestWiFi" || c0.RSSI != -63 || c0.Band != "5GHz" {
+		t.Errorf("unexpected Wi-Fi client[0]: %+v", c0)
+	}
+	c1 := res.WiFiClients[1]
+	if c1.MAC != "de:ad:be:ef:00:02" || c1.SSID != "HomeWiFi-5G" || c1.RSSI != -58 || c1.Band != "5GHz" {
+		t.Errorf("unexpected Wi-Fi client[1]: %+v", c1)
 	}
 
-	// Both wireless tables empty -> graceful degradation (no error, Online=true, 0 WiFiClients).
-	walker.setSubtree("ap-legacy", OIDZyxelWLANLegacyTable, nil)
+	// Empty WLAN table -> graceful degradation (no error, Online=true, 0 WiFiClients).
+	walker.setSubtree("ap-wax", OIDZyxelWLANStationTable, nil)
 	res2, err := PollInfraNode(ctx, walker, apNode)
 	if err != nil {
-		t.Fatalf("PollInfraNode with empty WLAN MIBs should not error: %v", err)
+		t.Fatalf("PollInfraNode with empty WLAN MIB should not error: %v", err)
 	}
 	if !res2.Online || len(res2.WiFiClients) != 0 {
 		t.Errorf("expected Online=true with 0 clients, got online=%v clients=%+v", res2.Online, res2.WiFiClients)

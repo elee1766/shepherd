@@ -289,23 +289,13 @@ func (s *Service) DeviceStats() any {
 func (s *Service) DeviceFlows(deviceID string) any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if flows, ok := s.deviceFlows[deviceID]; ok {
-		out := make([]FlowRecord, len(flows))
-		copy(out, flows)
-		return out
+	flows := s.deviceFlows[deviceID]
+	if len(flows) == 0 {
+		return []FlowRecord{}
 	}
-	// Fallback: allow lookup by hostname
-	lower := strings.ToLower(deviceID)
-	for _, d := range s.deviceStats {
-		if strings.ToLower(d.Hostname) == lower {
-			if flows, ok := s.deviceFlows[d.DeviceID]; ok {
-				out := make([]FlowRecord, len(flows))
-				copy(out, flows)
-				return out
-			}
-		}
-	}
-	return []FlowRecord{}
+	out := make([]FlowRecord, len(flows))
+	copy(out, flows)
+	return out
 }
 
 func (s *Service) WANHealth() any {
@@ -329,13 +319,10 @@ func (s *Service) HostHealth() any {
 }
 
 func (s *Service) QuerySeries(ctx context.Context, resolution, series, label string, from, to time.Time) ([]model.MetricPoint, error) {
-	if s.tsdb != nil {
-		return s.tsdb.Query(ctx, resolution, series, label, from, to)
+	if s.tsdb == nil {
+		return []model.MetricPoint{}, nil
 	}
-	if s.stores != nil && s.stores.Telemetry != nil {
-		return s.stores.Telemetry.QueryMetrics(ctx, resolution, series, label, from, to)
-	}
-	return []model.MetricPoint{}, nil
+	return s.tsdb.Query(ctx, resolution, series, label, from, to)
 }
 
 func (s *Service) PrometheusHandler() http.Handler {
@@ -627,7 +614,7 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 				dIdle = rawHost.CPU.Idle - s.prevCPU.Idle
 			}
 			if dTotal > 0 {
-				busy := float64(dTotal-minUint64(dIdle, dTotal)) / float64(dTotal)
+				busy := float64(dTotal-min(dIdle, dTotal)) / float64(dTotal)
 				cpuPct = clampPct(busy * 100.0)
 			}
 		}
@@ -1242,13 +1229,6 @@ func clampPct(v float64) float64 {
 		return 100
 	}
 	return v
-}
-
-func minUint64(a, b uint64) uint64 {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func cloneBoolPtr(p *bool) *bool {

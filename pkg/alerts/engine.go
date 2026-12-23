@@ -91,9 +91,9 @@ type Engine struct {
 	dbSizeFn      func() int64
 	checkInterval time.Duration
 	nowFn         func() time.Time
+	sinks         []Sink
 
 	mu        sync.Mutex
-	sinks     []Sink
 	lastFired map[alertKey]time.Time
 	active    map[alertKey]model.AlertRecord
 
@@ -133,16 +133,6 @@ func NewEngine(opts Options) *Engine {
 		lastFired:     make(map[alertKey]time.Time),
 		active:        make(map[alertKey]model.AlertRecord),
 	}
-}
-
-// AddSink registers an optional notification sink at runtime.
-func (e *Engine) AddSink(sink Sink) {
-	if sink == nil {
-		return
-	}
-	e.mu.Lock()
-	e.sinks = append(e.sinks, sink)
-	e.mu.Unlock()
 }
 
 // Start seeds unresolved alerts from telemetry.db, subscribes to the Event Bus,
@@ -330,16 +320,8 @@ func (e *Engine) handleDeviceDiscovered(ctx context.Context, cfg model.AlertsCon
 	if !cfg.NotifyUnknownDevice {
 		return
 	}
-	var disc model.DiscoveredDevice
-	switch v := payload.(type) {
-	case model.DiscoveredDevice:
-		disc = v
-	case *model.DiscoveredDevice:
-		if v == nil {
-			return
-		}
-		disc = *v
-	default:
+	disc, ok := decodePayload[model.DiscoveredDevice](payload)
+	if !ok {
 		return
 	}
 	if disc.DeviceID != "" {
@@ -375,16 +357,8 @@ func (e *Engine) handlePresenceChanged(ctx context.Context, cfg model.AlertsConf
 	if !cfg.NotifyWatchedOffline {
 		return
 	}
-	var p discovery.PresenceInfo
-	switch v := payload.(type) {
-	case discovery.PresenceInfo:
-		p = v
-	case *discovery.PresenceInfo:
-		if v == nil {
-			return
-		}
-		p = *v
-	default:
+	p, ok := decodePayload[discovery.PresenceInfo](payload)
+	if !ok {
 		return
 	}
 
@@ -418,19 +392,8 @@ func (e *Engine) handleDNSUpstreamHealth(ctx context.Context, cfg model.AlertsCo
 	if !cfg.NotifyDNSUpstreamDown {
 		return
 	}
-	var h dns.UpstreamHealth
-	switch v := payload.(type) {
-	case dns.UpstreamHealth:
-		h = v
-	case *dns.UpstreamHealth:
-		if v == nil {
-			return
-		}
-		h = *v
-	default:
-		return
-	}
-	if h.Address == "" {
+	h, ok := decodePayload[dns.UpstreamHealth](payload)
+	if !ok || h.Address == "" {
 		return
 	}
 	if !h.Healthy {
@@ -452,16 +415,8 @@ func (e *Engine) handleDNSUpstreamHealth(ctx context.Context, cfg model.AlertsCo
 }
 
 func (e *Engine) handleWANHealth(ctx context.Context, cfg model.AlertsConfig, payload any) {
-	var w monitor.WANHealthSnapshot
-	switch v := payload.(type) {
-	case monitor.WANHealthSnapshot:
-		w = v
-	case *monitor.WANHealthSnapshot:
-		if v == nil {
-			return
-		}
-		w = *v
-	default:
+	w, ok := decodePayload[monitor.WANHealthSnapshot](payload)
+	if !ok {
 		return
 	}
 
@@ -530,16 +485,8 @@ func (e *Engine) handlePrefixChanged(ctx context.Context, cfg model.AlertsConfig
 	if !cfg.NotifyPrefixChange {
 		return
 	}
-	var ev dhcp6.PrefixEvent
-	switch v := payload.(type) {
-	case dhcp6.PrefixEvent:
-		ev = v
-	case *dhcp6.PrefixEvent:
-		if v == nil {
-			return
-		}
-		ev = *v
-	default:
+	ev, ok := decodePayload[dhcp6.PrefixEvent](payload)
+	if !ok {
 		return
 	}
 	key := ev.NetworkID
@@ -608,7 +555,6 @@ func (e *Engine) trigger(ctx context.Context, cfg model.AlertsConfig, rule, seve
 	}
 	e.lastFired[key] = now
 	e.active[key] = rec
-	sinks := append([]Sink(nil), e.sinks...)
 	e.mu.Unlock()
 
 	if e.stores != nil && e.stores.Telemetry != nil {
@@ -623,7 +569,7 @@ func (e *Engine) trigger(ctx context.Context, cfg model.AlertsConfig, rule, seve
 			Payload:   rec,
 		})
 	}
-	for _, sink := range sinks {
+	for _, sink := range e.sinks {
 		if err := sink.Notify(ctx, rec); err != nil {
 			e.logger.Warn("alert sink notify failed", "rule", rule, "err", err)
 		}
@@ -682,25 +628,24 @@ func findDevice(st *model.DesiredState, deviceID, mac string) *model.Device {
 	return nil
 }
 
-func extractBlocklistErrors(payload any) []string {
+func decodePayload[T any](payload any) (T, bool) {
 	switch v := payload.(type) {
-	case map[string]any:
-		raw, ok := v["errors"]
-		if !ok || raw == nil {
-			return nil
-		}
-		switch errs := raw.(type) {
-		case []string:
-			return errs
-		case []any:
-			out := make([]string, 0, len(errs))
-			for _, item := range errs {
-				if s, ok := item.(string); ok && s != "" {
-					out = append(out, s)
-				}
-			}
-			return out
+	case T:
+		return v, true
+	case *T:
+		if v != nil {
+			return *v, true
 		}
 	}
-	return nil
+	var zero T
+	return zero, false
+}
+
+func extractBlocklistErrors(payload any) []string {
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return nil
+	}
+	errs, _ := m["errors"].([]string)
+	return errs
 }

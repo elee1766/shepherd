@@ -607,7 +607,11 @@ func TestInboundDNATAndLifecycleStartStop(t *testing.T) {
 	}
 
 	// Inbound: Orig delta (+2000B) = Rx (1600 bps), Reply delta (+10000B) = Tx (8000 bps)
-	flows := svc.DeviceFlows("desktop").([]monitor.FlowRecord)
+	// Lookup must use canonical device ID (hostname fallback is not supported).
+	if stale := svc.DeviceFlows("desktop").([]monitor.FlowRecord); len(stale) != 0 {
+		t.Fatalf("expected hostname lookup to return empty, got %+v", stale)
+	}
+	flows := svc.DeviceFlows("dev-desktop").([]monitor.FlowRecord)
 	if len(flows) != 1 {
 		t.Fatalf("expected 1 DNAT inbound flow for desktop, got %+v", flows)
 	}
