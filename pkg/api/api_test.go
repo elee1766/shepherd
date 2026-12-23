@@ -634,3 +634,378 @@ func TestStateBodyStrictFormatDispatch(t *testing.T) {
 		t.Fatalf("envelope json payload expected 200, got %d", resp.StatusCode)
 	}
 }
+
+type fakeReconcileProvider struct {
+	cfg     *store.ConfigStore
+	nextSeq int
+}
+
+func (f *fakeReconcileProvider) SubmitProposal(ctx context.Context, p model.Proposal, actor string) (*model.Proposal, error) {
+	f.nextSeq++
+	now := time.Now().UTC()
+	if p.ID == "" {
+		p.ID = fmt.Sprintf("prop-%d", f.nextSeq)
+	}
+	if len(p.Payload) == 0 {
+		p.Payload = json.RawMessage(`{}`)
+	}
+	p.ProposedBy = actor
+	p.Status = model.ProposalStatusPending
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	if err := f.cfg.CreateProposal(ctx, p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (f *fakeReconcileProvider) ApproveProposal(ctx context.Context, id, reviewer, note string) (*model.Proposal, error) {
+	p, err := f.cfg.GetProposal(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	p.Status = model.ProposalStatusApplied
+	p.ReviewedBy = reviewer
+	p.ReviewNote = note
+	p.UpdatedAt = now
+	p.ResolvedAt = &now
+	if err := f.cfg.UpdateProposal(ctx, *p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (f *fakeReconcileProvider) RejectProposal(ctx context.Context, id, reviewer, note string) (*model.Proposal, error) {
+	p, err := f.cfg.GetProposal(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	p.Status = model.ProposalStatusRejected
+	p.ReviewedBy = reviewer
+	p.ReviewNote = note
+	p.UpdatedAt = now
+	p.ResolvedAt = &now
+	if err := f.cfg.UpdateProposal(ctx, *p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (f *fakeReconcileProvider) ReconcileOnce(_ context.Context) (any, error) {
+	return map[string]any{"checked": 1, "applied": 0}, nil
+}
+
+func (f *fakeReconcileProvider) FlagData(ctx context.Context, fl model.DataFlag, actor string) (*model.DataFlag, error) {
+	f.nextSeq++
+	now := time.Now().UTC()
+	if fl.ID == "" {
+		fl.ID = fmt.Sprintf("flag-%d", f.nextSeq)
+	}
+	if fl.Reason == "" {
+		fl.Reason = model.FlagReasonOutdated
+	}
+	fl.ReportedBy = actor
+	fl.Status = model.FlagStatusOpen
+	fl.CreatedAt = now
+	fl.UpdatedAt = now
+	if err := f.cfg.CreateDataFlag(ctx, fl); err != nil {
+		return nil, err
+	}
+	return &fl, nil
+}
+
+func (f *fakeReconcileProvider) ResolveFlag(ctx context.Context, id, status, reviewer, note string) (*model.DataFlag, error) {
+	fl, err := f.cfg.GetDataFlag(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	fl.Status = status
+	fl.ResolvedBy = reviewer
+	fl.ResolutionNote = note
+	fl.UpdatedAt = now
+	if status == model.FlagStatusResolved || status == model.FlagStatusDismissed {
+		fl.ResolvedAt = &now
+	} else {
+		fl.ResolvedAt = nil
+	}
+	if err := f.cfg.UpdateDataFlag(ctx, *fl); err != nil {
+		return nil, err
+	}
+	return fl, nil
+}
+
+func TestProposeTokenScopeAndProposalsFlagsAPI(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify 503 when Reconcile provider is not wired.
+	tsNil, _, _, authNil, _ := newTestAPI(t)
+	if _, err := authNil.BootstrapAdmin(ctx, "admin", "supersecretpassword"); err != nil {
+		t.Fatalf("bootstrap admin (nil reconcile): %v", err)
+	}
+	nilAdminTok, _, err := authNil.CreateAPIToken(ctx, "admin-nil", auth.ScopeAdmin, "admin", nil)
+	if err != nil {
+		t.Fatalf("token (nil reconcile): %v", err)
+	}
+	resp := doReq(t, "POST", tsNil.URL+"/api/v1/proposals", nilAdminTok, "application/json",
+		[]byte(`{"kind":"upsert_device","summary":"test","payload":{}}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /proposals without Reconcile provider expected 503, got %d", resp.StatusCode)
+	}
+
+	// Build server with store-backed fake ReconcileProvider.
+	dir := t.TempDir()
+	stores, err := store.OpenPaths(ctx, filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatalf("open stores: %v", err)
+	}
+	evBus := bus.New(64)
+	reg, err := registry.NewManager(ctx, stores, evBus)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	authSvc := auth.NewService(stores.Config, auth.Options{})
+	reconciler := &fakeReconcileProvider{cfg: stores.Config}
+	srv := api.NewServer(api.Deps{
+		Version:   "test",
+		Stores:    stores,
+		Registry:  reg,
+		Auth:      authSvc,
+		Bus:       evBus,
+		Reconcile: reconciler,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+		_ = stores.Close()
+	})
+
+	if _, err := authSvc.BootstrapAdmin(ctx, "admin", "supersecretpassword"); err != nil {
+		t.Fatalf("bootstrap admin: %v", err)
+	}
+	adminTok, _, err := authSvc.CreateAPIToken(ctx, "admin-tok", auth.ScopeAdmin, "admin", nil)
+	if err != nil {
+		t.Fatalf("admin token: %v", err)
+	}
+	proposeTok, _, err := authSvc.CreateAPIToken(ctx, "agent-curator", auth.ScopePropose, "admin", nil)
+	if err != nil {
+		t.Fatalf("propose token: %v", err)
+	}
+	roTok, _, err := authSvc.CreateAPIToken(ctx, "viewer-tok", auth.ScopeReadOnly, "admin", nil)
+	if err != nil {
+		t.Fatalf("ro token: %v", err)
+	}
+
+	// 1. Propose token can read devices, proposals, flags, and reconcile config.
+	for _, path := range []string{"/api/v1/devices", "/api/v1/proposals", "/api/v1/flags", "/api/v1/reconcile/config"} {
+		resp = doReq(t, "GET", ts.URL+path, proposeTok, "", nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("propose token GET %s expected 200, got %d", path, resp.StatusCode)
+		}
+	}
+
+	// 2. Readonly token can read proposals & flags, but gets 403 on POST /proposals and POST /flags.
+	for _, path := range []string{"/api/v1/proposals", "/api/v1/flags"} {
+		resp = doReq(t, "GET", ts.URL+path, roTok, "", nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("readonly token GET %s expected 200, got %d", path, resp.StatusCode)
+		}
+	}
+	resp = doReq(t, "POST", ts.URL+"/api/v1/proposals", roTok, "application/json",
+		[]byte(`{"kind":"upsert_device","summary":"ro attempt","payload":{}}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("readonly token POST /proposals expected 403, got %d", resp.StatusCode)
+	}
+	resp = doReq(t, "POST", ts.URL+"/api/v1/flags", roTok, "application/json",
+		[]byte(`{"target_kind":"device","target_id":"dev-1","reason":"outdated","note":"ro attempt"}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("readonly token POST /flags expected 403, got %d", resp.StatusCode)
+	}
+
+	// 3. Propose token CAN submit proposals and flags.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/proposals", proposeTok, "application/json",
+		[]byte(`{"kind":"upsert_device","target_key":"dev-nas","summary":"Add NAS hostname","confidence":0.92,"payload":{"id":"dev-nas","hostname":"nas"}}`))
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("propose token POST /proposals expected 201, got %d: %s", resp.StatusCode, string(body))
+	}
+	var prop1 model.Proposal
+	if err := json.Unmarshal(body, &prop1); err != nil {
+		t.Fatalf("unmarshal proposal 1: %v", err)
+	}
+	if prop1.ID == "" || prop1.ProposedBy != "token:agent-curator" || prop1.Status != model.ProposalStatusPending {
+		t.Fatalf("unexpected created proposal: %+v", prop1)
+	}
+
+	// Submit a second proposal so we can test both approve and reject.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/proposals", proposeTok, "application/json",
+		[]byte(`{"kind":"delete_device","target_key":"dev-old","summary":"Remove stale device","confidence":0.5,"payload":{"id":"dev-old"}}`))
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("propose token POST /proposals (2) expected 201, got %d: %s", resp.StatusCode, string(body))
+	}
+	var prop2 model.Proposal
+	if err := json.Unmarshal(body, &prop2); err != nil {
+		t.Fatalf("unmarshal proposal 2: %v", err)
+	}
+
+	// Verify GET /api/v1/proposals/{id} returns the stored proposal.
+	resp = doReq(t, "GET", ts.URL+"/api/v1/proposals/"+prop1.ID, proposeTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /proposals/{id} expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Propose token CAN create data quality flags.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/flags", proposeTok, "application/json",
+		[]byte(`{"target_kind":"device","target_id":"dev-nas","field":"notes","reason":"outdated","note":"IP changed on DHCP"}`))
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("propose token POST /flags expected 201, got %d: %s", resp.StatusCode, string(body))
+	}
+	var flag1 model.DataFlag
+	if err := json.Unmarshal(body, &flag1); err != nil {
+		t.Fatalf("unmarshal flag: %v", err)
+	}
+	if flag1.ID == "" || flag1.ReportedBy != "token:agent-curator" || flag1.Status != model.FlagStatusOpen {
+		t.Fatalf("unexpected created flag: %+v", flag1)
+	}
+
+	// 4. Propose token MUST get 403 Forbidden on direct live mutations and admin review endpoints.
+	forbiddenCalls := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{"PUT", "/api/v1/state", `{}`},
+		{"POST", "/api/v1/devices", `{"hostname":"rogue"}`},
+		{"POST", "/api/v1/proposals/" + prop1.ID + "/approve", `{"note":"self-approve"}`},
+		{"POST", "/api/v1/proposals/" + prop2.ID + "/reject", `{"note":"self-reject"}`},
+		{"POST", "/api/v1/flags/" + flag1.ID + "/resolve", `{"status":"resolved","note":"self-resolve"}`},
+		{"PUT", "/api/v1/reconcile/config", `{"enabled":true}`},
+		{"POST", "/api/v1/reconcile/run", ``},
+	}
+	for _, tc := range forbiddenCalls {
+		var payload []byte
+		ct := ""
+		if tc.body != "" {
+			payload = []byte(tc.body)
+			ct = "application/json"
+		}
+		resp = doReq(t, tc.method, ts.URL+tc.path, proposeTok, ct, payload)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("propose token %s %s expected 403, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// 5. Admin token can update reconcile config (and invalid config returns 422).
+	resp = doReq(t, "PUT", ts.URL+"/api/v1/reconcile/config", adminTok, "application/json",
+		[]byte(`{"enabled":true,"interval_sec":30,"default_action":"bogus"}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid reconcile config expected 422, got %d", resp.StatusCode)
+	}
+
+	resp = doReq(t, "PUT", ts.URL+"/api/v1/reconcile/config", adminTok, "application/json",
+		[]byte(`{"enabled":true,"interval_sec":30,"default_action":"auto_apply","min_auto_apply_confidence":0.85,"kind_policies":{"delete_device":"require_approval"}}`))
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin PUT /reconcile/config expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+	var updatedCfg model.ReconcileConfig
+	if err := json.Unmarshal(body, &updatedCfg); err != nil {
+		t.Fatalf("unmarshal reconcile config: %v", err)
+	}
+	if !updatedCfg.Enabled || updatedCfg.IntervalSec != 30 || updatedCfg.DefaultAction != model.ReconcileActionAutoApply ||
+		updatedCfg.KindPolicies["delete_device"] != model.ReconcileActionRequireApproval {
+		t.Fatalf("unexpected reconcile config: %+v", updatedCfg)
+	}
+
+	// Admin can trigger reconciliation pass.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/reconcile/run", adminTok, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin POST /reconcile/run expected 200, got %d", resp.StatusCode)
+	}
+
+	// 6. Admin can approve and reject proposals; unknown ID returns 404.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/proposals/"+prop1.ID+"/approve", adminTok, "application/json",
+		[]byte(`{"note":"verified MAC on switch"}`))
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin approve proposal expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+	var approved model.Proposal
+	if err := json.Unmarshal(body, &approved); err != nil {
+		t.Fatalf("unmarshal approved proposal: %v", err)
+	}
+	if approved.Status != model.ProposalStatusApplied || approved.ReviewedBy != "token:admin-tok" || approved.ReviewNote != "verified MAC on switch" {
+		t.Fatalf("unexpected approved proposal: %+v", approved)
+	}
+
+	resp = doReq(t, "POST", ts.URL+"/api/v1/proposals/"+prop2.ID+"/reject", adminTok, "application/json",
+		[]byte(`{"note":"device still in closet"}`))
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin reject proposal expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+	var rejected model.Proposal
+	if err := json.Unmarshal(body, &rejected); err != nil {
+		t.Fatalf("unmarshal rejected proposal: %v", err)
+	}
+	if rejected.Status != model.ProposalStatusRejected || rejected.ReviewNote != "device still in closet" {
+		t.Fatalf("unexpected rejected proposal: %+v", rejected)
+	}
+
+	resp = doReq(t, "POST", ts.URL+"/api/v1/proposals/does-not-exist/approve", adminTok, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("approve nonexistent proposal expected 404, got %d", resp.StatusCode)
+	}
+
+	// 7. Admin can resolve flags (and invalid status returns 400; missing flag returns 404).
+	resp = doReq(t, "POST", ts.URL+"/api/v1/flags/"+flag1.ID+"/resolve", adminTok, "application/json",
+		[]byte(`{"status":"invalid_state"}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("resolve flag invalid status expected 400, got %d", resp.StatusCode)
+	}
+
+	resp = doReq(t, "POST", ts.URL+"/api/v1/flags/"+flag1.ID+"/resolve", adminTok, "application/json",
+		[]byte(`{"status":"resolved","note":"updated reservation"}`))
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin resolve flag expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+	var resolved model.DataFlag
+	if err := json.Unmarshal(body, &resolved); err != nil {
+		t.Fatalf("unmarshal resolved flag: %v", err)
+	}
+	if resolved.Status != model.FlagStatusResolved || resolved.ResolvedBy != "token:admin-tok" || resolved.ResolutionNote != "updated reservation" {
+		t.Fatalf("unexpected resolved flag: %+v", resolved)
+	}
+
+	resp = doReq(t, "POST", ts.URL+"/api/v1/flags/does-not-exist/resolve", adminTok, "application/json",
+		[]byte(`{"status":"dismissed"}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("resolve nonexistent flag expected 404, got %d", resp.StatusCode)
+	}
+}

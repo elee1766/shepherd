@@ -31,6 +31,10 @@ func main() {
 		err = cmdUpgrade(args)
 	case "backup":
 		err = cmdBackup(args)
+	case "proposals":
+		err = cmdProposals(args)
+	case "flags":
+		err = cmdFlags(args)
 	case "status":
 		err = cmdStatus(args)
 	case "version":
@@ -56,6 +60,8 @@ Usage:
   shepherd apply -f FILE      Apply a declarative state file to a running server
   shepherd upgrade [flags]    Trigger zero-downtime graceful upgrade on a running server
   shepherd backup -o FILE     Download an online SQLite backup of config.db from a running server
+  shepherd proposals <cmd>    List, approve, or reject agent proposals (list|approve|reject)
+  shepherd flags <cmd>        List, create, or resolve data quality flags (list|create|resolve)
   shepherd status [flags]     Query health and revision status of a running server
   shepherd version            Print version`)
 }

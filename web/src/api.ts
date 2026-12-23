@@ -307,6 +307,54 @@ export interface AlertRecord {
   resolved_at?: string
 }
 
+export interface Proposal {
+  id: string
+  kind: string
+  target_key: string
+  payload: any
+  summary: string
+  rationale?: string
+  confidence: number
+  proposed_by: string
+  flag_id?: string
+  status: string
+  validation_errors?: string[]
+  conflicts_with?: string[]
+  diff_summary?: string
+  applied_revision_id?: number
+  reviewed_by?: string
+  review_note?: string
+  created_at: string
+  updated_at: string
+  reconciled_at?: string
+  resolved_at?: string
+}
+
+export interface DataFlag {
+  id: string
+  target_kind: string
+  target_id: string
+  field?: string
+  reason: string
+  note: string
+  reported_by: string
+  status: string
+  linked_proposal_id?: string
+  resolved_by?: string
+  resolution_note?: string
+  created_at: string
+  updated_at: string
+  resolved_at?: string
+}
+
+export interface ReconcileConfig {
+  enabled: boolean
+  interval_sec: number
+  default_action: string
+  min_auto_apply_confidence: number
+  kind_policies: Record<string, string>
+}
+
 export interface ConfigRevision {
   id: number
   created_at: string

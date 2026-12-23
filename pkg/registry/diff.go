@@ -35,6 +35,9 @@ func Diff(cur, target *model.DesiredState) StateDiff {
 	if !jsonEqual(c.Alerts, t.Alerts) {
 		changes = append(changes, ChangeEntry{Kind: "section", Action: "update", ID: "alerts", Detail: "alert settings changed"})
 	}
+	if !jsonEqual(c.Reconcile, t.Reconcile) {
+		changes = append(changes, ChangeEntry{Kind: "section", Action: "update", ID: "reconcile", Detail: "reconciliation policy changed"})
+	}
 
 	diffByKey(&changes, "network", c.Networks, t.Networks, func(n model.Network) string { return n.ID })
 	diffByKey(&changes, "group", c.Groups, t.Groups, func(g model.DeviceGroup) string { return g.Name })

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -145,10 +147,207 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
-	var pretty bytes.Buffer
-	_ = json.Indent(&pretty, resp, "", "  ")
-	fmt.Println(pretty.String())
+	printPrettyJSON(resp)
 	return nil
+}
+
+func cmdProposals(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: shepherd proposals <list|approve|reject> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("proposals list", flag.ContinueOnError)
+		serverURL := fs.String("server", envOr("SHEPHERD_URL", "http://127.0.0.1:8080"), "Shepherd server URL")
+		token := fs.String("token", envOr("SHEPHERD_TOKEN", ""), "API bearer token")
+		status := fs.String("status", "", "Filter by status (active|pending|validated|invalid|conflicted|applied|rejected)")
+		kind := fs.String("kind", "", "Filter by proposal kind")
+		limit := fs.Int("limit", 0, "Maximum number of proposals to return")
+		if _, err := parseFlagsFlexible(fs, subArgs); err != nil {
+			return err
+		}
+		q := url.Values{}
+		if *status != "" {
+			q.Set("status", *status)
+		}
+		if *kind != "" {
+			q.Set("kind", *kind)
+		}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/proposals"
+		if enc := q.Encode(); enc != "" {
+			endpoint += "?" + enc
+		}
+		resp, err := apiRequest("GET", endpoint, *token, "", nil)
+		if err != nil {
+			return err
+		}
+		printPrettyJSON(resp)
+		return nil
+
+	case "approve", "reject":
+		fs := flag.NewFlagSet("proposals "+sub, flag.ContinueOnError)
+		serverURL := fs.String("server", envOr("SHEPHERD_URL", "http://127.0.0.1:8080"), "Shepherd server URL")
+		token := fs.String("token", envOr("SHEPHERD_TOKEN", ""), "Admin API bearer token")
+		note := fs.String("note", "", "Optional review note")
+		pos, err := parseFlagsFlexible(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: shepherd proposals %s <id> [--note \"...\"]", sub)
+		}
+		id := strings.TrimSpace(pos[0])
+		body, _ := json.Marshal(map[string]string{"note": *note})
+		endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/proposals/" + url.PathEscape(id) + "/" + sub
+		resp, err := apiRequest("POST", endpoint, *token, "application/json", body)
+		if err != nil {
+			return err
+		}
+		printPrettyJSON(resp)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown proposals subcommand %q (expected list, approve, or reject)", sub)
+	}
+}
+
+func cmdFlags(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: shepherd flags <list|create|resolve> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("flags list", flag.ContinueOnError)
+		serverURL := fs.String("server", envOr("SHEPHERD_URL", "http://127.0.0.1:8080"), "Shepherd server URL")
+		token := fs.String("token", envOr("SHEPHERD_TOKEN", ""), "API bearer token")
+		status := fs.String("status", "", "Filter by status (active|open|in_review|resolved|dismissed)")
+		kind := fs.String("kind", "", "Filter by target_kind")
+		targetID := fs.String("id", "", "Filter by target_id")
+		limit := fs.Int("limit", 0, "Maximum number of flags to return")
+		if _, err := parseFlagsFlexible(fs, subArgs); err != nil {
+			return err
+		}
+		q := url.Values{}
+		if *status != "" {
+			q.Set("status", *status)
+		}
+		if *kind != "" {
+			q.Set("target_kind", *kind)
+		}
+		if *targetID != "" {
+			q.Set("target_id", *targetID)
+		}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/flags"
+		if enc := q.Encode(); enc != "" {
+			endpoint += "?" + enc
+		}
+		resp, err := apiRequest("GET", endpoint, *token, "", nil)
+		if err != nil {
+			return err
+		}
+		printPrettyJSON(resp)
+		return nil
+
+	case "create":
+		fs := flag.NewFlagSet("flags create", flag.ContinueOnError)
+		serverURL := fs.String("server", envOr("SHEPHERD_URL", "http://127.0.0.1:8080"), "Shepherd server URL")
+		token := fs.String("token", envOr("SHEPHERD_TOKEN", ""), "Propose or Admin API bearer token")
+		kind := fs.String("kind", "", "Target kind (device, network, dns_record, group, infra_node, device_link, dns_config)")
+		targetID := fs.String("id", "", "Target ID")
+		reason := fs.String("reason", model.FlagReasonOutdated, "Flag reason (outdated, possibly_incorrect, stale, duplicate, missing_metadata)")
+		note := fs.String("note", "", "Explanation of what appears outdated or incorrect")
+		field := fs.String("field", "", "Optional specific field name")
+		if _, err := parseFlagsFlexible(fs, subArgs); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*kind) == "" || strings.TrimSpace(*targetID) == "" {
+			return errors.New("usage: shepherd flags create --kind <target_kind> --id <target_id> --reason <reason> --note \"...\" [--field \"...\"]")
+		}
+		payload := model.DataFlag{
+			TargetKind: strings.TrimSpace(*kind),
+			TargetID:   strings.TrimSpace(*targetID),
+			Field:      strings.TrimSpace(*field),
+			Reason:     strings.TrimSpace(*reason),
+			Note:       *note,
+		}
+		body, _ := json.Marshal(payload)
+		endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/flags"
+		resp, err := apiRequest("POST", endpoint, *token, "application/json", body)
+		if err != nil {
+			return err
+		}
+		printPrettyJSON(resp)
+		return nil
+
+	case "resolve":
+		fs := flag.NewFlagSet("flags resolve", flag.ContinueOnError)
+		serverURL := fs.String("server", envOr("SHEPHERD_URL", "http://127.0.0.1:8080"), "Shepherd server URL")
+		token := fs.String("token", envOr("SHEPHERD_TOKEN", ""), "Admin API bearer token")
+		status := fs.String("status", model.FlagStatusResolved, "Resolution status (resolved|dismissed|open|in_review)")
+		note := fs.String("note", "", "Optional resolution note")
+		pos, err := parseFlagsFlexible(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+			return errors.New("usage: shepherd flags resolve <id> [--status resolved|dismissed] [--note \"...\"]")
+		}
+		id := strings.TrimSpace(pos[0])
+		body, _ := json.Marshal(map[string]string{
+			"status": strings.TrimSpace(*status),
+			"note":   *note,
+		})
+		endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/flags/" + url.PathEscape(id) + "/resolve"
+		resp, err := apiRequest("POST", endpoint, *token, "application/json", body)
+		if err != nil {
+			return err
+		}
+		printPrettyJSON(resp)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown flags subcommand %q (expected list, create, or resolve)", sub)
+	}
+}
+
+func parseFlagsFlexible(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		consumed := len(args) - len(rest)
+		if consumed > 0 && args[consumed-1] == "--" {
+			positional = append(positional, rest...)
+			break
+		}
+		positional = append(positional, rest[0])
+		args = rest[1:]
+	}
+	return positional, nil
+}
+
+func printPrettyJSON(raw []byte) {
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, raw, "", "  "); err != nil {
+		fmt.Println(string(raw))
+		return
+	}
+	fmt.Println(pretty.String())
 }
 
 func contentTypeForFile(path string) string {

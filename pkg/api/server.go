@@ -61,6 +61,15 @@ type UpgradeProvider interface {
 	TriggerUpgrade(ctx context.Context, binaryPath string) error
 }
 
+type ReconcileProvider interface {
+	SubmitProposal(ctx context.Context, p model.Proposal, actor string) (*model.Proposal, error)
+	ApproveProposal(ctx context.Context, id, reviewer, note string) (*model.Proposal, error)
+	RejectProposal(ctx context.Context, id, reviewer, note string) (*model.Proposal, error)
+	ReconcileOnce(ctx context.Context) (any, error)
+	FlagData(ctx context.Context, f model.DataFlag, actor string) (*model.DataFlag, error)
+	ResolveFlag(ctx context.Context, id, status, reviewer, note string) (*model.DataFlag, error)
+}
+
 type Deps struct {
 	Version  string
 	Stores   *store.Stores
@@ -69,12 +78,13 @@ type Deps struct {
 	Bus      *bus.Bus
 	Logger   *slog.Logger
 
-	DNS      DNSProvider
-	DHCP     DHCPProvider
-	Monitor  MonitorProvider
-	Topology TopologyProvider
-	Upgrade  UpgradeProvider
-	WebFS    fs.FS // Optional embedded SPA filesystem
+	DNS       DNSProvider
+	DHCP      DHCPProvider
+	Monitor   MonitorProvider
+	Topology  TopologyProvider
+	Upgrade   UpgradeProvider
+	Reconcile ReconcileProvider
+	WebFS     fs.FS // Optional embedded SPA filesystem
 }
 
 type Server struct {
@@ -125,6 +135,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) routes() {
 	ro := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopeReadOnly, h) }
+	prop := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopePropose, h) }
 	adm := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopeAdmin, h) }
 	met := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopeMetrics, h) }
 
@@ -223,6 +234,19 @@ func (s *Server) routes() {
 	s.mux.Handle("PUT /api/v1/alerts/config", adm(s.handleUpdateAlertsConfig))
 	s.mux.Handle("GET /api/v1/alerts", ro(s.handleListAlerts))
 	s.mux.Handle("POST /api/v1/alerts/{id}/ack", adm(s.handleAckAlert))
+
+	// Proposals, Data Quality Flags & Reconciliation
+	s.mux.Handle("GET /api/v1/proposals", ro(s.handleListProposals))
+	s.mux.Handle("GET /api/v1/proposals/{id}", ro(s.handleGetProposal))
+	s.mux.Handle("POST /api/v1/proposals", prop(s.handleSubmitProposal))
+	s.mux.Handle("POST /api/v1/proposals/{id}/approve", adm(s.handleApproveProposal))
+	s.mux.Handle("POST /api/v1/proposals/{id}/reject", adm(s.handleRejectProposal))
+	s.mux.Handle("POST /api/v1/reconcile/run", adm(s.handleRunReconcile))
+	s.mux.Handle("GET /api/v1/reconcile/config", ro(s.handleGetReconcileConfig))
+	s.mux.Handle("PUT /api/v1/reconcile/config", adm(s.handleUpdateReconcileConfig))
+	s.mux.Handle("GET /api/v1/flags", ro(s.handleListFlags))
+	s.mux.Handle("POST /api/v1/flags", prop(s.handleCreateFlag))
+	s.mux.Handle("POST /api/v1/flags/{id}/resolve", adm(s.handleResolveFlag))
 
 	// Maintenance & Upgrades
 	s.mux.Handle("GET /api/v1/system/backup", adm(s.handleSystemBackup))

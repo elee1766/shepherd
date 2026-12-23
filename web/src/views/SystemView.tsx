@@ -1152,16 +1152,17 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                   value={newToken.name}
                   onChange={(e) => setNewToken({ ...newToken, name: e.target.value })}
                   placeholder="Token name"
-                  className="input-field col-span-5 text-xs"
+                  className="input-field col-span-4 text-xs"
                 />
                 <select
                   value={newToken.scope}
                   onChange={(e) => setNewToken({ ...newToken, scope: e.target.value })}
-                  className="input-field col-span-3 text-xs"
+                  className="input-field col-span-4 text-xs"
                 >
-                  <option value="readonly">readonly</option>
-                  <option value="metrics">metrics</option>
-                  <option value="admin">admin</option>
+                  <option value="readonly">readonly (Read-only)</option>
+                  <option value="metrics">metrics (Prometheus / telemetry)</option>
+                  <option value="propose">propose (Agent: read + submit proposals &amp; flags)</option>
+                  <option value="admin">admin (Full control plane)</option>
                 </select>
                 <input
                   type="number"
@@ -1181,28 +1182,40 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                 {tokens.length === 0 ? (
                   <p className="py-5 text-center text-xs text-slate-400">No API tokens created yet.</p>
                 ) : (
-                  tokens.map((t) => (
-                    <div key={t.id} className="flex items-center justify-between py-2.5 text-xs">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-slate-900 dark:text-slate-100">{t.name}</span>
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-300">
-                            {t.prefix}...
-                          </span>
-                          <span className="rounded-full bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase text-purple-400">
-                            {t.scope}
-                          </span>
+                  tokens.map((t) => {
+                    const scopeBadgeClass =
+                      t.scope === 'admin'
+                        ? 'bg-rose-500/15 text-rose-500 dark:text-rose-400'
+                        : t.scope === 'propose'
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                          : t.scope === 'metrics'
+                            ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+                            : 'bg-purple-500/15 text-purple-500 dark:text-purple-400'
+                    return (
+                      <div key={t.id} className="flex items-center justify-between py-2.5 text-xs">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">{t.name}</span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-300">
+                              {t.prefix}...
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${scopeBadgeClass}`}
+                            >
+                              {t.scope}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            By {t.created_by} · Last used: {t.last_used_at ? timeAgo(t.last_used_at) : 'never'}
+                            {t.expires_at ? ` · Exp ${new Date(t.expires_at).toLocaleDateString()}` : ''}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-400">
-                          By {t.created_by} · Last used: {t.last_used_at ? timeAgo(t.last_used_at) : 'never'}
-                          {t.expires_at ? ` · Exp ${new Date(t.expires_at).toLocaleDateString()}` : ''}
-                        </div>
+                        <button onClick={() => deleteToken(t.id)} className="btn-secondary p-1.5 text-rose-400">
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
-                      <button onClick={() => deleteToken(t.id)} className="btn-secondary p-1.5 text-rose-400">
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))
+                    )
+                  })
                 )}
               </div>
             </div>

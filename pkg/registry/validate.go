@@ -337,7 +337,31 @@ func NormalizeAndValidate(st *model.DesiredState) ValidationErrors {
 	// Topology validation (unique IDs, valid parent refs, acyclic)
 	validateTopology(&st.Topology, devIDs, addErr)
 
+	// Reconcile policy validation
+	validateReconcile(&st.Reconcile, addErr)
+
 	return errs
+}
+
+func validateReconcile(rc *model.ReconcileConfig, addErr func(path, msg string)) {
+	if rc.DefaultAction == "" {
+		rc.DefaultAction = model.ReconcileActionRequireApproval
+	}
+	switch rc.DefaultAction {
+	case model.ReconcileActionRequireApproval, model.ReconcileActionAutoApply:
+	default:
+		addErr("reconcile.default_action", "must be require_approval or auto_apply")
+	}
+	if rc.MinAutoApplyConfidence < 0 || rc.MinAutoApplyConfidence > 1 {
+		addErr("reconcile.min_auto_apply_confidence", "must be between 0.0 and 1.0")
+	}
+	for kind, action := range rc.KindPolicies {
+		switch action {
+		case model.ReconcileActionRequireApproval, model.ReconcileActionAutoApply:
+		default:
+			addErr("reconcile.kind_policies."+kind, "must be require_approval or auto_apply")
+		}
+	}
 }
 
 func validateDNS(d *model.DNSConfig, addErr func(path, msg string)) {

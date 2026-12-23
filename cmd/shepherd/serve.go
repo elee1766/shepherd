@@ -27,6 +27,7 @@ import (
 	"github.com/elee1766/shepherd/pkg/metrics"
 	"github.com/elee1766/shepherd/pkg/monitor"
 	"github.com/elee1766/shepherd/pkg/ra"
+	"github.com/elee1766/shepherd/pkg/reconcile"
 	"github.com/elee1766/shepherd/pkg/registry"
 	"github.com/elee1766/shepherd/pkg/store"
 	"github.com/elee1766/shepherd/pkg/topology"
@@ -273,6 +274,10 @@ func cmdServe(args []string) error {
 	topoEng.Start(ctx)
 	defer topoEng.Stop()
 
+	recEng := reconcile.NewEngine(reg, stores, evBus, logger)
+	recEng.Start(ctx)
+	defer recEng.Stop()
+
 	var proxyCIDRs []string
 	if *trustedProxyCIDR != "" {
 		proxyCIDRs = strings.Split(*trustedProxyCIDR, ",")
@@ -296,10 +301,11 @@ func cmdServe(args []string) error {
 		Logger:   logger,
 		DNS:      dnsSrv,
 		DHCP:     &dhcpCoordinator{d4: d4, d6: d6, rad: rad},
-		Monitor:  monSvc,
-		Topology: topoEng,
-		Upgrade:  upgMgr,
-		WebFS:    webFS,
+		Monitor:   monSvc,
+		Topology:  topoEng,
+		Reconcile: recEng,
+		Upgrade:   upgMgr,
+		WebFS:     webFS,
 	})
 	defer apiSrv.Close()
 

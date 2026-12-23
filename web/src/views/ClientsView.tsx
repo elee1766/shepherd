@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Edit2,
   Eye,
+  Flag,
   Flame,
   Laptop,
   Layers,
@@ -23,6 +24,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  DataFlag,
   Device,
   DeviceDNSStats,
   DeviceGroup,
@@ -45,6 +47,7 @@ import { TimeSeriesChart } from '../components/Charts'
 
 interface ClientsViewProps {
   refreshTick: number
+  onFlagsChanged?: () => void
 }
 
 interface AttachmentInfo {
@@ -77,6 +80,7 @@ interface UnifiedClient {
   watchOffline: boolean
   attachment?: AttachmentInfo
   dnsStats?: ClientDNSInfo
+  activeFlags?: DataFlag[]
   device?: Device
   discovered?: DiscoveredDevice
 }
@@ -126,7 +130,7 @@ const emptyDevice = (): Device => ({
   dns_policy: { blocking_mode: 'inherit', custom_rules: [] },
 })
 
-export function ClientsView({ refreshTick }: ClientsViewProps) {
+export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
   const [subTab, setSubTab] = useState<MainSubTab>('clients')
   const [devices, setDevices] = useState<Device[]>([])
   const [discovered, setDiscovered] = useState<DiscoveredDevice[]>([])
@@ -137,6 +141,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
   const [pauses, setPauses] = useState<DNSPause[]>([])
   const [topologyGraph, setTopologyGraph] = useState<TopologyGraph>({ nodes: [], edges: [] })
   const [dnsDevices, setDnsDevices] = useState<DeviceDNSStats[]>([])
+  const [deviceFlags, setDeviceFlags] = useState<DataFlag[]>([])
 
   const [filterTab, setFilterTab] = useState<FilterTab>('all')
   const [groupFilter, setGroupFilter] = useState<string>('all')
@@ -169,6 +174,13 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
   const [deleting, setDeleting] = useState(false)
   const [pausingDev, setPausingDev] = useState(false)
 
+  // Inline Data Quality Flag state inside Device Inspector
+  const [flagFormOpen, setFlagFormOpen] = useState(false)
+  const [flagReason, setFlagReason] = useState('outdated')
+  const [flagField, setFlagField] = useState('')
+  const [flagNote, setFlagNote] = useState('')
+  const [submittingFlag, setSubmittingFlag] = useState(false)
+
   const showToast = (msg: string) => {
     setToast(msg)
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500)
@@ -189,7 +201,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [devRes, discRes, leaseRes, monRes, grpRes, netRes, pauseRes, topoRes, dnsDevRes] =
+      const [devRes, discRes, leaseRes, monRes, grpRes, netRes, pauseRes, topoRes, dnsDevRes, flagRes] =
         await Promise.allSettled([
           apiFetch<Device[]>('/api/v1/devices'),
           apiFetch<DiscoveredDevice[]>('/api/v1/discovered'),
@@ -200,6 +212,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
           apiFetch<DNSPause[]>('/api/v1/dns/pauses'),
           apiFetch<TopologyGraph>('/api/v1/topology/graph'),
           apiFetch<DeviceDNSStats[]>('/api/v1/dns/devices'),
+          apiFetch<DataFlag[]>('/api/v1/flags?status=active&target_kind=device'),
         ])
       if (devRes.status === 'fulfilled') setDevices(Array.isArray(devRes.value) ? devRes.value : [])
       if (discRes.status === 'fulfilled') setDiscovered(Array.isArray(discRes.value) ? discRes.value : [])
@@ -218,6 +231,9 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
       }
       if (dnsDevRes.status === 'fulfilled') {
         setDnsDevices(Array.isArray(dnsDevRes.value) ? dnsDevRes.value : [])
+      }
+      if (flagRes.status === 'fulfilled') {
+        setDeviceFlags(Array.isArray(flagRes.value) ? flagRes.value : [])
       }
       setError(null)
     } catch (e: any) {
@@ -238,6 +254,17 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
     }
     return map
   }, [groups])
+
+  const flagsByDeviceId = useMemo(() => {
+    const map = new Map<string, DataFlag[]>()
+    for (const f of deviceFlags) {
+      if (!f.target_id) continue
+      const arr = map.get(f.target_id) || []
+      arr.push(f)
+      map.set(f.target_id, arr)
+    }
+    return map
+  }, [deviceFlags])
 
   const groupMemberCounts = useMemo(() => {
     const counts = new Map<string, number>()
@@ -440,6 +467,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
         watchOffline: Boolean(dev.watch_offline),
         attachment,
         dnsStats,
+        activeFlags: flagsByDeviceId.get(dev.id),
         device: dev,
         discovered: disc,
       })
@@ -490,7 +518,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
       return a.name.localeCompare(b.name)
     })
     return rows
-  }, [devices, discovered, leases, monDevices, attachmentIndex, dnsDeviceIndex])
+  }, [devices, discovered, leases, monDevices, attachmentIndex, dnsDeviceIndex, flagsByDeviceId])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -576,6 +604,10 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
     setDevRxPts([])
     setDevTxPts([])
     setDevChartRange('1h')
+    setFlagFormOpen(false)
+    setFlagReason('outdated')
+    setFlagField('')
+    setFlagNote('')
     setDrawerOpen(true)
 
     if (dev.id) {
@@ -600,6 +632,10 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
     setFlows([])
     setDevRxPts([])
     setDevTxPts([])
+    setFlagFormOpen(false)
+    setFlagReason('outdated')
+    setFlagField('')
+    setFlagNote('')
     setDrawerOpen(true)
   }
 
@@ -789,6 +825,35 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
       setError(e?.message || 'Failed to toggle device DNS pause')
     } finally {
       setPausingDev(false)
+    }
+  }
+
+  const handleSubmitDeviceFlag = async () => {
+    if (!editDev.id || !flagNote.trim()) return
+    setSubmittingFlag(true)
+    setError(null)
+    try {
+      await apiFetch('/api/v1/flags', {
+        method: 'POST',
+        body: JSON.stringify({
+          target_kind: 'device',
+          target_id: editDev.id,
+          field: flagField.trim() || undefined,
+          reason: flagReason,
+          note: flagNote.trim(),
+        }),
+      })
+      setFlagFormOpen(false)
+      setFlagReason('outdated')
+      setFlagField('')
+      setFlagNote('')
+      showToast(`Flagged "${editDev.display_name || editDev.hostname}" for review`)
+      await loadAll()
+      onFlagsChanged?.()
+    } catch (e: any) {
+      setError(e?.message || 'Failed to submit data quality flag')
+    } finally {
+      setSubmittingFlag(false)
     }
   }
 
@@ -1015,6 +1080,20 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
                                 {!c.known && (
                                   <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-500">
                                     Unknown
+                                  </span>
+                                )}
+                                {c.activeFlags && c.activeFlags.length > 0 && (
+                                  <span
+                                    title={c.activeFlags
+                                      .map(
+                                        (f) =>
+                                          `${f.reason.replace(/_/g, ' ')}${f.field ? ` (${f.field})` : ''}: ${f.note}`,
+                                      )
+                                      .join('\n')}
+                                    className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400"
+                                  >
+                                    <Flag className="h-2.5 w-2.5 shrink-0" />
+                                    Flagged{c.activeFlags.length > 1 ? ` (${c.activeFlags.length})` : ''}
                                   </span>
                                 )}
                                 {c.watchOffline && (
@@ -1325,6 +1404,112 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
                       </>
                     )}
                   </button>
+                </div>
+              )}
+
+              {/* Data Quality Flag Bar & Inline Action */}
+              {editDev.id && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">Data Quality Review</div>
+                      <div className="text-slate-500 dark:text-slate-400">
+                        Flag stale or questionable device fields for agent &amp; operator review
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setFlagFormOpen((o) => !o)}
+                      className="btn-secondary text-xs text-amber-600 dark:text-amber-400"
+                    >
+                      <Flag className="h-3.5 w-3.5" />
+                      {flagFormOpen ? 'Close' : 'Flag as Outdated / Incorrect'}
+                    </button>
+                  </div>
+
+                  {(flagsByDeviceId.get(editDev.id) || []).length > 0 && (
+                    <div className="space-y-1.5">
+                      {(flagsByDeviceId.get(editDev.id) || []).map((f) => (
+                        <div
+                          key={f.id}
+                          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                            <Flag className="h-3 w-3 shrink-0" />
+                            <span className="uppercase">{f.reason.replace(/_/g, ' ')}</span>
+                            {f.field && <span className="font-mono opacity-80">({f.field})</span>}
+                            <span className="ml-auto font-normal opacity-75">
+                              {f.reported_by} · {timeAgo(f.created_at)}
+                            </span>
+                          </div>
+                          {f.note && <div className="mt-0.5 text-amber-800/90 dark:text-amber-200/90">{f.note}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {flagFormOpen && (
+                    <div className="space-y-2.5 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                            Reason
+                          </label>
+                          <select
+                            value={flagReason}
+                            onChange={(e) => setFlagReason(e.target.value)}
+                            className="input-field py-1.5 text-xs"
+                          >
+                            <option value="outdated">Outdated</option>
+                            <option value="possibly_incorrect">Possibly Incorrect</option>
+                            <option value="stale">Stale</option>
+                            <option value="duplicate">Duplicate</option>
+                            <option value="missing_metadata">Missing Metadata</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                            Field <span className="opacity-70">(optional)</span>
+                          </label>
+                          <input
+                            value={flagField}
+                            onChange={(e) => setFlagField(e.target.value)}
+                            placeholder="e.g. reservations, macs, hostname"
+                            className="input-field py-1.5 font-mono text-xs"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                          Note *
+                        </label>
+                        <input
+                          value={flagNote}
+                          onChange={(e) => setFlagNote(e.target.value)}
+                          placeholder="Explain what looks outdated or incorrect..."
+                          className="input-field py-1.5 text-xs"
+                        />
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setFlagFormOpen(false)}
+                          className="btn-secondary px-2.5 py-1 text-xs"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submittingFlag || !flagNote.trim()}
+                          onClick={handleSubmitDeviceFlag}
+                          className="btn-primary px-2.5 py-1 text-xs"
+                        >
+                          <Flag className="h-3 w-3" />
+                          {submittingFlag ? 'Submitting...' : 'Submit Flag'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

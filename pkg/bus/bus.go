@@ -31,6 +31,11 @@ const (
 	EventTopologyUpdated       EventType = "topology.updated"
 	EventAlertTriggered        EventType = "alert.triggered"
 	EventAlertResolved         EventType = "alert.resolved"
+	EventProposalCreated       EventType = "proposal.created"
+	EventProposalUpdated       EventType = "proposal.updated"
+	EventProposalApplied       EventType = "proposal.applied"
+	EventFlagCreated           EventType = "flag.created"
+	EventFlagUpdated           EventType = "flag.updated"
 )
 
 // Event is an immutable envelope published on the internal bus.

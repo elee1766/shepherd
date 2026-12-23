@@ -101,6 +101,54 @@ CREATE TABLE audit_log (
 CREATE INDEX idx_audit_created ON audit_log(created_at DESC);
 `,
 		},
+		{
+			version: 2,
+			sql: `
+CREATE TABLE proposals (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	target_key TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL,
+	summary TEXT NOT NULL DEFAULT '',
+	rationale TEXT NOT NULL DEFAULT '',
+	confidence REAL NOT NULL DEFAULT 0.5,
+	proposed_by TEXT NOT NULL,
+	flag_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	validation_errors_json TEXT NOT NULL DEFAULT '[]',
+	conflicts_with_json TEXT NOT NULL DEFAULT '[]',
+	diff_summary TEXT NOT NULL DEFAULT '',
+	applied_revision_id INTEGER NOT NULL DEFAULT 0,
+	reviewed_by TEXT NOT NULL DEFAULT '',
+	review_note TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	reconciled_at TEXT,
+	resolved_at TEXT
+);
+CREATE INDEX idx_proposals_status ON proposals(status, created_at ASC);
+CREATE INDEX idx_proposals_target ON proposals(target_key);
+
+CREATE TABLE data_flags (
+	id TEXT PRIMARY KEY,
+	target_kind TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	field TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT '',
+	reported_by TEXT NOT NULL,
+	status TEXT NOT NULL,
+	linked_proposal_id TEXT NOT NULL DEFAULT '',
+	resolved_by TEXT NOT NULL DEFAULT '',
+	resolution_note TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	resolved_at TEXT
+);
+CREATE INDEX idx_data_flags_status ON data_flags(status, created_at DESC);
+CREATE INDEX idx_data_flags_target ON data_flags(target_kind, target_id);
+`,
+		},
 	})
 }
 

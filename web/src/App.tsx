@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Bell,
   GitFork,
+  GitPullRequest,
   Laptop,
   LayoutDashboard,
   LogOut,
@@ -15,16 +16,17 @@ import {
   User,
   X,
 } from 'lucide-react'
-import { AlertRecord, AuthStatus, WSEvent, apiFetch, useShepherdWS } from './api'
+import { AlertRecord, AuthStatus, DataFlag, Proposal, WSEvent, apiFetch, useShepherdWS } from './api'
 import { OverviewView } from './views/OverviewView'
 import { TopologyView } from './views/TopologyView'
 import { ClientsView } from './views/ClientsView'
 import { DNSView } from './views/DNSView'
 import { NetworksView } from './views/NetworksView'
 import { AlertsView } from './views/AlertsView'
+import { ProposalsView } from './views/ProposalsView'
 import { SystemView } from './views/SystemView'
 
-type NavId = 'overview' | 'topology' | 'clients' | 'dns' | 'networks' | 'alerts' | 'system'
+type NavId = 'overview' | 'topology' | 'clients' | 'dns' | 'networks' | 'alerts' | 'proposals' | 'system'
 
 const NAV_ITEMS: { id: NavId; label: string; subtitle: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'overview', label: 'Overview', subtitle: 'WAN telemetry, throughput & live network health', icon: LayoutDashboard },
@@ -33,6 +35,7 @@ const NAV_ITEMS: { id: NavId; label: string; subtitle: string; icon: React.Compo
   { id: 'dns', label: 'DNS', subtitle: 'Query log, adblocking, custom records & encrypted upstreams', icon: Shield },
   { id: 'networks', label: 'Networks & DHCP', subtitle: 'Interfaces, IPv4 pools, active leases & IPv6 RA', icon: Router },
   { id: 'alerts', label: 'Alerts & Activity', subtitle: 'Live alert feed, rules & configuration audit log', icon: Bell },
+  { id: 'proposals', label: 'Review Queue', subtitle: 'Agent proposals, data quality flags & reconciler policy', icon: GitPullRequest },
   { id: 'system', label: 'System & Settings', subtitle: 'Declarative YAML, revisions, access control & host health', icon: Settings },
 ]
 
@@ -49,6 +52,7 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<NavId>('overview')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [unackedCount, setUnackedCount] = useState(0)
+  const [reviewQueueCount, setReviewQueueCount] = useState(0)
   const [refreshTick, setRefreshTick] = useState(0)
   const [lastEvent, setLastEvent] = useState<WSEvent | null>(null)
 
@@ -98,9 +102,25 @@ export default function App() {
     }
   }, [auth?.authenticated])
 
+  const fetchReviewQueueCount = useCallback(async () => {
+    if (!auth?.authenticated) return
+    try {
+      const [propRes, flagRes] = await Promise.allSettled([
+        apiFetch<Proposal[]>('/api/v1/proposals?status=active'),
+        apiFetch<DataFlag[]>('/api/v1/flags?status=active'),
+      ])
+      const propCount = propRes.status === 'fulfilled' && Array.isArray(propRes.value) ? propRes.value.length : 0
+      const flagCount = flagRes.status === 'fulfilled' && Array.isArray(flagRes.value) ? flagRes.value.length : 0
+      setReviewQueueCount(propCount + flagCount)
+    } catch {
+      // ignore transient errors
+    }
+  }, [auth?.authenticated])
+
   useEffect(() => {
     fetchUnackedCount()
-  }, [fetchUnackedCount])
+    fetchReviewQueueCount()
+  }, [fetchUnackedCount, fetchReviewQueueCount])
 
   // Debounced refresh signal from live WebSocket events
   const throttleTimer = useRef<number | null>(null)
@@ -109,6 +129,9 @@ export default function App() {
       setLastEvent(ev)
       if (ev.type === 'alert.triggered' || ev.type === 'alert.resolved') {
         fetchUnackedCount()
+      }
+      if (ev.type.startsWith('proposal.') || ev.type.startsWith('flag.')) {
+        fetchReviewQueueCount()
       }
       // Stream dns.query directly via lastEvent without triggering full table refetches
       if (ev.type === 'dns.query') {
@@ -121,7 +144,7 @@ export default function App() {
         }, 800)
       }
     },
-    [fetchUnackedCount],
+    [fetchUnackedCount, fetchReviewQueueCount],
   )
 
   useEffect(() => {
@@ -181,6 +204,7 @@ export default function App() {
     } finally {
       setAuth({ needs_setup: false, authenticated: false })
       setUnackedCount(0)
+      setReviewQueueCount(0)
     }
   }
 
@@ -357,6 +381,15 @@ export default function App() {
                   {unackedCount > 99 ? '99+' : unackedCount}
                 </span>
               )}
+              {item.id === 'proposals' && reviewQueueCount > 0 && (
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                    active ? 'bg-white/20 text-white' : 'bg-amber-500 text-white'
+                  }`}
+                >
+                  {reviewQueueCount > 99 ? '99+' : reviewQueueCount}
+                </span>
+              )}
             </button>
           )
         })}
@@ -491,11 +524,16 @@ export default function App() {
               />
             )}
             {activeNav === 'topology' && <TopologyView refreshTick={refreshTick} />}
-            {activeNav === 'clients' && <ClientsView refreshTick={refreshTick} />}
+            {activeNav === 'clients' && (
+              <ClientsView refreshTick={refreshTick} onFlagsChanged={fetchReviewQueueCount} />
+            )}
             {activeNav === 'dns' && <DNSView refreshTick={refreshTick} lastEvent={lastEvent} />}
             {activeNav === 'networks' && <NetworksView refreshTick={refreshTick} />}
             {activeNav === 'alerts' && (
               <AlertsView refreshTick={refreshTick} onAlertsChanged={fetchUnackedCount} />
+            )}
+            {activeNav === 'proposals' && (
+              <ProposalsView refreshTick={refreshTick} onQueueChanged={fetchReviewQueueCount} />
             )}
             {activeNav === 'system' && <SystemView refreshTick={refreshTick} />}
           </div>

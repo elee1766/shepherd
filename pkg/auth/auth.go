@@ -25,6 +25,7 @@ import (
 
 const (
 	ScopeAdmin    = "admin"
+	ScopePropose  = "propose"
 	ScopeReadOnly = "readonly"
 	ScopeMetrics  = "metrics"
 
@@ -47,6 +48,9 @@ type Principal struct {
 func (p Principal) HasScope(required string) bool {
 	if p.Role == ScopeAdmin {
 		return true
+	}
+	if p.Role == ScopePropose {
+		return required == ScopePropose || required == ScopeReadOnly || required == ScopeMetrics
 	}
 	if required == ScopeMetrics && (p.Role == ScopeMetrics || p.Role == ScopeReadOnly) {
 		return true
@@ -180,9 +184,9 @@ func (s *Service) CreateAPIToken(ctx context.Context, name, scope, createdBy str
 		return "", nil, fmt.Errorf("token name is required")
 	}
 	switch scope {
-	case ScopeAdmin, ScopeReadOnly, ScopeMetrics:
+	case ScopeAdmin, ScopePropose, ScopeReadOnly, ScopeMetrics:
 	default:
-		return "", nil, fmt.Errorf("scope must be admin, readonly, or metrics")
+		return "", nil, fmt.Errorf("scope must be admin, propose, readonly, or metrics")
 	}
 	secret, err := randomToken(32)
 	if err != nil {

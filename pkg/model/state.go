@@ -15,9 +15,10 @@ type DesiredState struct {
 	Networks []Network      `json:"networks" yaml:"networks"`
 	Groups   []DeviceGroup  `json:"groups" yaml:"groups"`
 	Devices  []Device       `json:"devices" yaml:"devices"`
-	DNS      DNSConfig      `json:"dns" yaml:"dns"`
-	Topology TopologyConfig `json:"topology" yaml:"topology"`
-	Alerts   AlertsConfig   `json:"alerts" yaml:"alerts"`
+	DNS       DNSConfig       `json:"dns" yaml:"dns"`
+	Topology  TopologyConfig  `json:"topology" yaml:"topology"`
+	Alerts    AlertsConfig    `json:"alerts" yaml:"alerts"`
+	Reconcile ReconcileConfig `json:"reconcile" yaml:"reconcile"`
 }
 
 // Clone returns a deep copy of DesiredState so callers cannot mutate shared state.
@@ -114,6 +115,15 @@ func (s *DesiredState) NormalizeSlices() {
 	if s.Topology.DeviceLinks == nil {
 		s.Topology.DeviceLinks = []ManualDeviceLink{}
 	}
+	if s.Reconcile.KindPolicies == nil {
+		s.Reconcile.KindPolicies = map[string]string{}
+	}
+	if s.Reconcile.DefaultAction == "" {
+		s.Reconcile.DefaultAction = ReconcileActionRequireApproval
+	}
+	if s.Reconcile.IntervalSec <= 0 {
+		s.Reconcile.IntervalSec = 15
+	}
 }
 
 // DefaultDesiredState returns a safe, sensible baseline configuration.
@@ -186,6 +196,13 @@ func DefaultDesiredState() *DesiredState {
 			WANLatencyWarnMs:      150,
 			CooldownSec:           300,
 			DBQuotaWarnMB:         1024,
+		},
+		Reconcile: ReconcileConfig{
+			Enabled:                true,
+			IntervalSec:            15,
+			DefaultAction:          ReconcileActionRequireApproval,
+			MinAutoApplyConfidence: 0.85,
+			KindPolicies:           map[string]string{},
 		},
 	}
 	st.NormalizeSlices()
