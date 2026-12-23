@@ -16,6 +16,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldOff,
+  X,
 } from 'lucide-react'
 import {
   AlertRecord,
@@ -91,6 +92,8 @@ interface HostHealth {
   load1?: number
   uptime_sec?: number
   uptime_seconds?: number
+  warnings?: string[]
+  conntrack_accounting_enabled?: boolean
 }
 
 interface DeviceTraffic {
@@ -127,6 +130,7 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const [dnsQpsPts, setDnsQpsPts] = useState<MetricPoint[]>([])
   const [dnsBlockedPts, setDnsBlockedPts] = useState<MetricPoint[]>([])
   const [overviewRaw, setOverviewRaw] = useState<Record<string, any> | null>(null)
+  const [dismissedWarningsKey, setDismissedWarningsKey] = useState<string | null>(null)
 
   const loadData = useCallback(async () => {
     try {
@@ -333,6 +337,35 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
 
   const globalPaused = pauses.some((p) => p.scope === 'global')
 
+  const systemWarnings = useMemo(() => {
+    const out: string[] = []
+    const pushUnique = (msg: string) => {
+      const trimmed = msg.trim()
+      if (trimmed && !out.includes(trimmed)) out.push(trimmed)
+    }
+    if (Array.isArray(overviewRaw?.warnings)) {
+      for (const w of overviewRaw.warnings) {
+        if (typeof w === 'string') pushUnique(w)
+      }
+    }
+    if (Array.isArray(host?.warnings)) {
+      for (const w of host.warnings) {
+        if (typeof w === 'string') pushUnique(w)
+      }
+    }
+    const conntrackDisabled =
+      overviewRaw?.conntrack_accounting_enabled === false || host?.conntrack_accounting_enabled === false
+    if (conntrackDisabled && !out.some((w) => w.toLowerCase().includes('conntrack'))) {
+      pushUnique(
+        'Conntrack byte accounting is disabled (net.netfilter.nf_conntrack_acct = 0). Per-device bandwidth and flow byte counters will stay at 0 until enabled via: sysctl -w net.netfilter.nf_conntrack_acct=1',
+      )
+    }
+    return out
+  }, [overviewRaw, host])
+
+  const warningsKey = systemWarnings.join('|')
+  const showWarningsBanner = systemWarnings.length > 0 && dismissedWarningsKey !== warningsKey
+
   return (
     <div className="space-y-5">
       {error && (
@@ -341,6 +374,35 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
           <button onClick={() => setError(null)} className="text-xs underline">
             Dismiss
           </button>
+        </div>
+      )}
+
+      {showWarningsBanner && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <div className="space-y-1.5 min-w-0">
+                <div className="font-semibold text-amber-700 dark:text-amber-300">
+                  System Operational {systemWarnings.length === 1 ? 'Warning' : `Warnings (${systemWarnings.length})`}
+                </div>
+                <ul className="space-y-1 text-amber-700/90 dark:text-amber-200/90">
+                  {systemWarnings.map((w, idx) => (
+                    <li key={idx} className="leading-relaxed">
+                      {w}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+            <button
+              onClick={() => setDismissedWarningsKey(warningsKey)}
+              className="rounded-lg p-1 text-amber-500/80 transition hover:bg-amber-500/15 hover:text-amber-300 shrink-0"
+              title="Dismiss warning banner"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 

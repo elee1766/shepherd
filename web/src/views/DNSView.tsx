@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Ban,
   CheckCircle2,
@@ -6,6 +6,8 @@ import {
   Globe,
   ListFilter,
   Lock,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Save,
@@ -13,11 +15,13 @@ import {
   Shield,
   ShieldCheck,
   Trash2,
+  UserCheck,
 } from 'lucide-react'
-import { BlocklistStatus, DNSQueryEntry, DNSRecord, apiFetch, timeAgo } from '../api'
+import { BlocklistStatus, DNSQueryEntry, DNSRecord, WSEvent, apiFetch, timeAgo } from '../api'
 
 interface DNSViewProps {
   refreshTick: number
+  lastEvent?: WSEvent | null
 }
 
 interface UpstreamHealth {
@@ -107,7 +111,7 @@ interface DNSTestResult {
 
 type DNSTab = 'queries' | 'blocklists' | 'rules' | 'upstreams' | 'test'
 
-export function DNSView({ refreshTick }: DNSViewProps) {
+export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
   const [subTab, setSubTab] = useState<DNSTab>('queries')
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -118,11 +122,14 @@ export function DNSView({ refreshTick }: DNSViewProps) {
   const [records, setRecords] = useState<DNSRecord[]>([])
   const [queries, setQueries] = useState<DNSQueryEntry[]>([])
 
-  // Query log filters
+  // Query log filters & live stream controls
   const [qDomain, setQDomain] = useState('')
   const [qClient, setQClient] = useState('')
   const [qAction, setQAction] = useState('')
   const [loadingLogs, setLoadingLogs] = useState(false)
+  const [liveStream, setLiveStream] = useState(true)
+  const [pausedEvents, setPausedEvents] = useState(0)
+  const synthIdRef = useRef(-1)
 
   // Blocklist form
   const [refreshingLists, setRefreshingLists] = useState(false)
@@ -137,6 +144,7 @@ export function DNSView({ refreshTick }: DNSViewProps) {
   const [upstreamsText, setUpstreamsText] = useState('')
   const [fallbacksText, setFallbacksText] = useState('')
   const [bootstrapText, setBootstrapText] = useState('')
+  const [acmeDomainsText, setAcmeDomainsText] = useState('')
 
   // Test Domain widget
   const [testDomain, setTestDomain] = useState('')
@@ -165,6 +173,7 @@ export function DNSView({ refreshTick }: DNSViewProps) {
         setUpstreamsText((cfg.upstreams || []).join('\n'))
         setFallbacksText((cfg.fallback_upstreams || []).join('\n'))
         setBootstrapText((cfg.bootstrap_dns || []).join('\n'))
+        setAcmeDomainsText((cfg.tls?.acme_domains || []).join(', '))
       }
       setBlocklists(Array.isArray(bl) ? bl : [])
       setRecords(Array.isArray(recs) ? recs : [])
@@ -192,16 +201,77 @@ export function DNSView({ refreshTick }: DNSViewProps) {
 
   useEffect(() => {
     loadMeta()
-  }, [loadMeta])
+  }, [loadMeta, refreshTick])
 
   useEffect(() => {
     loadQueryLog()
-  }, [loadQueryLog, refreshTick])
+  }, [loadQueryLog])
 
-  const quickToggleRule = async (domain: string, allow: boolean) => {
+  // Stream live dns.query WebSocket events directly into the Query Log
+  useEffect(() => {
+    if (!lastEvent || lastEvent.type !== 'dns.query' || !lastEvent.payload) return
+    const raw = lastEvent.payload as Partial<DNSQueryEntry>
+    if (!raw.domain) return
+
+    // Keep header counters fresh even when query table is paused
+    setStats((prev) => {
+      if (!prev) return prev
+      const total = (prev.total_queries ?? 0) + 1
+      const blocked = (prev.blocked_queries ?? 0) + (raw.action === 'blocked' ? 1 : 0)
+      return {
+        ...prev,
+        total_queries: total,
+        blocked_queries: blocked,
+        blocked_pct: total > 0 ? (blocked / total) * 100 : 0,
+      }
+    })
+
+    if (!liveStream) {
+      setPausedEvents((c) => c + 1)
+      return
+    }
+
+    const domFilter = qDomain.trim().toLowerCase()
+    const cliFilter = qClient.trim().toLowerCase()
+    if (domFilter && !raw.domain.toLowerCase().includes(domFilter)) return
+    if (
+      cliFilter &&
+      !(raw.client_ip || '').toLowerCase().includes(cliFilter) &&
+      !(raw.device_name || '').toLowerCase().includes(cliFilter)
+    ) {
+      return
+    }
+    if (qAction && raw.action !== qAction) return
+
+    const entry: DNSQueryEntry = {
+      id: typeof raw.id === 'number' && raw.id !== 0 ? raw.id : synthIdRef.current--,
+      timestamp: raw.timestamp || lastEvent.timestamp || new Date().toISOString(),
+      client_ip: raw.client_ip || '',
+      device_id: raw.device_id,
+      device_name: raw.device_name,
+      domain: raw.domain,
+      qtype: raw.qtype || 'A',
+      protocol: raw.protocol || 'udp',
+      action: raw.action || 'allowed',
+      rule: raw.rule,
+      upstream: raw.upstream,
+      rcode: raw.rcode || 'NOERROR',
+      answer: raw.answer,
+      duration_ms: raw.duration_ms ?? 0,
+    }
+
+    setQueries((prev) => {
+      if (entry.id > 0 && prev.some((x) => x.id === entry.id)) return prev
+      return [entry, ...prev].slice(0, 200)
+    })
+  }, [lastEvent, liveStream, qDomain, qClient, qAction])
+
+  const quickToggleRule = async (domain: string, allow: boolean, clientScope?: string) => {
     if (!config) return
     const clean = domain.replace(/\.$/, '').toLowerCase()
-    const rule = allow ? `@@||${clean}^` : `||${clean}^`
+    const safeClient = clientScope ? clientScope.replace(/'/g, '').trim() : ''
+    const suffix = safeClient ? `$client='${safeClient}'` : ''
+    const rule = allow ? `@@||${clean}^${suffix}` : `||${clean}^${suffix}`
     const existing = config.user_rules || []
     if (existing.includes(rule)) {
       showToast(`Rule already present: ${rule}`)
@@ -212,7 +282,9 @@ export function DNSView({ refreshTick }: DNSViewProps) {
       await apiFetch('/api/v1/dns/config', { method: 'PUT', body: JSON.stringify(updated) })
       setConfig(updated)
       setUserRulesText(updated.user_rules.join('\n'))
-      showToast(`Added ${allow ? 'allow' : 'block'} rule: ${rule}`)
+      showToast(
+        `Added ${safeClient ? `client-scoped (${safeClient}) ` : 'global '}${allow ? 'allow' : 'block'} rule: ${rule}`,
+      )
     } catch (e: any) {
       setError(e?.message || 'Failed to update rule')
     }
@@ -340,8 +412,16 @@ export function DNSView({ refreshTick }: DNSViewProps) {
     if (!config) return
     setSavingConfig(true)
     try {
+      const parsedAcmeDomains = acmeDomainsText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
       const updated: DNSConfig = {
         ...config,
+        tls: {
+          ...(config.tls || { mode: 'self-signed', acme_domains: [] }),
+          acme_domains: parsedAcmeDomains,
+        },
         upstreams: upstreamsText
           .split('\n')
           .map((s) => s.trim())
@@ -472,6 +552,36 @@ export function DNSView({ refreshTick }: DNSViewProps) {
               <option value="cached">Cached</option>
               <option value="error">Error</option>
             </select>
+            <button
+              onClick={() => {
+                if (!liveStream) {
+                  setLiveStream(true)
+                  setPausedEvents(0)
+                  loadQueryLog()
+                } else {
+                  setLiveStream(false)
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                liveStream
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20'
+              }`}
+              title={liveStream ? 'Pause live WebSocket query stream' : 'Resume live WebSocket query stream'}
+            >
+              {liveStream ? (
+                <>
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                  <Pause className="h-3 w-3" />
+                  Live
+                </>
+              ) : (
+                <>
+                  <Play className="h-3 w-3" />
+                  Paused{pausedEvents > 0 ? ` (+${pausedEvents > 99 ? '99+' : pausedEvents})` : ''}
+                </>
+              )}
+            </button>
             <button onClick={loadQueryLog} className="btn-secondary text-xs">
               <RefreshCw className={`h-3.5 w-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
               Refresh
@@ -545,21 +655,53 @@ export function DNSView({ refreshTick }: DNSViewProps) {
                           {q.rule || q.answer || q.rcode}
                         </td>
                         <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          {q.action === 'blocked' ? (
-                            <button
-                              onClick={() => quickToggleRule(q.domain, true)}
-                              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-400 hover:bg-emerald-500/20"
-                            >
-                              <ShieldCheck className="h-3 w-3" /> Allow
-                            </button>
-                          ) : (
-                            <button
-                              onClick={() => quickToggleRule(q.domain, false)}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/20"
-                            >
-                              <Ban className="h-3 w-3" /> Block
-                            </button>
-                          )}
+                          {(() => {
+                            const clientTag = (q.device_name || q.client_ip || '').trim()
+                            const cleanDom = q.domain.replace(/\.$/, '').toLowerCase()
+                            return (
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {q.action === 'blocked' ? (
+                                  <>
+                                    <button
+                                      onClick={() => quickToggleRule(q.domain, true)}
+                                      title={`Global allow: @@||${cleanDom}^`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-500 hover:bg-emerald-500/20 dark:text-emerald-400"
+                                    >
+                                      <ShieldCheck className="h-3 w-3" /> Allow
+                                    </button>
+                                    {clientTag && (
+                                      <button
+                                        onClick={() => quickToggleRule(q.domain, true, clientTag)}
+                                        title={`Client-only allow: @@||${cleanDom}^$client='${clientTag}'`}
+                                        className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 text-[11px] font-medium text-cyan-600 hover:bg-cyan-500/20 dark:text-cyan-400"
+                                      >
+                                        <UserCheck className="h-3 w-3" /> Allow (client)
+                                      </button>
+                                    )}
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      onClick={() => quickToggleRule(q.domain, false)}
+                                      title={`Global block: ||${cleanDom}^`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-500 hover:bg-rose-500/20 dark:text-rose-400"
+                                    >
+                                      <Ban className="h-3 w-3" /> Block
+                                    </button>
+                                    {clientTag && (
+                                      <button
+                                        onClick={() => quickToggleRule(q.domain, false, clientTag)}
+                                        title={`Client-only block: ||${cleanDom}^$client='${clientTag}'`}
+                                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                                      >
+                                        <UserCheck className="h-3 w-3" /> Block (client)
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )
+                          })()}
                         </td>
                       </tr>
                     ))
@@ -922,6 +1064,153 @@ export function DNSView({ refreshTick }: DNSViewProps) {
                     />
                   </div>
                 </div>
+
+                {(config.tls?.mode === 'acme' || config.tls?.mode === 'auto') && (
+                  <div className="rounded-xl border border-blue-500/25 bg-blue-500/5 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          ACME Automatic Certificate Settings
+                        </h4>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Issue LAN DoH/DoT certificates automatically via HTTP-01 or DNS-01 (works behind CGNAT / private LANs)
+                        </p>
+                      </div>
+                      <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-blue-400">
+                        {config.tls?.acme_challenge || 'http-01'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">ACME Challenge</label>
+                        <select
+                          value={config.tls?.acme_challenge || 'http-01'}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              tls: {
+                                ...(config.tls || { mode: 'acme', acme_domains: [] }),
+                                acme_challenge: e.target.value,
+                              },
+                            })
+                          }
+                          className="input-field"
+                        >
+                          <option value="http-01">HTTP-01 (Port 80 reachable)</option>
+                          <option value="dns-01">DNS-01 (Cloudflare / Exec Hook)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
+                          ACME DNS Provider{' '}
+                          <span className="text-[10px] opacity-75">(for dns-01: cloudflare or exec:/path/to/hook)</span>
+                        </label>
+                        <input
+                          value={config.tls?.acme_dns_provider || ''}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              tls: {
+                                ...(config.tls || { mode: 'acme', acme_domains: [] }),
+                                acme_dns_provider: e.target.value,
+                              },
+                            })
+                          }
+                          placeholder="cloudflare or exec:/usr/local/bin/acme-dns-hook"
+                          className="input-field font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
+                          ACME Domains (comma-separated)
+                        </label>
+                        <input
+                          value={acmeDomainsText}
+                          onChange={(e) => setAcmeDomainsText(e.target.value)}
+                          placeholder="dns.example.com, shepherd.example.com"
+                          className="input-field font-mono text-xs"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">ACME Contact Email</label>
+                        <input
+                          type="email"
+                          value={config.tls?.acme_email || ''}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              tls: {
+                                ...(config.tls || { mode: 'acme', acme_domains: [] }),
+                                acme_email: e.target.value,
+                              },
+                            })
+                          }
+                          placeholder="admin@example.com"
+                          className="input-field text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
+                        ACME Directory URL <span className="text-[10px] opacity-75">(optional; blank = Let&apos;s Encrypt production)</span>
+                      </label>
+                      <input
+                        value={config.tls?.acme_directory_url || ''}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            tls: {
+                              ...(config.tls || { mode: 'acme', acme_domains: [] }),
+                              acme_directory_url: e.target.value,
+                            },
+                          })
+                        }
+                        placeholder="https://acme-v02.api.letsencrypt.org/directory"
+                        className="input-field font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {config.tls?.mode === 'file' && (
+                  <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">Certificate File Path</label>
+                      <input
+                        value={config.tls?.cert_file || ''}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            tls: { ...(config.tls || { mode: 'file', acme_domains: [] }), cert_file: e.target.value },
+                          })
+                        }
+                        placeholder="/var/lib/caddy/.../fullchain.pem"
+                        className="input-field font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">Private Key File Path</label>
+                      <input
+                        value={config.tls?.key_file || ''}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            tls: { ...(config.tls || { mode: 'file', acme_domains: [] }), key_file: e.target.value },
+                          })
+                        }
+                        placeholder="/var/lib/caddy/.../privkey.pem"
+                        className="input-field font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>

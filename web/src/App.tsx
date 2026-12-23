@@ -50,6 +50,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [unackedCount, setUnackedCount] = useState(0)
   const [refreshTick, setRefreshTick] = useState(0)
+  const [lastEvent, setLastEvent] = useState<WSEvent | null>(null)
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = window.localStorage.getItem('shepherd_theme')
@@ -105,8 +106,13 @@ export default function App() {
   const throttleTimer = useRef<number | null>(null)
   const handleWSEvent = useCallback(
     (ev: WSEvent) => {
+      setLastEvent(ev)
       if (ev.type === 'alert.triggered' || ev.type === 'alert.resolved') {
         fetchUnackedCount()
+      }
+      // Stream dns.query directly via lastEvent without triggering full table refetches
+      if (ev.type === 'dns.query') {
+        return
       }
       if (throttleTimer.current === null) {
         throttleTimer.current = window.setTimeout(() => {
@@ -486,7 +492,7 @@ export default function App() {
             )}
             {activeNav === 'topology' && <TopologyView refreshTick={refreshTick} />}
             {activeNav === 'clients' && <ClientsView refreshTick={refreshTick} />}
-            {activeNav === 'dns' && <DNSView refreshTick={refreshTick} />}
+            {activeNav === 'dns' && <DNSView refreshTick={refreshTick} lastEvent={lastEvent} />}
             {activeNav === 'networks' && <NetworksView refreshTick={refreshTick} />}
             {activeNav === 'alerts' && (
               <AlertsView refreshTick={refreshTick} onAlertsChanged={fetchUnackedCount} />

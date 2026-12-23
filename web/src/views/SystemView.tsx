@@ -3,17 +3,22 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Columns2,
   Copy,
+  Database,
   Download,
   FileCode2,
   FileUp,
+  GitCompareArrows,
   History,
   KeyRound,
   Plus,
   RefreshCw,
   Rocket,
   RotateCcw,
+  Rows3,
   Server,
+  Sparkles,
   Trash2,
   Upload,
   Users,
@@ -67,6 +72,8 @@ interface HostInterface {
   interface?: string
   up?: boolean
   state?: string
+  oper_state?: string
+  speed_mbps?: number
   mac?: string
   ips?: string[]
   rx_bps?: number
@@ -91,6 +98,8 @@ interface HostTelemetry {
   disk_percent?: number
   disk_used_bytes?: number
   disk_total_bytes?: number
+  db_size_bytes?: number
+  telemetry_db_size_bytes?: number
   load_1?: number
   load1?: number
   load_5?: number
@@ -100,6 +109,142 @@ interface HostTelemetry {
   uptime_sec?: number
   uptime_seconds?: number
   interfaces?: HostInterface[]
+}
+
+interface RevisionDiffPayload {
+  revision_id?: number
+  against?: string
+  against_id?: number
+  diff?: StateDiff
+  changes?: ChangeEntry[]
+  summary?: string
+  changed?: boolean
+  from_yaml?: string
+  to_yaml?: string
+  base_yaml?: string
+  target_yaml?: string
+  old_yaml?: string
+  new_yaml?: string
+  left_yaml?: string
+  right_yaml?: string
+  unified_diff?: string
+  yaml_diff?: string
+  from_state?: any
+  to_state?: any
+}
+
+interface CompactResponse {
+  before_bytes?: number
+  after_bytes?: number
+  reclaimed_bytes?: number
+  freed_bytes?: number
+  size_before_bytes?: number
+  size_after_bytes?: number
+  duration_ms?: number
+}
+
+interface DiffLine {
+  type: 'same' | 'add' | 'remove'
+  oldNum?: number
+  newNum?: number
+  text: string
+}
+
+interface SideBySideRow {
+  left?: { num?: number; text: string; type: 'same' | 'remove' | 'empty' }
+  right?: { num?: number; text: string; type: 'same' | 'add' | 'empty' }
+}
+
+function computeLineDiff(oldText: string, newText: string): DiffLine[] {
+  const a = oldText === '' ? [] : oldText.replace(/\r\n/g, '\n').split('\n')
+  const b = newText === '' ? [] : newText.replace(/\r\n/g, '\n').split('\n')
+  const m = a.length
+  const n = b.length
+
+  // Guard against huge quadratic DP tables; fall back to simple prefix/suffix match if very large
+  if (m * n > 250000) {
+    const out: DiffLine[] = []
+    let i = 0
+    while (i < m && i < n && a[i] === b[i]) {
+      out.push({ type: 'same', oldNum: i + 1, newNum: i + 1, text: a[i] })
+      i++
+    }
+    for (let x = i; x < m; x++) out.push({ type: 'remove', oldNum: x + 1, text: a[x] })
+    for (let y = i; y < n; y++) out.push({ type: 'add', newNum: y + 1, text: b[y] })
+    return out
+  }
+
+  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1))
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1]
+      }
+    }
+  }
+
+  const out: DiffLine[] = []
+  let i = 0
+  let j = 0
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      out.push({ type: 'same', oldNum: i + 1, newNum: j + 1, text: a[i] })
+      i++
+      j++
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ type: 'remove', oldNum: i + 1, text: a[i] })
+      i++
+    } else {
+      out.push({ type: 'add', newNum: j + 1, text: b[j] })
+      j++
+    }
+  }
+  while (i < m) {
+    out.push({ type: 'remove', oldNum: i + 1, text: a[i] })
+    i++
+  }
+  while (j < n) {
+    out.push({ type: 'add', newNum: j + 1, text: b[j] })
+    j++
+  }
+  return out
+}
+
+function toSideBySide(lines: DiffLine[]): SideBySideRow[] {
+  const rows: SideBySideRow[] = []
+  let i = 0
+  while (i < lines.length) {
+    const cur = lines[i]
+    if (cur.type === 'same') {
+      rows.push({
+        left: { num: cur.oldNum, text: cur.text, type: 'same' },
+        right: { num: cur.newNum, text: cur.text, type: 'same' },
+      })
+      i++
+    } else {
+      const removed: DiffLine[] = []
+      const added: DiffLine[] = []
+      while (i < lines.length && lines[i].type !== 'same') {
+        if (lines[i].type === 'remove') removed.push(lines[i])
+        else added.push(lines[i])
+        i++
+      }
+      const maxLen = Math.max(removed.length, added.length)
+      for (let k = 0; k < maxLen; k++) {
+        rows.push({
+          left: removed[k]
+            ? { num: removed[k].oldNum, text: removed[k].text, type: 'remove' }
+            : { text: '', type: 'empty' },
+          right: added[k]
+            ? { num: added[k].newNum, text: added[k].text, type: 'add' }
+            : { text: '', type: 'empty' },
+        })
+      }
+    }
+  }
+  return rows
 }
 
 interface UpgradeStatus {
@@ -175,6 +320,13 @@ export function SystemView({ refreshTick }: SystemViewProps) {
   const [revisions, setRevisions] = useState<ConfigRevision[]>([])
   const [inspectRev, setInspectRev] = useState<{ revision: ConfigRevision; state: any } | null>(null)
   const [confirmRollbackId, setConfirmRollbackId] = useState<number | null>(null)
+  const [diffModalOpen, setDiffModalOpen] = useState(false)
+  const [diffRevId, setDiffRevId] = useState<number | null>(null)
+  const [diffAgainst, setDiffAgainst] = useState<'prev' | 'current'>('prev')
+  const [diffViewMode, setDiffViewMode] = useState<'side-by-side' | 'unified'>('side-by-side')
+  const [diffData, setDiffData] = useState<RevisionDiffPayload | null>(null)
+  const [diffLoading, setDiffLoading] = useState(false)
+  const [diffError, setDiffError] = useState<string | null>(null)
 
   // Jelly Importer tab state
   const [jellyInputs, setJellyInputs] = useState({ kea4: '', kea6: '', adguard: '', radvd: '' })
@@ -188,11 +340,15 @@ export function SystemView({ refreshTick }: SystemViewProps) {
   const [newToken, setNewToken] = useState({ name: '', scope: 'readonly', expires_in_days: 90 })
   const [createdRawToken, setCreatedRawToken] = useState<string | null>(null)
 
-  // Host & Upgrades tab state
+  // Host, DB Maintenance & Upgrades tab state
   const [host, setHost] = useState<HostTelemetry | null>(null)
+  const [telemetryDbBytes, setTelemetryDbBytes] = useState<number | null>(null)
   const [upgrade, setUpgrade] = useState<UpgradeStatus | null>(null)
   const [upgradeBinaryPath, setUpgradeBinaryPath] = useState('')
   const [upgrading, setUpgrading] = useState(false)
+  const [downloadingBackup, setDownloadingBackup] = useState(false)
+  const [compactingDb, setCompactingDb] = useState(false)
+  const [lastCompactInfo, setLastCompactInfo] = useState<{ reclaimed: number; after?: number } | null>(null)
 
   const showToast = (msg: string) => {
     setToast(msg)
@@ -237,12 +393,22 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
   const loadHostAndUpgrade = useCallback(async () => {
     try {
-      const [hRes, uRes] = await Promise.allSettled([
+      const [hRes, uRes, ovRes] = await Promise.allSettled([
         apiFetch<HostTelemetry>('/api/v1/monitor/host'),
         apiFetch<UpgradeStatus>('/api/v1/system/upgrade'),
+        apiFetch<Record<string, any>>('/api/v1/monitor/overview'),
       ])
       if (hRes.status === 'fulfilled') setHost(hRes.value || null)
       if (uRes.status === 'fulfilled') setUpgrade(uRes.value || null)
+      const ovDb =
+        ovRes.status === 'fulfilled' && typeof ovRes.value?.db_size_bytes === 'number'
+          ? ovRes.value.db_size_bytes
+          : null
+      const hostDb =
+        hRes.status === 'fulfilled'
+          ? (hRes.value?.telemetry_db_size_bytes ?? hRes.value?.db_size_bytes ?? null)
+          : null
+      setTelemetryDbBytes(ovDb ?? hostDb)
     } catch (e: any) {
       setError(e?.message || 'Failed to load host/upgrade info')
     }
@@ -332,6 +498,91 @@ export function SystemView({ refreshTick }: SystemViewProps) {
       setInspectRev(data)
     } catch (e: any) {
       setError(e?.message || 'Failed to inspect revision')
+    }
+  }
+
+  const fetchRevisionDiff = async (id: number, against: 'prev' | 'current') => {
+    setDiffLoading(true)
+    setDiffError(null)
+    try {
+      const data = await apiFetch<RevisionDiffPayload>(
+        `/api/v1/revisions/${id}/diff?against=${encodeURIComponent(against)}`,
+      )
+      setDiffData(data || null)
+    } catch (e: any) {
+      setDiffData(null)
+      setDiffError(e?.message || 'Failed to load revision diff')
+    } finally {
+      setDiffLoading(false)
+    }
+  }
+
+  const handleOpenDiff = (id: number) => {
+    setDiffRevId(id)
+    setDiffAgainst('prev')
+    setDiffModalOpen(true)
+    fetchRevisionDiff(id, 'prev')
+  }
+
+  const handleSwitchDiffAgainst = (nextAgainst: 'prev' | 'current') => {
+    setDiffAgainst(nextAgainst)
+    if (diffRevId !== null) {
+      fetchRevisionDiff(diffRevId, nextAgainst)
+    }
+  }
+
+  const handleDownloadBackup = async () => {
+    setDownloadingBackup(true)
+    setError(null)
+    try {
+      const res = await fetch('/api/v1/system/backup', { credentials: 'include' })
+      if (!res.ok) {
+        const text = await res.text().catch(() => '')
+        throw new Error(text || `Backup download failed (HTTP ${res.status})`)
+      }
+      const blob = await res.blob()
+      const cd = res.headers.get('Content-Disposition') || ''
+      const match = /filename="?([^";]+)"?/i.exec(cd)
+      const filename = match?.[1] || `shepherd-config-${new Date().toISOString().slice(0, 10)}.db`
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      showToast(`Downloaded config backup (${filename}, ${formatBytes(blob.size)})`)
+    } catch (e: any) {
+      setError(e?.message || 'Failed to download config backup')
+    } finally {
+      setDownloadingBackup(false)
+    }
+  }
+
+  const handleCompactDB = async () => {
+    setCompactingDb(true)
+    setError(null)
+    try {
+      const res = await apiFetch<CompactResponse>('/api/v1/system/compact', { method: 'POST' })
+      const before = res?.before_bytes ?? res?.size_before_bytes
+      const after = res?.after_bytes ?? res?.size_after_bytes
+      const reclaimed =
+        res?.reclaimed_bytes ??
+        res?.freed_bytes ??
+        (typeof before === 'number' && typeof after === 'number' ? Math.max(0, before - after) : 0)
+      setLastCompactInfo({ reclaimed, after })
+      if (typeof after === 'number') setTelemetryDbBytes(after)
+      showToast(
+        reclaimed > 0
+          ? `Compacted telemetry DB — reclaimed ${formatBytes(reclaimed)}`
+          : 'Telemetry DB compacted (already optimal, 0 B reclaimed)',
+      )
+      await loadHostAndUpgrade()
+    } catch (e: any) {
+      setError(e?.message || 'Failed to compact telemetry DB')
+    } finally {
+      setCompactingDb(false)
     }
   }
 
@@ -694,6 +945,9 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          <button onClick={() => handleOpenDiff(r.id)} className="btn-secondary px-2 py-1 text-xs">
+                            <GitCompareArrows className="h-3 w-3 text-blue-400" /> Diff
+                          </button>
                           <button onClick={() => handleInspectRevision(r.id)} className="btn-secondary px-2 py-1 text-xs">
                             Inspect
                           </button>
@@ -718,6 +972,294 @@ export function SystemView({ refreshTick }: SystemViewProps) {
               </tbody>
             </table>
           </div>
+
+          {/* Side-by-Side / Unified Revision Diff Modal */}
+          {diffModalOpen && diffRevId !== null && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+              <div className="card flex max-h-[90vh] w-full max-w-6xl flex-col p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
+                  <div>
+                    <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      <GitCompareArrows className="h-4 w-4 text-blue-500" />
+                      Revision #{diffRevId} Diff
+                      {diffData?.against_id ? (
+                        <span className="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">
+                          (compared against #{diffData.against_id})
+                        </span>
+                      ) : null}
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Structured resource changes and line-by-line YAML comparison
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Compare Target Toggle */}
+                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-xs dark:bg-slate-950">
+                      <button
+                        onClick={() => handleSwitchDiffAgainst('prev')}
+                        className={`rounded-md px-2.5 py-1 font-medium transition ${
+                          diffAgainst === 'prev'
+                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+                            : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        vs Previous
+                      </button>
+                      <button
+                        onClick={() => handleSwitchDiffAgainst('current')}
+                        className={`rounded-md px-2.5 py-1 font-medium transition ${
+                          diffAgainst === 'current'
+                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+                            : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        vs Current Active
+                      </button>
+                    </div>
+
+                    {/* Side-by-Side / Unified Toggle */}
+                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-xs dark:bg-slate-950">
+                      <button
+                        onClick={() => setDiffViewMode('side-by-side')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                          diffViewMode === 'side-by-side'
+                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        <Columns2 className="h-3 w-3" /> Split
+                      </button>
+                      <button
+                        onClick={() => setDiffViewMode('unified')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                          diffViewMode === 'unified'
+                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        <Rows3 className="h-3 w-3" /> Unified
+                      </button>
+                    </div>
+
+                    <button
+                      onClick={() => setDiffModalOpen(false)}
+                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-3 flex-1 overflow-y-auto space-y-3">
+                  {diffLoading ? (
+                    <div className="flex items-center justify-center py-12 text-xs text-slate-400">
+                      <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+                      Computing revision diff...
+                    </div>
+                  ) : diffError ? (
+                    <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-400">
+                      {diffError}
+                    </div>
+                  ) : diffData ? (
+                    (() => {
+                      const structured = diffData.diff || {
+                        changed: Boolean(diffData.changed),
+                        summary: diffData.summary || '',
+                        changes: Array.isArray(diffData.changes) ? diffData.changes : [],
+                      }
+                      const changes = structured.changes || []
+                      const addCount = changes.filter((c) => c.action === 'add').length
+                      const updCount = changes.filter((c) => c.action === 'update').length
+                      const remCount = changes.filter((c) => c.action === 'remove').length
+
+                      const leftYAML =
+                        diffData.from_yaml ??
+                        diffData.base_yaml ??
+                        diffData.old_yaml ??
+                        diffData.left_yaml ??
+                        (diffData.from_state ? toYAML(diffData.from_state) : undefined)
+                      const rightYAML =
+                        diffData.to_yaml ??
+                        diffData.target_yaml ??
+                        diffData.new_yaml ??
+                        diffData.right_yaml ??
+                        (diffData.to_state ? toYAML(diffData.to_state) : undefined)
+                      const rawUnified = diffData.unified_diff ?? diffData.yaml_diff
+
+                      const computedLines =
+                        typeof leftYAML === 'string' && typeof rightYAML === 'string'
+                          ? computeLineDiff(leftYAML, rightYAML)
+                          : null
+                      const sideRows = computedLines ? toSideBySide(computedLines) : null
+
+                      return (
+                        <>
+                          {/* Structured Change Badges */}
+                          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                {structured.summary || (changes.length > 0 ? `${changes.length} structured change(s)` : 'No structural differences')}
+                              </span>
+                              <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-500">
+                                  +{addCount} added
+                                </span>
+                                <span className="rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-500">
+                                  ~{updCount} updated
+                                </span>
+                                <span className="rounded bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-400">
+                                  -{remCount} removed
+                                </span>
+                              </div>
+                            </div>
+
+                            {changes.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {changes.map((c, idx) => (
+                                  <span
+                                    key={idx}
+                                    title={c.detail || `${c.action} ${c.kind} ${c.id}`}
+                                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] ${
+                                      c.action === 'add'
+                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                                        : c.action === 'remove'
+                                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-400'
+                                          : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+                                    }`}
+                                  >
+                                    <span className="font-bold">
+                                      {c.action === 'add' ? '+' : c.action === 'remove' ? '-' : '~'}
+                                    </span>
+                                    <span className="opacity-75">{c.kind}</span>
+                                    <span className="font-semibold">{c.id}</span>
+                                    {c.detail ? <span className="opacity-75">({c.detail})</span> : null}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* YAML Diff View */}
+                          {computedLines && diffViewMode === 'side-by-side' && sideRows ? (
+                            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
+                              <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-100 text-[11px] font-semibold text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
+                                <div className="border-r border-slate-200 px-3 py-1.5 dark:border-slate-800">
+                                  {diffAgainst === 'prev'
+                                    ? `Base (Previous${diffData.against_id ? ` #${diffData.against_id}` : ''})`
+                                    : `Revision #${diffRevId}`}
+                                </div>
+                                <div className="px-3 py-1.5">
+                                  {diffAgainst === 'prev' ? `Target (Revision #${diffRevId})` : 'Current Active State'}
+                                </div>
+                              </div>
+                              <div className="max-h-[460px] overflow-auto bg-slate-950 font-mono text-[11px] leading-5 text-slate-200">
+                                {sideRows.map((row, idx) => (
+                                  <div key={idx} className="grid grid-cols-2 border-b border-slate-900/60">
+                                    <div
+                                      className={`flex border-r border-slate-800/80 ${
+                                        row.left?.type === 'remove'
+                                          ? 'bg-rose-500/15 text-rose-200'
+                                          : row.left?.type === 'empty'
+                                            ? 'bg-slate-900/40'
+                                            : ''
+                                      }`}
+                                    >
+                                      <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
+                                        {row.left?.num ?? ''}
+                                      </span>
+                                      <span className="w-4 shrink-0 select-none text-center font-bold text-rose-400">
+                                        {row.left?.type === 'remove' ? '-' : ''}
+                                      </span>
+                                      <span className="whitespace-pre pr-2">{row.left?.text ?? ''}</span>
+                                    </div>
+                                    <div
+                                      className={`flex ${
+                                        row.right?.type === 'add'
+                                          ? 'bg-emerald-500/15 text-emerald-200'
+                                          : row.right?.type === 'empty'
+                                            ? 'bg-slate-900/40'
+                                            : ''
+                                      }`}
+                                    >
+                                      <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
+                                        {row.right?.num ?? ''}
+                                      </span>
+                                      <span className="w-4 shrink-0 select-none text-center font-bold text-emerald-400">
+                                        {row.right?.type === 'add' ? '+' : ''}
+                                      </span>
+                                      <span className="whitespace-pre pr-2">{row.right?.text ?? ''}</span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ) : computedLines ? (
+                            <div className="max-h-[480px] overflow-auto rounded-xl border border-slate-200 bg-slate-950 font-mono text-[11px] leading-5 text-slate-200 dark:border-slate-800">
+                              {computedLines.map((line, idx) => (
+                                <div
+                                  key={idx}
+                                  className={`flex ${
+                                    line.type === 'add'
+                                      ? 'bg-emerald-500/15 text-emerald-200'
+                                      : line.type === 'remove'
+                                        ? 'bg-rose-500/15 text-rose-200'
+                                        : ''
+                                  }`}
+                                >
+                                  <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
+                                    {line.oldNum ?? ''}
+                                  </span>
+                                  <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
+                                    {line.newNum ?? ''}
+                                  </span>
+                                  <span
+                                    className={`w-5 shrink-0 select-none text-center font-bold ${
+                                      line.type === 'add'
+                                        ? 'text-emerald-400'
+                                        : line.type === 'remove'
+                                          ? 'text-rose-400'
+                                          : 'text-slate-600'
+                                    }`}
+                                  >
+                                    {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+                                  </span>
+                                  <span className="whitespace-pre pr-3">{line.text}</span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : rawUnified ? (
+                            <div className="max-h-[480px] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] leading-5 dark:border-slate-800">
+                              {rawUnified.split('\n').map((line, idx) => (
+                                <div
+                                  key={idx}
+                                  className={`whitespace-pre px-1.5 ${
+                                    line.startsWith('+') && !line.startsWith('+++')
+                                      ? 'bg-emerald-500/15 text-emerald-300'
+                                      : line.startsWith('-') && !line.startsWith('---')
+                                        ? 'bg-rose-500/15 text-rose-300'
+                                        : line.startsWith('@@')
+                                          ? 'bg-blue-500/10 text-cyan-300'
+                                          : 'text-slate-300'
+                                  }`}
+                                >
+                                  {line || ' '}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                              No YAML line diff available for this revision.
+                            </div>
+                          )}
+                        </>
+                      )
+                    })()
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Inspect Revision Modal */}
           {inspectRev && (
@@ -1169,6 +1711,67 @@ export function SystemView({ refreshTick }: SystemViewProps) {
             </div>
           </div>
 
+          {/* Database Backup & Maintenance Card */}
+          <div className="card p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-400">
+                  <Database className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Database Backup &amp; Maintenance
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Snapshot Shepherd&apos;s SQLite configuration database or reclaim disk space via telemetry compaction
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleDownloadBackup}
+                  disabled={downloadingBackup}
+                  className="btn-secondary text-xs"
+                >
+                  <Download className={`h-3.5 w-3.5 ${downloadingBackup ? 'animate-bounce' : ''}`} />
+                  {downloadingBackup ? 'Downloading...' : 'Download Config Backup (.db)'}
+                </button>
+                <button
+                  onClick={handleCompactDB}
+                  disabled={compactingDb}
+                  className="btn-primary text-xs"
+                >
+                  <Sparkles className={`h-3.5 w-3.5 ${compactingDb ? 'animate-spin' : ''}`} />
+                  {compactingDb ? 'Compacting...' : 'Compact Telemetry DB'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-slate-500 dark:text-slate-400">Telemetry DB Size</div>
+                <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-slate-100">
+                  {telemetryDbBytes !== null ? formatBytes(telemetryDbBytes) : '—'}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-slate-500 dark:text-slate-400">Last Compaction Reclaimed</div>
+                <div className="mt-1 font-mono text-base font-bold text-emerald-500">
+                  {lastCompactInfo ? formatBytes(lastCompactInfo.reclaimed) : '—'}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-slate-500 dark:text-slate-400">Backup Format</div>
+                <div className="mt-1 font-mono text-sm font-semibold text-slate-800 dark:text-slate-200">
+                  SQLite WAL Snapshot (.db)
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Host Interfaces Table */}
           {host?.interfaces && host.interfaces.length > 0 && (
             <div className="card overflow-hidden">
@@ -1189,7 +1792,8 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono">
                     {host.interfaces.map((iface, i) => {
                       const ifName = iface.name || iface.interface || `eth${i}`
-                      const isUp = iface.up ?? iface.state?.toLowerCase() === 'up'
+                      const stateText = iface.state || iface.oper_state
+                      const isUp = iface.up ?? stateText?.toLowerCase() === 'up'
                       return (
                         <tr key={ifName}>
                           <td className="px-4 py-2 font-semibold">{ifName}</td>
@@ -1199,7 +1803,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                                 isUp ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-500/15 text-slate-400'
                               }`}
                             >
-                              {iface.state || (isUp ? 'up' : 'down')}
+                              {stateText || (isUp ? 'up' : 'down')}
                             </span>
                           </td>
                           <td className="px-4 py-2 text-[11px] text-slate-400">

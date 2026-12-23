@@ -213,6 +213,22 @@ export interface TopologyGraph {
   warnings?: string[]
 }
 
+export interface DeviceDNSStats {
+  device_id?: string
+  device_name?: string
+  hostname?: string
+  client_ip?: string
+  total_queries?: number
+  queries?: number
+  total?: number
+  blocked_queries?: number
+  blocked?: number
+  cached_queries?: number
+  blocked_pct?: number
+  block_pct?: number
+  last_query_at?: string
+}
+
 export interface WSEvent {
   type: string
   timestamp: string
@@ -312,8 +328,10 @@ export function formatBytes(bytes?: number): string {
 }
 
 export function timeAgo(iso?: string): string {
-  if (!iso) return '—'
-  const diff = (Date.now() - new Date(iso).getTime()) / 1000
+  if (!iso || iso.startsWith('0001-')) return '—'
+  const ts = new Date(iso).getTime()
+  if (!Number.isFinite(ts) || ts <= 0) return '—'
+  const diff = (Date.now() - ts) / 1000
   if (diff < 0) return 'just now'
   if (diff < 60) return `${Math.floor(diff)}s ago`
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`

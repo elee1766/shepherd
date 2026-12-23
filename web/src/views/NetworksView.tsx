@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  CheckCircle2,
   Edit2,
   Layers,
   Network as NetworkIcon,
+  Pin,
   Plus,
   Radio,
   RefreshCw,
@@ -81,7 +83,14 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
   const [leaseSearch, setLeaseSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [toast, setToast] = useState<string | null>(null)
   const [revokingIp, setRevokingIp] = useState<string | null>(null)
+  const [makingStaticIp, setMakingStaticIp] = useState<string | null>(null)
+
+  const showToast = (msg: string) => {
+    setToast(msg)
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800)
+  }
 
   const [modalOpen, setModalOpen] = useState(false)
   const [editNet, setEditNet] = useState<Network>(emptyNetwork)
@@ -194,11 +203,28 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
     setRevokingIp(ip)
     try {
       await apiFetch(`/api/v1/leases/${encodeURIComponent(ip)}`, { method: 'DELETE' })
+      showToast(`Lease ${ip} revoked`)
       await loadAll()
     } catch (e: any) {
       setError(e?.message || 'Failed to revoke lease')
     } finally {
       setRevokingIp(null)
+    }
+  }
+
+  const makeLeaseStatic = async (lease: Lease) => {
+    setMakingStaticIp(lease.ip)
+    setError(null)
+    try {
+      await apiFetch(`/api/v1/leases/${encodeURIComponent(lease.ip)}/make-static`, { method: 'POST' })
+      showToast(
+        `Converted ${lease.ip}${lease.hostname ? ` (${lease.hostname})` : ''} to a static reservation`,
+      )
+      await loadAll()
+    } catch (e: any) {
+      setError(e?.message || 'Failed to convert lease to static reservation')
+    } finally {
+      setMakingStaticIp(null)
     }
   }
 
@@ -210,6 +236,12 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
           <button onClick={() => setError(null)} className="text-xs underline">
             Dismiss
           </button>
+        </div>
+      )}
+      {toast && (
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-400">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          {toast}
         </div>
       )}
 
@@ -517,14 +549,27 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
                     <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {l.expires_at ? new Date(l.expires_at).toLocaleString() : '—'}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
-                      <button
-                        onClick={() => revokeLease(l.ip)}
-                        disabled={revokingIp === l.ip}
-                        className="btn-secondary px-2 py-1 text-xs text-rose-400"
-                      >
-                        {revokingIp === l.ip ? '...' : 'Revoke'}
-                      </button>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        {!l.is_static && l.state === 'active' && (
+                          <button
+                            onClick={() => makeLeaseStatic(l)}
+                            disabled={makingStaticIp === l.ip}
+                            className="inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-500 transition hover:bg-blue-500/20 disabled:opacity-50 dark:text-blue-400"
+                            title="Convert this active DHCP lease into a static reservation"
+                          >
+                            <Pin className="h-3 w-3" />
+                            {makingStaticIp === l.ip ? 'Pinning...' : 'Make Static'}
+                          </button>
+                        )}
+                        <button
+                          onClick={() => revokeLease(l.ip)}
+                          disabled={revokingIp === l.ip}
+                          className="btn-secondary px-2 py-1 text-xs text-rose-400"
+                        >
+                          {revokingIp === l.ip ? '...' : 'Revoke'}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))

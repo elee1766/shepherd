@@ -288,18 +288,9 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
             />
           )}
 
-          {/* Legend */}
-          <div className="mt-2.5 flex flex-wrap items-center gap-4 px-1 text-xs text-slate-500 dark:text-slate-400">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-5 bg-emerald-500" /> WAN Uplink
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-5 bg-blue-500" /> Wired Ethernet
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-5 border-t-2 border-dashed border-purple-500" /> Wi-Fi Client
-            </span>
-            <span className="ml-auto text-[11px]">Drag canvas to pan · Scroll to zoom · Click a node to inspect</span>
+          {/* Hint bar */}
+          <div className="mt-2 flex items-center justify-end px-1 text-[11px] text-slate-500 dark:text-slate-400">
+            Drag canvas to pan · Scroll to zoom · Click a node to inspect
           </div>
         </div>
 
