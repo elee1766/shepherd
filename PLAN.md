@@ -45,7 +45,7 @@ Update checkboxes as each milestone passes all its Definition of Done verificati
   - Instant lease/neighbor → DNS `A`/`AAAA`/`PTR` sync via Event Bus
   - *Gate:* `go test -race ./internal/dhcp4/... ./internal/dhcp6/... ./internal/ra/... ./internal/discovery/...` passes; full DORA/SARR/RA/PD-shift/lease-to-DNS integration tests green.
 
-- [ ] **M4 — Self-Contained Traffic Monitor, SQLite TSDB & In-UI Alerts**
+- [x] **M4 — Self-Contained Traffic Monitor, SQLite TSDB & In-UI Alerts**
   - Conntrack/netlink per-device bandwidth & active flow attribution + `/sys/class/net` interface stats + DNS-to-flow correlation
   - WAN latency/jitter/loss/IP/PD probes & host CPU/RAM/disk/link telemetry
   - SQLite downsampled TSDB (`10s`/24h, `1m`/7d, `1h`/90d) + retention pruner + optional `/metrics`
