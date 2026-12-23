@@ -9,7 +9,7 @@ all: web-build build
 
 web-build:
 	@if [ -f web/package.json ]; then \
-		npm --prefix web run build; \
+		npm --prefix web run build && touch web/dist/.gitkeep; \
 	fi
 
 build:
