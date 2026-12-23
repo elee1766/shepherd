@@ -23,6 +23,7 @@ const (
 	defaultTrafficInterval  = 10 * time.Second
 	defaultWANProbeInterval = 15 * time.Second
 	wanHistoryWindow        = 60
+	conntrackAcctWarning    = "net.netfilter.nf_conntrack_acct is 0 — per-device traffic byte counters require running 'sysctl -w net.netfilter.nf_conntrack_acct=1' (and persisting in /etc/sysctl.d/99-shepherd.conf)"
 )
 
 // Options configures the traffic & health monitoring Service.
@@ -263,6 +264,10 @@ func (s *Service) Overview() any {
 	} else {
 		ov.Host.Interfaces = []InterfaceStats{}
 	}
+	ov.Host.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.Host.ConntrackAccountingEnabled)
+	ov.Host.Warnings = cloneStrings(s.overview.Host.Warnings)
+	ov.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.ConntrackAccountingEnabled)
+	ov.Warnings = cloneStrings(s.overview.Warnings)
 	if s.stores != nil && s.stores.Telemetry != nil {
 		ov.DBSizeBytes = s.stores.Telemetry.SizeBytes()
 	}
@@ -318,6 +323,8 @@ func (s *Service) HostHealth() any {
 	} else {
 		cp.Interfaces = []InterfaceStats{}
 	}
+	cp.ConntrackAccountingEnabled = cloneBoolPtr(s.hostHealth.ConntrackAccountingEnabled)
+	cp.Warnings = cloneStrings(s.hostHealth.Warnings)
 	return cp
 }
 
@@ -679,20 +686,28 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		}
 		s.prevIface = nextPrevIface
 
+		acctEnabled := cloneBoolPtr(rawHost.ConntrackAccountingEnabled)
+		var warnings []string
+		if acctEnabled != nil && !*acctEnabled {
+			warnings = append(warnings, conntrackAcctWarning)
+		}
+
 		hostSnap = HostHealthSnapshot{
-			CPUPct:         cpuPct,
-			MemUsedBytes:   memUsed,
-			MemTotalBytes:  rawHost.MemTotalBytes,
-			MemPct:         memPct,
-			DiskUsedBytes:  diskUsed,
-			DiskTotalBytes: rawHost.DiskTotalBytes,
-			DiskPct:        diskPct,
-			Load1:          rawHost.Load1,
-			Load5:          rawHost.Load5,
-			Load15:         rawHost.Load15,
-			UptimeSec:      rawHost.UptimeSec,
-			Interfaces:     ifaces,
-			SampledAt:      now,
+			CPUPct:                     cpuPct,
+			MemUsedBytes:               memUsed,
+			MemTotalBytes:              rawHost.MemTotalBytes,
+			MemPct:                     memPct,
+			DiskUsedBytes:              diskUsed,
+			DiskTotalBytes:             rawHost.DiskTotalBytes,
+			DiskPct:                    diskPct,
+			Load1:                      rawHost.Load1,
+			Load5:                      rawHost.Load5,
+			Load15:                     rawHost.Load15,
+			UptimeSec:                  rawHost.UptimeSec,
+			Interfaces:                 ifaces,
+			ConntrackAccountingEnabled: acctEnabled,
+			Warnings:                   warnings,
+			SampledAt:                  now,
 		}
 	}
 
@@ -723,16 +738,18 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	s.deviceFlows = devFlowLists
 	s.hostHealth = hostSnap
 	s.overview = OverviewSnapshot{
-		WAN:           s.wanHealth,
-		TotalRxBps:    totalRxBps,
-		TotalTxBps:    totalTxBps,
-		ActiveClients: activeClients,
-		TotalDevices:  len(devStatsList),
-		ActiveFlows:   totalActiveFlows,
-		DNS:           dnsSum,
-		Host:          hostSnap,
-		DBSizeBytes:   dbSize,
-		UpdatedAt:     now,
+		WAN:                        s.wanHealth,
+		TotalRxBps:                 totalRxBps,
+		TotalTxBps:                 totalTxBps,
+		ActiveClients:              activeClients,
+		TotalDevices:               len(devStatsList),
+		ActiveFlows:                totalActiveFlows,
+		DNS:                        dnsSum,
+		Host:                       hostSnap,
+		ConntrackAccountingEnabled: cloneBoolPtr(hostSnap.ConntrackAccountingEnabled),
+		Warnings:                   cloneStrings(hostSnap.Warnings),
+		DBSizeBytes:                dbSize,
+		UpdatedAt:                  now,
 	}
 	s.hasTrafficSample = true
 	s.lastTrafficAt = now
@@ -1232,4 +1249,19 @@ func minUint64(a, b uint64) uint64 {
 		return a
 	}
 	return b
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]string(nil), in...)
 }

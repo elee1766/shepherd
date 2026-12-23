@@ -90,9 +90,10 @@ func ipToString(ip net.IP) string {
 
 // LinuxHostReader reads host CPU, memory, load, uptime, disk, and /sys/class/net counters.
 type LinuxHostReader struct {
-	ProcRoot string
-	SysRoot  string
-	DiskPath string
+	ProcRoot          string
+	SysRoot           string
+	DiskPath          string
+	ConntrackAcctPath string
 }
 
 func NewLinuxHostReader() *LinuxHostReader {
@@ -145,7 +146,29 @@ func (r *LinuxHostReader) ReadHost(ctx context.Context) (RawHostStats, error) {
 	if ifaces, err := readSysNetInterfaces(filepath.Join(sysRoot, "class", "net")); err == nil {
 		stats.Interfaces = ifaces
 	}
+	acctPath := r.ConntrackAcctPath
+	if acctPath == "" {
+		acctPath = filepath.Join(procRoot, "sys", "net", "netfilter", "nf_conntrack_acct")
+	}
+	stats.ConntrackAccountingEnabled = readConntrackAcct(acctPath)
 	return stats, nil
+}
+
+func readConntrackAcct(path string) *bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case "0":
+		v := false
+		return &v
+	case "1":
+		v := true
+		return &v
+	default:
+		return nil
+	}
 }
 
 func readProcStat(path string) (RawCPUStats, error) {

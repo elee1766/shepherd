@@ -35,6 +35,22 @@ func (s *TelemetryStore) SizeBytes() int64 {
 	return total
 }
 
+// Compact checkpoints the WAL and runs VACUUM on telemetry.db, returning disk sizes before and after.
+func (s *TelemetryStore) Compact(ctx context.Context) (beforeBytes, afterBytes int64, err error) {
+	beforeBytes = s.SizeBytes()
+	if _, err = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return beforeBytes, s.SizeBytes(), fmt.Errorf("wal_checkpoint: %w", err)
+	}
+	if _, err = s.db.ExecContext(ctx, `VACUUM`); err != nil {
+		return beforeBytes, s.SizeBytes(), fmt.Errorf("vacuum: %w", err)
+	}
+	if _, err = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return beforeBytes, s.SizeBytes(), fmt.Errorf("post-vacuum wal_checkpoint: %w", err)
+	}
+	afterBytes = s.SizeBytes()
+	return beforeBytes, afterBytes, nil
+}
+
 func (s *TelemetryStore) migrate(ctx context.Context) error {
 	return runMigrations(ctx, s.db, []migration{
 		{
@@ -199,6 +215,28 @@ func (s *TelemetryStore) ListLeases(ctx context.Context, family int, activeOnly 
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+func (s *TelemetryStore) GetLeaseByIP(ctx context.Context, ip string) (*model.Lease, error) {
+	var l model.Lease
+	var isStatic int
+	var acq, exp string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, family, network_id, ip, mac, duid, hostname, device_id, pool_name, is_static, acquired_at, expires_at, state
+		FROM leases WHERE ip = ?
+	`, strings.TrimSpace(ip)).Scan(
+		&l.ID, &l.Family, &l.NetworkID, &l.IP, &l.MAC, &l.DUID, &l.Hostname, &l.DeviceID, &l.PoolName, &isStatic, &acq, &exp, &l.State,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.IsStatic = isStatic != 0
+	l.AcquiredAt, _ = time.Parse(time.RFC3339Nano, acq)
+	l.ExpiresAt, _ = time.Parse(time.RFC3339Nano, exp)
+	return &l, nil
 }
 
 func (s *TelemetryStore) DeleteLeaseByIP(ctx context.Context, ip string) error {

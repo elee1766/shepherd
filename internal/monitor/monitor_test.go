@@ -2,6 +2,7 @@ package monitor_test
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net"
 	"net/http"
@@ -619,4 +620,108 @@ func TestInboundDNATAndLifecycleStartStop(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 	svc.Stop()
 	svc.Stop() // idempotent
+}
+
+func TestConntrackAccountingDetection(t *testing.T) {
+	ctx := context.Background()
+	st, reg, evBus := setupMonitorEnv(t)
+
+	root := t.TempDir()
+	procDir := filepath.Join(root, "proc")
+	netfilterDir := filepath.Join(procDir, "sys", "net", "netfilter")
+	if err := os.MkdirAll(netfilterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	acctPath := filepath.Join(netfilterDir, "nf_conntrack_acct")
+
+	reader := &monitor.LinuxHostReader{
+		ProcRoot: procDir,
+		SysRoot:  filepath.Join(root, "sys"),
+		DiskPath: root,
+	}
+	svc := monitor.NewService(monitor.Options{
+		Registry:  reg,
+		Stores:    st,
+		Bus:       evBus,
+		Conntrack: &scriptedConntrack{},
+		Host:      reader,
+		WAN:       &scriptedWAN{},
+	})
+
+	t0 := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+
+	// 1. When nf_conntrack_acct is absent, field is nil and omitted with no warning.
+	if err := svc.SampleTraffic(ctx, t0); err != nil {
+		t.Fatalf("SampleTraffic (absent): %v", err)
+	}
+	hostSnap := svc.HostHealth().(monitor.HostHealthSnapshot)
+	ovSnap := svc.Overview().(monitor.OverviewSnapshot)
+	if hostSnap.ConntrackAccountingEnabled != nil || len(hostSnap.Warnings) != 0 {
+		t.Fatalf("absent file: got host acct=%v warnings=%v, want nil / empty", hostSnap.ConntrackAccountingEnabled, hostSnap.Warnings)
+	}
+	if ovSnap.ConntrackAccountingEnabled != nil || len(ovSnap.Warnings) != 0 {
+		t.Fatalf("absent file: got overview acct=%v warnings=%v, want nil / empty", ovSnap.ConntrackAccountingEnabled, ovSnap.Warnings)
+	}
+
+	// 2. When nf_conntrack_acct == "0", ConntrackAccountingEnabled=false and actionable warning is emitted.
+	if err := os.WriteFile(acctPath, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SampleTraffic(ctx, t0.Add(10*time.Second)); err != nil {
+		t.Fatalf("SampleTraffic (0): %v", err)
+	}
+	const wantWarning = "net.netfilter.nf_conntrack_acct is 0 — per-device traffic byte counters require running 'sysctl -w net.netfilter.nf_conntrack_acct=1' (and persisting in /etc/sysctl.d/99-shepherd.conf)"
+
+	hostSnap = svc.HostHealth().(monitor.HostHealthSnapshot)
+	ovSnap = svc.Overview().(monitor.OverviewSnapshot)
+	if hostSnap.ConntrackAccountingEnabled == nil || *hostSnap.ConntrackAccountingEnabled {
+		t.Fatalf("acct=0: host ConntrackAccountingEnabled = %v, want false", hostSnap.ConntrackAccountingEnabled)
+	}
+	if len(hostSnap.Warnings) != 1 || hostSnap.Warnings[0] != wantWarning {
+		t.Fatalf("acct=0: host warnings = %q, want [%q]", hostSnap.Warnings, wantWarning)
+	}
+	if ovSnap.ConntrackAccountingEnabled == nil || *ovSnap.ConntrackAccountingEnabled {
+		t.Fatalf("acct=0: overview ConntrackAccountingEnabled = %v, want false", ovSnap.ConntrackAccountingEnabled)
+	}
+	if len(ovSnap.Warnings) != 1 || ovSnap.Warnings[0] != wantWarning {
+		t.Fatalf("acct=0: overview warnings = %q, want [%q]", ovSnap.Warnings, wantWarning)
+	}
+
+	rawJSON, err := json.Marshal(ovSnap)
+	if err != nil {
+		t.Fatalf("marshal overview: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"conntrack_accounting_enabled":false`) {
+		t.Errorf("overview JSON missing conntrack_accounting_enabled:false: %s", string(rawJSON))
+	}
+
+	// 3. When nf_conntrack_acct == "1", ConntrackAccountingEnabled=true with no warnings.
+	if err := os.WriteFile(acctPath, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SampleTraffic(ctx, t0.Add(20*time.Second)); err != nil {
+		t.Fatalf("SampleTraffic (1): %v", err)
+	}
+	hostSnap = svc.HostHealth().(monitor.HostHealthSnapshot)
+	ovSnap = svc.Overview().(monitor.OverviewSnapshot)
+	if hostSnap.ConntrackAccountingEnabled == nil || !*hostSnap.ConntrackAccountingEnabled {
+		t.Fatalf("acct=1: host ConntrackAccountingEnabled = %v, want true", hostSnap.ConntrackAccountingEnabled)
+	}
+	if len(hostSnap.Warnings) != 0 {
+		t.Fatalf("acct=1: host warnings = %v, want empty", hostSnap.Warnings)
+	}
+	if ovSnap.ConntrackAccountingEnabled == nil || !*ovSnap.ConntrackAccountingEnabled {
+		t.Fatalf("acct=1: overview ConntrackAccountingEnabled = %v, want true", ovSnap.ConntrackAccountingEnabled)
+	}
+	if len(ovSnap.Warnings) != 0 {
+		t.Fatalf("acct=1: overview warnings = %v, want empty", ovSnap.Warnings)
+	}
+
+	rawJSON, err = json.Marshal(ovSnap)
+	if err != nil {
+		t.Fatalf("marshal overview: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"conntrack_accounting_enabled":true`) || strings.Contains(string(rawJSON), `"warnings"`) {
+		t.Errorf("acct=1 overview JSON unexpected: %s", string(rawJSON))
+	}
 }

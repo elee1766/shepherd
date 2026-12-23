@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -226,5 +228,347 @@ func TestAuthScopesDeclarativeYAMLAndWebSocketFlow(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("set dns pause expected 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestSystemBackupCompactRevisionDiffMakeStaticAndDNSDevices(t *testing.T) {
+	ts, stores, reg, authSvc, _ := newTestAPI(t)
+	ctx := context.Background()
+
+	if _, err := authSvc.BootstrapAdmin(ctx, "admin", "supersecretpassword"); err != nil {
+		t.Fatalf("bootstrap admin: %v", err)
+	}
+	adminTok, _, err := authSvc.CreateAPIToken(ctx, "admin-tok", auth.ScopeAdmin, "admin", nil)
+	if err != nil {
+		t.Fatalf("admin token: %v", err)
+	}
+	roTok, _, err := authSvc.CreateAPIToken(ctx, "ro-tok", auth.ScopeReadOnly, "admin", nil)
+	if err != nil {
+		t.Fatalf("ro token: %v", err)
+	}
+
+	// Seed a LAN network (IPv4 + static IPv6) -> revision 2
+	_, err = reg.Mutate(ctx, "admin", "add lan network", func(st *model.DesiredState) error {
+		st.Networks = append(st.Networks, model.Network{
+			ID:            "lan",
+			Name:          "Main LAN",
+			Interface:     "br0",
+			Enabled:       true,
+			IPv4CIDR:      "192.168.10.0/24",
+			IPv4Gateway:   "192.168.10.1",
+			DHCPv4Enabled: true,
+			IPv6Mode:      "static",
+			IPv6Prefix:    "2001:db8:10::/64",
+			DHCPv6Enabled: true,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed lan: %v", err)
+	}
+
+	// Add an initial known device -> revision 3
+	_, err = reg.UpsertDevice(ctx, model.Device{
+		ID:       "dev-alpha",
+		Hostname: "alpha",
+		MACs:     []string{"aa:bb:cc:dd:ee:01"},
+		Groups:   []string{"trusted"},
+		Reservations: []model.Reservation{
+			{NetworkID: "lan", IPv4: "192.168.10.10"},
+		},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("seed alpha: %v", err)
+	}
+
+	// --- 1. GET /api/v1/dns/devices (DNS == nil returns empty array) ---
+	resp := doReq(t, "GET", ts.URL+"/api/v1/dns/devices", roTok, "", nil)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/dns/devices status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if strings.TrimSpace(string(body)) != "[]" {
+		t.Fatalf("GET /api/v1/dns/devices = %q, want []", strings.TrimSpace(string(body)))
+	}
+
+	// --- 2. GET /api/v1/revisions/{id}/diff ---
+	// 2a. Diff revision 3 against prev (revision 2): should show +1 added device alpha.
+	resp = doReq(t, "GET", ts.URL+"/api/v1/revisions/3/diff?against=prev", roTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("diff rev 3 vs prev status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var diffResp struct {
+		FromRevision int64              `json:"from_revision"`
+		ToRevision   int64              `json:"to_revision"`
+		Diff         registry.StateDiff `json:"diff"`
+		FromYAML     string             `json:"from_yaml"`
+		ToYAML       string             `json:"to_yaml"`
+	}
+	if err := json.Unmarshal(body, &diffResp); err != nil {
+		t.Fatalf("unmarshal diff resp: %v", err)
+	}
+	if diffResp.FromRevision != 2 || diffResp.ToRevision != 3 || !diffResp.Diff.Changed {
+		t.Fatalf("unexpected diff meta: from=%d to=%d diff=%+v", diffResp.FromRevision, diffResp.ToRevision, diffResp.Diff)
+	}
+	foundAlphaAdd := false
+	for _, ch := range diffResp.Diff.Changes {
+		if ch.Kind == "device" && ch.Action == "add" && ch.ID == "alpha" {
+			foundAlphaAdd = true
+		}
+	}
+	if !foundAlphaAdd {
+		t.Fatalf("expected device add alpha in diff changes, got %+v", diffResp.Diff.Changes)
+	}
+	var fromSt, toSt model.DesiredState
+	if err := yaml.Unmarshal([]byte(diffResp.FromYAML), &fromSt); err != nil {
+		t.Fatalf("unmarshal from_yaml: %v", err)
+	}
+	if err := yaml.Unmarshal([]byte(diffResp.ToYAML), &toSt); err != nil {
+		t.Fatalf("unmarshal to_yaml: %v", err)
+	}
+	if len(fromSt.Devices) != 0 || len(toSt.Devices) != 1 || toSt.Devices[0].Hostname != "alpha" {
+		t.Fatalf("yaml states mismatch: from=%d to=%d", len(fromSt.Devices), len(toSt.Devices))
+	}
+
+	// 2b. Diff revision 1 against default (current active state = revision 3).
+	resp = doReq(t, "GET", ts.URL+"/api/v1/revisions/1/diff", roTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("diff rev 1 vs current status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if err := json.Unmarshal(body, &diffResp); err != nil {
+		t.Fatalf("unmarshal default diff resp: %v", err)
+	}
+	if diffResp.FromRevision != 3 || diffResp.ToRevision != 1 || !diffResp.Diff.Changed {
+		t.Fatalf("default diff unexpected: from=%d to=%d changed=%v", diffResp.FromRevision, diffResp.ToRevision, diffResp.Diff.Changed)
+	}
+
+	// 2c. Explicit against=<otherID>: rev 3 vs rev 1.
+	resp = doReq(t, "GET", ts.URL+"/api/v1/revisions/3/diff?against=1", roTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("diff rev 3 vs 1 status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if err := json.Unmarshal(body, &diffResp); err != nil {
+		t.Fatalf("unmarshal explicit diff resp: %v", err)
+	}
+	if diffResp.FromRevision != 1 || diffResp.ToRevision != 3 || len(diffResp.Diff.Changes) < 2 {
+		t.Fatalf("explicit diff unexpected: %+v", diffResp)
+	}
+
+	// --- 3. GET /api/v1/system/backup ---
+	// Readonly must be forbidden.
+	resp = doReq(t, "GET", ts.URL+"/api/v1/system/backup", roTok, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("readonly backup expected 403, got %d", resp.StatusCode)
+	}
+
+	resp = doReq(t, "GET", ts.URL+"/api/v1/system/backup", adminTok, "", nil)
+	backupBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read backup body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("backup status=%d body=%s", resp.StatusCode, string(backupBytes))
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/x-sqlite3" {
+		t.Errorf("backup Content-Type = %q, want application/x-sqlite3", ct)
+	}
+	cd := resp.Header.Get("Content-Disposition")
+	if !strings.HasPrefix(cd, `attachment; filename="shepherd-config-`) || !strings.HasSuffix(cd, `.db"`) {
+		t.Errorf("backup Content-Disposition = %q", cd)
+	}
+
+	restoreDir := t.TempDir()
+	restoredCfgPath := filepath.Join(restoreDir, "restored-config.db")
+	if err := os.WriteFile(restoredCfgPath, backupBytes, 0o600); err != nil {
+		t.Fatalf("write backup file: %v", err)
+	}
+	restoredStores, err := store.OpenPaths(ctx, restoredCfgPath, filepath.Join(restoreDir, "telemetry.db"))
+	if err != nil {
+		t.Fatalf("open backed up sqlite db: %v", err)
+	}
+	defer restoredStores.Close()
+	restoredState, restoredRevID, err := restoredStores.Config.LoadDesiredState(ctx)
+	if err != nil {
+		t.Fatalf("load desired state from backup: %v", err)
+	}
+	if restoredRevID != 3 || len(restoredState.Networks) != 1 || len(restoredState.Devices) != 1 || restoredState.Devices[0].Hostname != "alpha" {
+		t.Fatalf("restored backup state mismatch: rev=%d networks=%d devices=%+v", restoredRevID, len(restoredState.Networks), restoredState.Devices)
+	}
+
+	// --- 4. POST /api/v1/system/compact ---
+	// Populate and delete telemetry rows so compact exercises real WAL + VACUUM work.
+	now := time.Now().UTC()
+	var dnsEntries []model.DNSQueryEntry
+	for i := 0; i < 400; i++ {
+		dnsEntries = append(dnsEntries, model.DNSQueryEntry{
+			Timestamp:  now.Add(-48 * time.Hour),
+			ClientIP:   "192.168.10.10",
+			Domain:     fmt.Sprintf("example-%04d.com", i),
+			QType:      "A",
+			Protocol:   "udp",
+			Action:     "allowed",
+			RCode:      "NOERROR",
+			Answer:     "93.184.216.34",
+			DurationMs: 1.5,
+		})
+	}
+	if err := stores.Telemetry.InsertDNSQueries(ctx, dnsEntries); err != nil {
+		t.Fatalf("insert dns queries: %v", err)
+	}
+	if err := stores.Telemetry.PruneDNSLog(ctx, time.Hour, 0); err != nil {
+		t.Fatalf("prune dns log: %v", err)
+	}
+
+	resp = doReq(t, "POST", ts.URL+"/api/v1/system/compact", roTok, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("readonly compact expected 403, got %d", resp.StatusCode)
+	}
+
+	resp = doReq(t, "POST", ts.URL+"/api/v1/system/compact", adminTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("compact status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var compactResp struct {
+		BeforeBytes    int64 `json:"before_bytes"`
+		AfterBytes     int64 `json:"after_bytes"`
+		ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	}
+	if err := json.Unmarshal(body, &compactResp); err != nil {
+		t.Fatalf("unmarshal compact resp: %v", err)
+	}
+	if compactResp.BeforeBytes <= 0 || compactResp.AfterBytes <= 0 || compactResp.AfterBytes > compactResp.BeforeBytes {
+		t.Fatalf("unexpected compact sizes: %+v", compactResp)
+	}
+	if compactResp.ReclaimedBytes != compactResp.BeforeBytes-compactResp.AfterBytes {
+		t.Fatalf("reclaimed_bytes mismatch: %+v", compactResp)
+	}
+
+	// --- 5. POST /api/v1/leases/{ip}/make-static ---
+	// 5a. Missing lease returns 404.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/leases/192.168.10.250/make-static", adminTok, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing lease make-static expected 404, got %d", resp.StatusCode)
+	}
+
+	// 5b. Unknown dynamic IPv4 lease -> creates a new Known Device (201) with sanitized hostname, static reservation, and trusted group.
+	if err := stores.Telemetry.UpsertLease(ctx, model.Lease{
+		ID:         "lease-dyn-1",
+		Family:     4,
+		NetworkID:  "lan",
+		IP:         "192.168.10.55",
+		MAC:        "aa:bb:cc:dd:ee:55",
+		Hostname:   "My_Laptop.local",
+		IsStatic:   false,
+		AcquiredAt: now,
+		ExpiresAt:  now.Add(time.Hour),
+		State:      "active",
+	}); err != nil {
+		t.Fatalf("upsert dynamic ipv4 lease: %v", err)
+	}
+	resp = doReq(t, "POST", ts.URL+"/api/v1/leases/192.168.10.55/make-static", adminTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("make-static unknown lease expected 201, got %d: %s", resp.StatusCode, string(body))
+	}
+	var createdDev model.Device
+	if err := json.Unmarshal(body, &createdDev); err != nil {
+		t.Fatalf("unmarshal created device: %v", err)
+	}
+	if createdDev.Hostname != "my-laptop" || len(createdDev.MACs) != 1 || createdDev.MACs[0] != "aa:bb:cc:dd:ee:55" {
+		t.Fatalf("unexpected created device: %+v", createdDev)
+	}
+	if len(createdDev.Groups) != 1 || createdDev.Groups[0] != "trusted" {
+		t.Fatalf("expected trusted group on created device, got %+v", createdDev.Groups)
+	}
+	if len(createdDev.Reservations) != 1 || createdDev.Reservations[0].NetworkID != "lan" || createdDev.Reservations[0].IPv4 != "192.168.10.55" {
+		t.Fatalf("unexpected reservations on created device: %+v", createdDev.Reservations)
+	}
+
+	// Lease row in telemetry.db should now be marked static and linked to the new device.
+	updatedLease, err := stores.Telemetry.GetLeaseByIP(ctx, "192.168.10.55")
+	if err != nil || !updatedLease.IsStatic || updatedLease.DeviceID != createdDev.ID {
+		t.Fatalf("expected lease to be static & linked to %s, got %+v (err=%v)", createdDev.ID, updatedLease, err)
+	}
+
+	// 5c. Unknown dynamic lease with empty hostname falls back to device-<last4mac>.
+	if err := stores.Telemetry.UpsertLease(ctx, model.Lease{
+		ID:         "lease-dyn-anon",
+		Family:     4,
+		NetworkID:  "lan",
+		IP:         "192.168.10.66",
+		MAC:        "aa:bb:cc:dd:fe:99",
+		Hostname:   "",
+		IsStatic:   false,
+		AcquiredAt: now,
+		ExpiresAt:  now.Add(time.Hour),
+		State:      "active",
+	}); err != nil {
+		t.Fatalf("upsert anon lease: %v", err)
+	}
+	resp = doReq(t, "POST", ts.URL+"/api/v1/leases/192.168.10.66/make-static", adminTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("make-static anon lease expected 201, got %d: %s", resp.StatusCode, string(body))
+	}
+	var anonDev model.Device
+	if err := json.Unmarshal(body, &anonDev); err != nil {
+		t.Fatalf("unmarshal anon dev: %v", err)
+	}
+	if anonDev.Hostname != "device-fe99" {
+		t.Fatalf("expected fallback hostname device-fe99, got %q", anonDev.Hostname)
+	}
+
+	// 5d. Dynamic IPv6 lease for EXISTING Known Device (aa:bb:cc:dd:ee:55) adds IPv6InterfaceID
+	// without duplicating the device and preserves existing IPv4 reservation!
+	if err := stores.Telemetry.UpsertLease(ctx, model.Lease{
+		ID:         "lease-dyn-v6",
+		Family:     6,
+		NetworkID:  "lan",
+		IP:         "2001:db8:10::1234",
+		MAC:        "aa:bb:cc:dd:ee:55",
+		Hostname:   "my-laptop",
+		IsStatic:   false,
+		AcquiredAt: now,
+		ExpiresAt:  now.Add(time.Hour),
+		State:      "active",
+	}); err != nil {
+		t.Fatalf("upsert ipv6 lease: %v", err)
+	}
+	resp = doReq(t, "POST", ts.URL+"/api/v1/leases/2001:db8:10::1234/make-static", adminTok, "", nil)
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("make-static existing device expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+	var updatedDev model.Device
+	if err := json.Unmarshal(body, &updatedDev); err != nil {
+		t.Fatalf("unmarshal updated device: %v", err)
+	}
+	if updatedDev.ID != createdDev.ID {
+		t.Fatalf("expected existing device ID %q, got %q", createdDev.ID, updatedDev.ID)
+	}
+	if len(updatedDev.Reservations) != 1 || updatedDev.Reservations[0].IPv4 != "192.168.10.55" || updatedDev.Reservations[0].IPv6InterfaceID != "::1234" {
+		t.Fatalf("expected merged v4+v6 reservation, got %+v", updatedDev.Reservations)
+	}
+
+	// Confirm total device count did not duplicate (alpha + my-laptop + device-fe99 = 3).
+	finalState, _ := reg.State()
+	if len(finalState.Devices) != 3 {
+		t.Fatalf("expected 3 total devices without duplicates, got %d: %+v", len(finalState.Devices), finalState.Devices)
 	}
 }

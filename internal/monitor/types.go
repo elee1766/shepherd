@@ -47,16 +47,17 @@ type RawIfaceStats struct {
 
 // RawHostStats holds a single point-in-time host telemetry snapshot.
 type RawHostStats struct {
-	CPU            RawCPUStats
-	MemTotalBytes  uint64
-	MemAvailBytes  uint64
-	DiskTotalBytes uint64
-	DiskFreeBytes  uint64
-	Load1          float64
-	Load5          float64
-	Load15         float64
-	UptimeSec      uint64
-	Interfaces     []RawIfaceStats
+	CPU                        RawCPUStats
+	MemTotalBytes              uint64
+	MemAvailBytes              uint64
+	DiskTotalBytes             uint64
+	DiskFreeBytes              uint64
+	Load1                      float64
+	Load5                      float64
+	Load15                     float64
+	UptimeSec                  uint64
+	Interfaces                 []RawIfaceStats
+	ConntrackAccountingEnabled *bool
 }
 
 // HostReader reads OS host CPU, memory, disk, load, uptime, and interface counters.
@@ -110,16 +111,18 @@ type DHCPPoolSummary struct {
 
 // OverviewSnapshot is returned by GET /api/v1/monitor/overview.
 type OverviewSnapshot struct {
-	WAN           WANHealthSnapshot  `json:"wan"`
-	TotalRxBps    float64            `json:"total_rx_bps"`
-	TotalTxBps    float64            `json:"total_tx_bps"`
-	ActiveClients int                `json:"active_clients"`
-	TotalDevices  int                `json:"total_devices"`
-	ActiveFlows   int                `json:"active_flows"`
-	DNS           DNSSummary         `json:"dns"`
-	Host          HostHealthSnapshot `json:"host"`
-	DBSizeBytes   int64              `json:"db_size_bytes"`
-	UpdatedAt     time.Time          `json:"updated_at"`
+	WAN                        WANHealthSnapshot  `json:"wan"`
+	TotalRxBps                 float64            `json:"total_rx_bps"`
+	TotalTxBps                 float64            `json:"total_tx_bps"`
+	ActiveClients              int                `json:"active_clients"`
+	TotalDevices               int                `json:"total_devices"`
+	ActiveFlows                int                `json:"active_flows"`
+	DNS                        DNSSummary         `json:"dns"`
+	Host                       HostHealthSnapshot `json:"host"`
+	ConntrackAccountingEnabled *bool              `json:"conntrack_accounting_enabled,omitempty"`
+	Warnings                   []string           `json:"warnings,omitempty"`
+	DBSizeBytes                int64              `json:"db_size_bytes"`
+	UpdatedAt                  time.Time          `json:"updated_at"`
 }
 
 // DeviceTrafficStats is returned by GET /api/v1/monitor/devices.
@@ -188,19 +191,21 @@ type InterfaceStats struct {
 
 // HostHealthSnapshot is returned by GET /api/v1/monitor/host.
 type HostHealthSnapshot struct {
-	CPUPct         float64          `json:"cpu_pct"`
-	MemUsedBytes   uint64           `json:"mem_used_bytes"`
-	MemTotalBytes  uint64           `json:"mem_total_bytes"`
-	MemPct         float64          `json:"mem_pct"`
-	DiskUsedBytes  uint64           `json:"disk_used_bytes"`
-	DiskTotalBytes uint64           `json:"disk_total_bytes"`
-	DiskPct        float64          `json:"disk_pct"`
-	Load1          float64          `json:"load1"`
-	Load5          float64          `json:"load5"`
-	Load15         float64          `json:"load15"`
-	UptimeSec      uint64           `json:"uptime_sec"`
-	Interfaces     []InterfaceStats `json:"interfaces"`
-	SampledAt      time.Time        `json:"sampled_at"`
+	CPUPct                     float64          `json:"cpu_pct"`
+	MemUsedBytes               uint64           `json:"mem_used_bytes"`
+	MemTotalBytes              uint64           `json:"mem_total_bytes"`
+	MemPct                     float64          `json:"mem_pct"`
+	DiskUsedBytes              uint64           `json:"disk_used_bytes"`
+	DiskTotalBytes             uint64           `json:"disk_total_bytes"`
+	DiskPct                    float64          `json:"disk_pct"`
+	Load1                      float64          `json:"load1"`
+	Load5                      float64          `json:"load5"`
+	Load15                     float64          `json:"load15"`
+	UptimeSec                  uint64           `json:"uptime_sec"`
+	Interfaces                 []InterfaceStats `json:"interfaces"`
+	ConntrackAccountingEnabled *bool            `json:"conntrack_accounting_enabled,omitempty"`
+	Warnings                   []string         `json:"warnings,omitempty"`
+	SampledAt                  time.Time        `json:"sampled_at"`
 }
 
 // TrafficSampleEvent is published on bus.EventTrafficSampled after each traffic sample.

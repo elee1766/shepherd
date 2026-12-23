@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/elee1766/shepherd/internal/model"
@@ -21,6 +23,23 @@ type ConfigStore struct {
 
 func (s *ConfigStore) Close() error { return s.db.Close() }
 func (s *ConfigStore) Path() string { return s.path }
+
+// BackupTo creates a clean, consistent online SQLite backup at dstPath using VACUUM INTO.
+func (s *ConfigStore) BackupTo(ctx context.Context, dstPath string) error {
+	if dstPath == "" {
+		return errors.New("backup destination path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
+		return fmt.Errorf("create backup dir: %w", err)
+	}
+	if err := os.Remove(dstPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("prepare backup destination: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, dstPath); err != nil {
+		return fmt.Errorf("sqlite vacuum into: %w", err)
+	}
+	return nil
+}
 
 func (s *ConfigStore) migrate(ctx context.Context) error {
 	return runMigrations(ctx, s.db, []migration{
@@ -194,6 +213,28 @@ func (s *ConfigStore) GetRevision(ctx context.Context, id int64) (*model.ConfigR
 	var ts string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, created_at, actor, summary, diff_summary, state_json FROM config_revisions WHERE id = ?`, id,
+	).Scan(&r.ID, &ts, &r.Actor, &r.Summary, &r.DiffSummary, &r.StateJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	r.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+	var st model.DesiredState
+	if err := json.Unmarshal([]byte(r.StateJSON), &st); err != nil {
+		return nil, nil, err
+	}
+	st.NormalizeSlices()
+	return &r, &st, nil
+}
+
+// GetPreviousRevision returns the latest revision with ID strictly less than beforeID.
+func (s *ConfigStore) GetPreviousRevision(ctx context.Context, beforeID int64) (*model.ConfigRevision, *model.DesiredState, error) {
+	var r model.ConfigRevision
+	var ts string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, created_at, actor, summary, diff_summary, state_json FROM config_revisions WHERE id < ? ORDER BY id DESC LIMIT 1`, beforeID,
 	).Scan(&r.ID, &ts, &r.Actor, &r.Summary, &r.DiffSummary, &r.StateJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrNotFound

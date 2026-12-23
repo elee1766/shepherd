@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +33,7 @@ import (
 
 type DNSProvider interface {
 	Stats() any
+	DeviceStats() any
 	BlocklistStatus() any
 	RefreshBlocklists(ctx context.Context) error
 	TestDomain(ctx context.Context, domain, qtype, clientIP string) (any, error)
@@ -155,6 +160,7 @@ func (s *Server) routes() {
 	s.mux.Handle("PUT /api/v1/state", adm(s.handleApplyState))
 	s.mux.Handle("GET /api/v1/revisions", ro(s.handleListRevisions))
 	s.mux.Handle("GET /api/v1/revisions/{id}", ro(s.handleGetRevision))
+	s.mux.Handle("GET /api/v1/revisions/{id}/diff", ro(s.handleDiffRevision))
 	s.mux.Handle("POST /api/v1/revisions/{id}/rollback", adm(s.handleRollbackRevision))
 	s.mux.Handle("GET /api/v1/audit", ro(s.handleListAudit))
 
@@ -179,6 +185,7 @@ func (s *Server) routes() {
 
 	// DHCP leases & RA
 	s.mux.Handle("GET /api/v1/leases", ro(s.handleListLeases))
+	s.mux.Handle("POST /api/v1/leases/{ip}/make-static", adm(s.handleMakeLeaseStatic))
 	s.mux.Handle("DELETE /api/v1/leases/{ip}", adm(s.handleRevokeLease))
 	s.mux.Handle("GET /api/v1/dhcp/pools", ro(s.handleDHCPPools))
 	s.mux.Handle("GET /api/v1/ra/status", ro(s.handleRAStatus))
@@ -200,6 +207,7 @@ func (s *Server) routes() {
 	s.mux.Handle("DELETE /api/v1/dns/pauses/{scope}", adm(s.handleClearDNSPause))
 	s.mux.Handle("GET /api/v1/dns/queries", ro(s.handleQueryDNSLog))
 	s.mux.Handle("GET /api/v1/dns/stats", ro(s.handleDNSStats))
+	s.mux.Handle("GET /api/v1/dns/devices", ro(s.handleDNSDeviceStats))
 	s.mux.Handle("POST /api/v1/dns/test", ro(s.handleDNSTest))
 
 	// Monitoring & Metrics
@@ -226,8 +234,10 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/alerts", ro(s.handleListAlerts))
 	s.mux.Handle("POST /api/v1/alerts/{id}/ack", adm(s.handleAckAlert))
 
-	// Importer & Upgrades
+	// Importer, Maintenance & Upgrades
 	s.mux.Handle("POST /api/v1/import/jelly", adm(s.handleImportJelly))
+	s.mux.Handle("GET /api/v1/system/backup", adm(s.handleSystemBackup))
+	s.mux.Handle("POST /api/v1/system/compact", adm(s.handleSystemCompact))
 	s.mux.Handle("GET /api/v1/system/upgrade", ro(s.handleUpgradeStatus))
 	s.mux.Handle("POST /api/v1/system/upgrade", adm(s.handleTriggerUpgrade))
 
@@ -518,6 +528,80 @@ func (s *Server) handleGetRevision(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"revision": rev, "state": st})
 }
 
+func (s *Server) handleDiffRevision(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid revision id")
+		return
+	}
+	targetRev, targetState, err := s.deps.Stores.Config.GetRevision(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "revision not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var fromRevID int64
+	var fromState *model.DesiredState
+	against := strings.TrimSpace(r.URL.Query().Get("against"))
+	switch {
+	case against == "":
+		fromState, fromRevID = s.deps.Registry.State()
+	case strings.EqualFold(against, "prev"):
+		prevRev, prevState, prevErr := s.deps.Stores.Config.GetPreviousRevision(r.Context(), id)
+		if errors.Is(prevErr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "previous revision not found")
+			return
+		}
+		if prevErr != nil {
+			writeErr(w, http.StatusInternalServerError, prevErr.Error())
+			return
+		}
+		fromRevID = prevRev.ID
+		fromState = prevState
+	default:
+		otherID, parseErr := strconv.ParseInt(against, 10, 64)
+		if parseErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid against revision id")
+			return
+		}
+		otherRev, otherState, getErr := s.deps.Stores.Config.GetRevision(r.Context(), otherID)
+		if errors.Is(getErr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "comparison revision not found")
+			return
+		}
+		if getErr != nil {
+			writeErr(w, http.StatusInternalServerError, getErr.Error())
+			return
+		}
+		fromRevID = otherRev.ID
+		fromState = otherState
+	}
+
+	diff := registry.Diff(fromState, targetState)
+	fromYAML, err := yaml.Marshal(fromState)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	toYAML, err := yaml.Marshal(targetState)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"from_revision": fromRevID,
+		"to_revision":   targetRev.ID,
+		"diff":          diff,
+		"from_yaml":     string(fromYAML),
+		"to_yaml":       string(toYAML),
+	})
+}
+
 func (s *Server) handleRollbackRevision(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -739,6 +823,153 @@ func (s *Server) handleListLeases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, leases)
+}
+
+func (s *Server) handleMakeLeaseStatic(w http.ResponseWriter, r *http.Request) {
+	ip := strings.TrimSpace(r.PathValue("ip"))
+	lease, err := s.deps.Stores.Telemetry.GetLeaseByIP(r.Context(), ip)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "lease not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	addr, err := netip.ParseAddr(strings.TrimSpace(lease.IP))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid lease IP address")
+		return
+	}
+	addr = addr.Unmap()
+
+	var resIPv4, resIPv6IID string
+	if lease.Family == 6 || addr.Is6() {
+		if !addr.Is6() {
+			writeErr(w, http.StatusBadRequest, "lease family 6 requires an IPv6 address")
+			return
+		}
+		resIPv6IID = ipv6InterfaceIDFromAddr(addr)
+	} else {
+		if !addr.Is4() {
+			writeErr(w, http.StatusBadRequest, "lease family 4 requires an IPv4 address")
+			return
+		}
+		resIPv4 = addr.String()
+	}
+
+	normMAC := strings.ToLower(strings.TrimSpace(lease.MAC))
+	if normMAC == "" {
+		writeErr(w, http.StatusBadRequest, "lease has no MAC address")
+		return
+	}
+
+	var savedID string
+	var created bool
+	_, err = s.deps.Registry.Mutate(r.Context(), s.actor(r), "make lease static "+lease.IP, func(st *model.DesiredState) error {
+		netID := strings.TrimSpace(lease.NetworkID)
+		if netID == "" {
+			netID = findNetworkIDForAddr(st.Networks, addr)
+		}
+
+		// Check if a Known Device already owns this MAC.
+		for i := range st.Devices {
+			d := &st.Devices[i]
+			ownsMAC := false
+			for _, m := range d.MACs {
+				if strings.EqualFold(strings.TrimSpace(m), normMAC) {
+					ownsMAC = true
+					break
+				}
+			}
+			if !ownsMAC {
+				continue
+			}
+
+			updatedRes := false
+			for j := range d.Reservations {
+				if d.Reservations[j].NetworkID == netID {
+					if resIPv4 != "" {
+						d.Reservations[j].IPv4 = resIPv4
+					}
+					if resIPv6IID != "" {
+						d.Reservations[j].IPv6InterfaceID = resIPv6IID
+					}
+					updatedRes = true
+					break
+				}
+			}
+			if !updatedRes {
+				d.Reservations = append(d.Reservations, model.Reservation{
+					NetworkID:       netID,
+					IPv4:            resIPv4,
+					IPv6InterfaceID: resIPv6IID,
+				})
+			}
+			savedID = d.ID
+			created = false
+			return nil
+		}
+
+		// Create a new Known Device for this MAC.
+		existingNames := make(map[string]struct{}, len(st.Devices)*2)
+		for _, d := range st.Devices {
+			existingNames[strings.ToLower(strings.TrimSpace(d.Hostname))] = struct{}{}
+			for _, a := range d.Aliases {
+				existingNames[strings.ToLower(strings.TrimSpace(a))] = struct{}{}
+			}
+		}
+
+		groups := []string{}
+		for _, g := range st.Groups {
+			if strings.EqualFold(g.Name, "trusted") {
+				groups = []string{"trusted"}
+				break
+			}
+		}
+
+		dev := model.Device{
+			ID:       uuid.NewString(),
+			Hostname: sanitizeLeaseHostname(lease.Hostname, normMAC, existingNames),
+			MACs:     []string{normMAC},
+			Groups:   groups,
+			Reservations: []model.Reservation{
+				{
+					NetworkID:       netID,
+					IPv4:            resIPv4,
+					IPv6InterfaceID: resIPv6IID,
+				},
+			},
+		}
+		st.Devices = append(st.Devices, dev)
+		savedID = dev.ID
+		created = true
+		return nil
+	})
+	if err != nil {
+		writeMutationErr(w, err)
+		return
+	}
+
+	cur, _ := s.deps.Registry.State()
+	var saved model.Device
+	for _, d := range cur.Devices {
+		if d.ID == savedID {
+			saved = d
+			break
+		}
+	}
+	_ = s.deps.Stores.Telemetry.LinkDiscoveredToDevice(r.Context(), normMAC, saved.ID)
+	lease.IsStatic = true
+	lease.DeviceID = saved.ID
+	_ = s.deps.Stores.Telemetry.UpsertLease(r.Context(), *lease)
+
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, saved)
 }
 
 func (s *Server) handleRevokeLease(w http.ResponseWriter, r *http.Request) {
@@ -983,6 +1214,14 @@ func (s *Server) handleDNSStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.deps.DNS.Stats())
+}
+
+func (s *Server) handleDNSDeviceStats(w http.ResponseWriter, r *http.Request) {
+	if s.deps.DNS == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.deps.DNS.DeviceStats())
 }
 
 func (s *Server) handleDNSTest(w http.ResponseWriter, r *http.Request) {
@@ -1264,6 +1503,58 @@ func (s *Server) handleImportJelly(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request) {
+	tmpDir, err := os.MkdirTemp("", "shepherd-backup-*")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	backupPath := filepath.Join(tmpDir, "config.db")
+	if err := s.deps.Stores.Config.BackupTo(r.Context(), backupPath); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	f, err := os.Open(backupPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+
+	filename := fmt.Sprintf("shepherd-config-%s.db", time.Now().UTC().Format("20060102-150405"))
+	_ = s.deps.Stores.Config.AppendAudit(r.Context(), s.actor(r), "system.backup", filename, "")
+
+	w.Header().Set("Content-Type", "application/x-sqlite3")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	if fi, statErr := f.Stat(); statErr == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) handleSystemCompact(w http.ResponseWriter, r *http.Request) {
+	before, after, err := s.deps.Stores.Telemetry.Compact(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	reclaimed := before - after
+	if reclaimed < 0 {
+		reclaimed = 0
+	}
+	_ = s.deps.Stores.Config.AppendAudit(r.Context(), s.actor(r), "system.compact", "telemetry.db",
+		fmt.Sprintf("before=%d after=%d reclaimed=%d", before, after, reclaimed))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"before_bytes":    before,
+		"after_bytes":     after,
+		"reclaimed_bytes": reclaimed,
+	})
+}
+
 func (s *Server) handleUpgradeStatus(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Upgrade == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"version": s.deps.Version, "supported": false})
@@ -1417,6 +1708,99 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func ipv6InterfaceIDFromAddr(addr netip.Addr) string {
+	var iid [16]byte
+	b := addr.As16()
+	copy(iid[8:], b[8:])
+	return netip.AddrFrom16(iid).String()
+}
+
+func findNetworkIDForAddr(networks []model.Network, addr netip.Addr) string {
+	for _, n := range networks {
+		if addr.Is4() && n.IPv4CIDR != "" {
+			if pfx, err := netip.ParsePrefix(n.IPv4CIDR); err == nil && pfx.Contains(addr) {
+				return n.ID
+			}
+		}
+		if addr.Is6() && n.IPv6Prefix != "" {
+			if pfx, err := netip.ParsePrefix(n.IPv6Prefix); err == nil && pfx.Contains(addr) {
+				return n.ID
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeLeaseHostname(raw, mac string, existing map[string]struct{}) string {
+	macHex := make([]byte, 0, len(mac))
+	for i := 0; i < len(mac); i++ {
+		c := mac[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			macHex = append(macHex, c)
+		} else if c >= 'A' && c <= 'F' {
+			macHex = append(macHex, c+('a'-'A'))
+		}
+	}
+	last4 := string(macHex)
+	if len(last4) > 4 {
+		last4 = last4[len(last4)-4:]
+	}
+	if last4 == "" {
+		last4 = "0000"
+	}
+
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if dot := strings.IndexByte(s, '.'); dot > 0 {
+		s = s[:dot]
+	}
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	base := strings.Trim(b.String(), "-")
+	if len(base) > 63 {
+		base = strings.TrimRight(base[:63], "-")
+	}
+	if base == "" {
+		base = "device-" + last4
+	}
+	if _, clash := existing[base]; !clash {
+		return base
+	}
+	candidate := truncateDNSLabel(base, "-"+last4)
+	if _, clash := existing[candidate]; !clash {
+		return candidate
+	}
+	for n := 2; ; n++ {
+		c := truncateDNSLabel(base, "-"+strconv.Itoa(n))
+		if _, clash := existing[c]; !clash {
+			return c
+		}
+	}
+}
+
+func truncateDNSLabel(base, suffix string) string {
+	maxBase := 63 - len(suffix)
+	if maxBase < 1 {
+		return strings.Trim(suffix, "-")
+	}
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], "-")
+	}
+	if base == "" {
+		base = "d"
+	}
+	return base + suffix
 }
 
 func spaHandler(webFS fs.FS) http.Handler {

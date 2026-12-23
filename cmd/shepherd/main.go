@@ -66,6 +66,8 @@ func main() {
 		err = cmdImport(args)
 	case "upgrade":
 		err = cmdUpgrade(args)
+	case "backup":
+		err = cmdBackup(args)
 	case "status":
 		err = cmdStatus(args)
 	case "version":
@@ -91,16 +93,21 @@ Usage:
   shepherd apply -f FILE      Apply a declarative state file to a running server
   shepherd import [flags]     Import jelly legacy configs (kea4, kea6, adguard, radvd) with conflict report
   shepherd upgrade [flags]    Trigger zero-downtime graceful upgrade on a running server
+  shepherd backup -o FILE     Download an online SQLite backup of config.db from a running server
   shepherd status [flags]     Query health and revision status of a running server
   shepherd version            Print version`)
 }
 
 type dhcpCoordinator struct {
 	d4  *dhcp4.Server
+	d6  *dhcp6.Server
 	rad *ra.Daemon
 }
 
 func (c *dhcpCoordinator) RevokeLease(ctx context.Context, ip string) error {
+	if strings.Contains(ip, ":") && c.d6 != nil {
+		return c.d6.RevokeLease(ctx, ip)
+	}
 	return c.d4.RevokeLease(ctx, ip)
 }
 
@@ -142,12 +149,24 @@ func cmdServe(args []string) error {
 	var httpSrv *http.Server
 	var httpLn net.Listener
 	var dnsSrv *sdns.Server
+	var d4 *dhcp4.Server
+	var d6 *dhcp6.Server
+	var rad *ra.Daemon
 
 	upgMgr, err := lifecycle.NewUpgradeManager(lifecycle.Options{
 		Version:   version,
 		Logger:    logger,
 		Ephemeral: reg.Ephemeral(),
 		OnDrain: func(drainCtx context.Context) error {
+			if rad != nil {
+				rad.Stop()
+			}
+			if d6 != nil {
+				d6.Stop()
+			}
+			if d4 != nil {
+				d4.Stop()
+			}
 			if dnsSrv != nil {
 				_ = dnsSrv.Stop(drainCtx)
 			}
@@ -166,9 +185,16 @@ func cmdServe(args []string) error {
 
 	// M3: Discovery, DHCPv4, DHCPv6, IPv6 RA
 	disc := discovery.NewService(reg, stores, evBus, logger)
-	d4 := dhcp4.NewServer(reg, stores, evBus, disc, logger)
-	d6 := dhcp6.NewServer(reg, stores, evBus, disc, logger)
-	rad := ra.NewDaemon(reg, evBus, logger)
+	d4 = dhcp4.NewServer(reg, stores, evBus, disc, logger)
+	d4.SetConflictChecker(dhcp4.NewLinuxARPConflictChecker())
+	d4.SetPacketListener(func(lctx context.Context, iface, addr string) (net.PacketConn, error) {
+		return upgMgr.ListenUDP(lctx, addr)
+	})
+	d6 = dhcp6.NewServer(reg, stores, evBus, disc, logger)
+	d6.SetPacketListener(func(lctx context.Context, iface, addr string) (net.PacketConn, error) {
+		return upgMgr.ListenUDP(lctx, addr)
+	})
+	rad = ra.NewDaemon(reg, evBus, logger)
 
 	// M2: Unified DNS server (UDP/TCP/DoH/DoT + Blocker)
 	dnsSrv, err = sdns.NewServer(ctx, *dataDir, reg, stores, evBus, logger)
@@ -377,7 +403,7 @@ func cmdServe(args []string) error {
 		Bus:      evBus,
 		Logger:   logger,
 		DNS:      dnsSrv,
-		DHCP:     &dhcpCoordinator{d4: d4, rad: rad},
+		DHCP:     &dhcpCoordinator{d4: d4, d6: d6, rad: rad},
 		Monitor:  monSvc,
 		Topology: topoEng,
 		Importer: importer.NewJellyImporter(),
@@ -507,6 +533,24 @@ func cmdUpgrade(args []string) error {
 		return err
 	}
 	fmt.Println(string(resp))
+	return nil
+}
+
+func cmdBackup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	serverURL := fs.String("server", envOr("SHEPHERD_URL", "http://127.0.0.1:8080"), "Shepherd server URL")
+	token := fs.String("token", envOr("SHEPHERD_TOKEN", ""), "Admin API bearer token")
+	outPath := fs.String("o", "shepherd-config-backup.db", "Destination SQLite backup path")
+	_ = fs.Parse(args)
+
+	raw, err := apiRequest("GET", strings.TrimRight(*serverURL, "/")+"/api/v1/system/backup", *token, "", nil)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*outPath, raw, 0o600); err != nil {
+		return err
+	}
+	fmt.Printf("saved config backup (%d bytes) to %s\n", len(raw), *outPath)
 	return nil
 }
 
