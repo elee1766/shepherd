@@ -16,7 +16,7 @@ coverage.txt
 
 # Web build & deps
 web/node_modules/
-web/dist/
+web/dist/*
 !web/dist/.gitkeep
 
 # IDE / OS
