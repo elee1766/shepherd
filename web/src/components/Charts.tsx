@@ -1,5 +1,3 @@
-import React from 'react'
-
 export interface ChartSeries {
   name: string
   color: string

@@ -12,6 +12,24 @@ export interface AuthStatus {
   principal?: Principal
 }
 
+export interface UserRecord {
+  id: string
+  username: string
+  role: string
+  created_at: string
+}
+
+export interface APITokenRecord {
+  id: string
+  name: string
+  prefix: string
+  scope: string
+  created_by: string
+  created_at: string
+  last_used_at?: string
+  expires_at?: string
+}
+
 export interface Network {
   id: string
   name: string
@@ -126,9 +144,107 @@ export interface BlocklistStatus {
   url: string
   enabled: boolean
   refresh_interval_hours: number
-  rule_count?: number
+  rule_count: number
   last_updated?: string
   last_error?: string
+}
+
+export type TLSMode = 'self-signed' | 'file' | 'acme'
+
+export interface TLSConfig {
+  mode: TLSMode
+  server_name?: string
+  cert_file?: string
+  key_file?: string
+  acme_domains: string[]
+  acme_email?: string
+  acme_challenge?: string
+  acme_dns_provider?: string
+  acme_directory_url?: string
+}
+
+export interface DNSConfig {
+  enabled: boolean
+  listen_addresses: string[]
+  port: number
+  doh_enabled: boolean
+  doh_path: string
+  dot_enabled: boolean
+  dot_port: number
+  tls: TLSConfig
+  upstream_mode: string
+  upstreams: string[]
+  fallback_upstreams: string[]
+  bootstrap_dns: string[]
+  upstream_timeout_ms: number
+  cache_size: number
+  cache_min_ttl: number
+  cache_max_ttl: number
+  cache_optimistic: boolean
+  rate_limit_per_sec: number
+  refuse_any: boolean
+  blocking_enabled: boolean
+  blocking_mode: string
+  blocked_ttl: number
+  blocklists: BlocklistStatus[]
+  user_rules: string[]
+  custom_records: DNSRecord[]
+  query_log_enabled: boolean
+  query_log_ignored: string[]
+}
+
+export interface UpstreamHealth {
+  address: string
+  protocol: string
+  healthy: boolean
+  avg_latency_ms: number
+  successes: number
+  errors: number
+  last_error?: string
+  last_checked?: string
+}
+
+export interface TLSStatus {
+  mode: string
+  source: string
+  subject?: string
+  not_after?: string
+  loaded_at?: string
+  last_error?: string
+}
+
+export interface RankedCount {
+  key: string
+  count: number
+}
+
+export interface DNSStatsSnapshot {
+  total_queries: number
+  blocked_queries: number
+  cached_queries: number
+  local_queries: number
+  error_queries: number
+  blocked_pct: number
+  avg_latency_ms: number
+  filter_rules: number
+  upstreams: UpstreamHealth[]
+  tls: TLSStatus
+  top_domains: RankedCount[]
+  top_blocked: RankedCount[]
+  top_clients: RankedCount[]
+}
+
+export interface DNSTestResult {
+  domain: string
+  qtype: string
+  client_ip: string
+  action: string
+  rule?: string
+  source?: string
+  rcode: string
+  answers: string[]
+  upstream?: string
+  latency_ms: number
 }
 
 export interface DNSPause {
@@ -136,6 +252,46 @@ export interface DNSPause {
   until: string
   reason?: string
   created_by?: string
+}
+
+export interface PoolUtilization {
+  network_id: string
+  network_name: string
+  pool_name: string
+  client_class: string
+  start: string
+  end: string
+  total: number
+  used: number
+  percent: number
+}
+
+export interface RAInterfaceStatus {
+  network_id: string
+  interface: string
+  active_prefix?: string
+  deprecated_prefix?: string
+  managed_flag: boolean
+  other_config_flag: boolean
+  autonomous_flag: boolean
+  mtu: number
+  rdnss?: string
+  last_advertised_at?: string
+  advertisements_sent: number
+}
+
+export interface AlertsConfig {
+  enabled: boolean
+  notify_unknown_device: boolean
+  notify_watched_offline: boolean
+  notify_dns_upstream_down: boolean
+  notify_wan_down: boolean
+  notify_wan_ip_change: boolean
+  notify_prefix_change: boolean
+  dhcp_pool_warn_pct: number
+  wan_latency_warn_ms: number
+  cooldown_sec: number
+  db_quota_warn_mb: number
 }
 
 export interface AlertRecord {
@@ -159,6 +315,38 @@ export interface ConfigRevision {
   diff_summary: string
 }
 
+export interface ChangeEntry {
+  kind: string
+  action: string
+  id: string
+  detail?: string
+}
+
+export interface StateDiff {
+  changed: boolean
+  summary: string
+  changes: ChangeEntry[]
+}
+
+export interface ValidationErrorItem {
+  path: string
+  message: string
+}
+
+export interface RevisionDiffResponse {
+  from_revision: number
+  to_revision: number
+  diff: StateDiff
+  from_yaml: string
+  to_yaml: string
+}
+
+export interface CompactResponse {
+  before_bytes: number
+  after_bytes: number
+  reclaimed_bytes: number
+}
+
 export interface AuditEntry {
   id: number
   created_at: string
@@ -173,6 +361,42 @@ export interface MetricPoint {
   series: string
   label: string
   value: number
+}
+
+export interface InfraNode {
+  id: string
+  name: string
+  kind: string
+  vendor: string
+  management_ip?: string
+  parent_node_id?: string
+  uplink_port?: string
+  snmp_enabled?: boolean
+  snmp_port?: number
+  snmp_version?: string
+  snmp_community?: string
+  snmpv3_user?: string
+  snmpv3_auth_proto?: string
+  snmpv3_auth_pass?: string
+  snmpv3_priv_proto?: string
+  snmpv3_priv_pass?: string
+  port_labels?: Record<string, string>
+  notes?: string
+}
+
+export interface ManualDeviceLink {
+  device_id: string
+  infra_node_id: string
+  port?: string
+  connection_type?: string
+  ssid?: string
+}
+
+export interface TopologyConfig {
+  lldp_enabled: boolean
+  poll_interval_sec: number
+  infra_nodes: InfraNode[]
+  device_links: ManualDeviceLink[]
 }
 
 export interface GraphNode {
@@ -214,19 +438,138 @@ export interface TopologyGraph {
 }
 
 export interface DeviceDNSStats {
-  device_id?: string
-  device_name?: string
-  hostname?: string
-  client_ip?: string
-  total_queries?: number
-  queries?: number
-  total?: number
-  blocked_queries?: number
-  blocked?: number
-  cached_queries?: number
-  blocked_pct?: number
-  block_pct?: number
+  device_id: string
+  client_ip: string
+  hostname: string
+  total_queries: number
+  blocked_queries: number
+  blocked_pct: number
   last_query_at?: string
+}
+
+export interface DNSUpstreamSummary {
+  address: string
+  protocol: string
+  healthy: boolean
+  avg_latency_ms: number
+}
+
+export interface DNSSummary {
+  total_queries: number
+  blocked_queries: number
+  cached_queries: number
+  local_queries: number
+  error_queries: number
+  blocked_pct: number
+  avg_latency_ms: number
+  qps: number
+  upstreams?: DNSUpstreamSummary[]
+}
+
+export interface WANHealthSnapshot {
+  up: boolean
+  interface: string
+  ipv4?: string
+  ipv6?: string
+  prev_ipv4?: string
+  prev_ipv6?: string
+  ip_changed?: boolean
+  latency_ms: number
+  jitter_ms: number
+  packet_loss_pct: number
+  uptime_pct: number
+  last_checked: string
+  last_error?: string
+}
+
+export interface InterfaceStats {
+  name: string
+  oper_state: string
+  speed_mbps: number
+  rx_bytes: number
+  tx_bytes: number
+  rx_packets: number
+  tx_packets: number
+  rx_bps: number
+  tx_bps: number
+}
+
+export interface HostHealthSnapshot {
+  cpu_pct: number
+  mem_used_bytes: number
+  mem_total_bytes: number
+  mem_pct: number
+  disk_used_bytes: number
+  disk_total_bytes: number
+  disk_pct: number
+  load1: number
+  load5: number
+  load15: number
+  uptime_sec: number
+  interfaces: InterfaceStats[]
+  conntrack_accounting_enabled?: boolean
+  warnings?: string[]
+  sampled_at: string
+}
+
+export interface OverviewSnapshot {
+  wan: WANHealthSnapshot
+  total_rx_bps: number
+  total_tx_bps: number
+  active_clients: number
+  total_devices: number
+  active_flows: number
+  dns: DNSSummary
+  host: HostHealthSnapshot
+  conntrack_accounting_enabled?: boolean
+  warnings?: string[]
+  db_size_bytes: number
+  updated_at: string
+}
+
+export interface DeviceTrafficStats {
+  device_id: string
+  hostname: string
+  display_name?: string
+  mac?: string
+  ipv4?: string
+  ipv6?: string
+  groups: string[]
+  online: boolean
+  rx_bps: number
+  tx_bps: number
+  total_rx_bytes: number
+  total_tx_bytes: number
+  active_flows: number
+  last_seen?: string
+}
+
+export interface FlowRecord {
+  proto: string
+  src_ip: string
+  src_port: number
+  dst_ip: string
+  dst_port: number
+  dst_domain?: string
+  rx_bytes: number
+  tx_bytes: number
+  rx_packets: number
+  tx_packets: number
+  rx_bps: number
+  tx_bps: number
+}
+
+export interface UpgradeStatus {
+  version: string
+  pid?: number
+  supported: boolean
+  state?: string
+  inherited?: boolean
+  parent_pid?: number
+  child_pid?: number
+  listeners?: string[]
+  last_error?: string
+  upgraded_at?: string
 }
 
 export interface WSEvent {

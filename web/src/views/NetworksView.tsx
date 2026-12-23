@@ -12,37 +12,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { Lease, Network, apiFetch, timeAgo } from '../api'
+import { Lease, Network, PoolUtilization, RAInterfaceStatus, apiFetch, timeAgo } from '../api'
 import { ProgressBar } from '../components/Charts'
 
 interface NetworksViewProps {
   refreshTick: number
-}
-
-interface PoolUtilization {
-  network_id: string
-  network_name: string
-  pool_name: string
-  client_class: string
-  start: string
-  end: string
-  total: number
-  used: number
-  percent: number
-}
-
-interface RAInterfaceStatus {
-  network_id: string
-  interface: string
-  active_prefix?: string
-  deprecated_prefix?: string
-  managed_flag: boolean
-  other_config_flag: boolean
-  autonomous_flag: boolean
-  mtu: number
-  rdnss?: string
-  last_advertised_at?: string
-  advertisements_sent: number
 }
 
 const emptyNetwork = (): Network => ({
@@ -270,7 +244,7 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
 
         {networks.length === 0 ? (
           <div className="card p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-            No networks configured yet. Click &ldquo;Add Network&rdquo; or import from Jelly in System &amp; Settings.
+            No networks configured yet. Click &ldquo;Add Network&rdquo; or apply a declarative YAML config in System &amp; Settings.
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">

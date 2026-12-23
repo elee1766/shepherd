@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -20,10 +20,15 @@ import {
 } from 'lucide-react'
 import {
   AlertRecord,
+  DNSStatsSnapshot,
   Device,
+  DeviceTrafficStats,
   DiscoveredDevice,
   DNSPause,
+  HostHealthSnapshot,
   MetricPoint,
+  OverviewSnapshot,
+  WANHealthSnapshot,
   apiFetch,
   formatBps,
   formatBytes,
@@ -37,79 +42,6 @@ interface OverviewViewProps {
   onAlertsChanged?: () => void
 }
 
-interface RankedCount {
-  key: string
-  count: number
-}
-
-interface DNSStats {
-  total_queries?: number
-  blocked_queries?: number
-  cached_queries?: number
-  local_queries?: number
-  error_queries?: number
-  blocked_pct?: number
-  avg_latency_ms?: number
-  filter_rules?: number
-  top_domains?: RankedCount[]
-  top_blocked?: RankedCount[]
-  top_clients?: RankedCount[]
-}
-
-interface WANHealth {
-  status?: string
-  online?: boolean
-  up?: boolean
-  interface?: string
-  ipv4?: string
-  public_ipv4?: string
-  ipv6?: string
-  public_ipv6?: string
-  prefix?: string
-  ipv6_prefix?: string
-  latency_ms?: number
-  jitter_ms?: number
-  packet_loss_pct?: number
-  loss_pct?: number
-  rx_bps?: number
-  tx_bps?: number
-}
-
-interface HostHealth {
-  hostname?: string
-  cpu_pct?: number
-  cpu_percent?: number
-  mem_pct?: number
-  mem_percent?: number
-  memory_percent?: number
-  mem_used_bytes?: number
-  mem_total_bytes?: number
-  disk_pct?: number
-  disk_percent?: number
-  disk_used_bytes?: number
-  disk_total_bytes?: number
-  load_1?: number
-  load1?: number
-  uptime_sec?: number
-  uptime_seconds?: number
-  warnings?: string[]
-  conntrack_accounting_enabled?: boolean
-}
-
-interface DeviceTraffic {
-  device_id?: string
-  hostname?: string
-  name?: string
-  ip?: string
-  mac?: string
-  rx_bps?: number
-  tx_bps?: number
-  rx_bytes?: number
-  tx_bytes?: number
-  total_bytes?: number
-  active_flows?: number
-}
-
 export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: OverviewViewProps) {
   const [range, setRange] = useState<'1h' | '6h' | '24h'>('1h')
   const [loading, setLoading] = useState(true)
@@ -117,19 +49,17 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const [busyPause, setBusyPause] = useState(false)
   const [ackingId, setAckingId] = useState<string | null>(null)
 
-  const [wan, setWan] = useState<WANHealth | null>(null)
-  const [host, setHost] = useState<HostHealth | null>(null)
-  const [dnsStats, setDnsStats] = useState<DNSStats | null>(null)
+  const [overview, setOverview] = useState<OverviewSnapshot | null>(null)
+  const [dnsStats, setDnsStats] = useState<DNSStatsSnapshot | null>(null)
   const [pauses, setPauses] = useState<DNSPause[]>([])
   const [devices, setDevices] = useState<Device[]>([])
   const [discovered, setDiscovered] = useState<DiscoveredDevice[]>([])
-  const [deviceTraffic, setDeviceTraffic] = useState<DeviceTraffic[]>([])
+  const [deviceTraffic, setDeviceTraffic] = useState<DeviceTrafficStats[]>([])
   const [alerts, setAlerts] = useState<AlertRecord[]>([])
   const [wanRxPts, setWanRxPts] = useState<MetricPoint[]>([])
   const [wanTxPts, setWanTxPts] = useState<MetricPoint[]>([])
   const [dnsQpsPts, setDnsQpsPts] = useState<MetricPoint[]>([])
   const [dnsBlockedPts, setDnsBlockedPts] = useState<MetricPoint[]>([])
-  const [overviewRaw, setOverviewRaw] = useState<Record<string, any> | null>(null)
   const [dismissedWarningsKey, setDismissedWarningsKey] = useState<string | null>(null)
 
   const loadData = useCallback(async () => {
@@ -142,8 +72,6 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
 
       const [
         ovRes,
-        wanRes,
-        hostRes,
         dnsRes,
         pauseRes,
         devRes,
@@ -155,14 +83,12 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
         qpsRes,
         blkQpsRes,
       ] = await Promise.allSettled([
-        apiFetch<Record<string, any>>('/api/v1/monitor/overview'),
-        apiFetch<WANHealth>('/api/v1/monitor/wan'),
-        apiFetch<HostHealth>('/api/v1/monitor/host'),
-        apiFetch<DNSStats>('/api/v1/dns/stats'),
+        apiFetch<OverviewSnapshot | { enabled: false }>('/api/v1/monitor/overview'),
+        apiFetch<DNSStatsSnapshot | { enabled: false }>('/api/v1/dns/stats'),
         apiFetch<DNSPause[]>('/api/v1/dns/pauses'),
         apiFetch<Device[]>('/api/v1/devices'),
         apiFetch<DiscoveredDevice[]>('/api/v1/discovered'),
-        apiFetch<DeviceTraffic[]>('/api/v1/monitor/devices'),
+        apiFetch<DeviceTrafficStats[]>('/api/v1/monitor/devices'),
         apiFetch<AlertRecord[]>('/api/v1/alerts?unacked=true&limit=8'),
         apiFetch<MetricPoint[]>(
           `/api/v1/metrics/query?series=wan_rx_bps&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
@@ -178,26 +104,20 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
         ),
       ])
 
-      const ov = ovRes.status === 'fulfilled' && ovRes.value && typeof ovRes.value === 'object' ? ovRes.value : null
-      setOverviewRaw(ov)
+      const ov =
+        ovRes.status === 'fulfilled' && ovRes.value && 'wan' in ovRes.value && 'host' in ovRes.value
+          ? ovRes.value
+          : null
+      setOverview(ov)
 
-      const wanVal = wanRes.status === 'fulfilled' && wanRes.value ? wanRes.value : ov?.wan || null
-      setWan(wanVal)
-
-      const hostVal = hostRes.status === 'fulfilled' && hostRes.value ? hostRes.value : ov?.host || null
-      setHost(hostVal)
-
-      if (dnsRes.status === 'fulfilled') setDnsStats(dnsRes.value || null)
+      if (dnsRes.status === 'fulfilled') {
+        setDnsStats(dnsRes.value && 'total_queries' in dnsRes.value ? dnsRes.value : null)
+      }
       if (pauseRes.status === 'fulfilled') setPauses(Array.isArray(pauseRes.value) ? pauseRes.value : [])
       if (devRes.status === 'fulfilled') setDevices(Array.isArray(devRes.value) ? devRes.value : [])
       if (discRes.status === 'fulfilled') setDiscovered(Array.isArray(discRes.value) ? discRes.value : [])
       if (devMonRes.status === 'fulfilled') {
-        const list = Array.isArray(devMonRes.value)
-          ? devMonRes.value
-          : Array.isArray(ov?.top_talkers)
-            ? ov.top_talkers
-            : []
-        setDeviceTraffic(list)
+        setDeviceTraffic(Array.isArray(devMonRes.value) ? devMonRes.value : [])
       }
       if (alertRes.status === 'fulfilled') setAlerts(Array.isArray(alertRes.value) ? alertRes.value : [])
       if (rxRes.status === 'fulfilled') setWanRxPts(Array.isArray(rxRes.value) ? rxRes.value : [])
@@ -220,6 +140,9 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
     const id = window.setInterval(loadData, 15000)
     return () => window.clearInterval(id)
   }, [loadData])
+
+  const wan: WANHealthSnapshot | null = overview?.wan ?? null
+  const host: HostHealthSnapshot | null = overview?.host ?? null
 
   const clientStats = useMemo(() => {
     const knownMacs = new Set<string>()
@@ -247,49 +170,30 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
     }
   }, [devices, discovered])
 
-  const liveRxBps = useMemo(() => {
-    if (typeof wan?.rx_bps === 'number') return wan.rx_bps
-    if (typeof overviewRaw?.wan_rx_bps === 'number') return overviewRaw.wan_rx_bps
-    if (wanRxPts.length > 0) return wanRxPts[wanRxPts.length - 1].value
-    return 0
-  }, [wan, overviewRaw, wanRxPts])
-
-  const liveTxBps = useMemo(() => {
-    if (typeof wan?.tx_bps === 'number') return wan.tx_bps
-    if (typeof overviewRaw?.wan_tx_bps === 'number') return overviewRaw.wan_tx_bps
-    if (wanTxPts.length > 0) return wanTxPts[wanTxPts.length - 1].value
-    return 0
-  }, [wan, overviewRaw, wanTxPts])
+  const liveRxBps = overview?.total_rx_bps ?? (wanRxPts.length > 0 ? wanRxPts[wanRxPts.length - 1].value : 0)
+  const liveTxBps = overview?.total_tx_bps ?? (wanTxPts.length > 0 ? wanTxPts[wanTxPts.length - 1].value : 0)
 
   const topTalkers = useMemo(() => {
     const list = [...deviceTraffic]
     list.sort((a, b) => {
-      const rateA = (a.rx_bps || 0) + (a.tx_bps || 0)
-      const rateB = (b.rx_bps || 0) + (b.tx_bps || 0)
+      const rateA = a.rx_bps + a.tx_bps
+      const rateB = b.rx_bps + b.tx_bps
       if (rateB !== rateA) return rateB - rateA
-      const bytesA = a.total_bytes ?? (a.rx_bytes || 0) + (a.tx_bytes || 0)
-      const bytesB = b.total_bytes ?? (b.rx_bytes || 0) + (b.tx_bytes || 0)
-      return bytesB - bytesA
+      return b.total_rx_bytes + b.total_tx_bytes - (a.total_rx_bytes + a.total_tx_bytes)
     })
     return list.slice(0, 6)
   }, [deviceTraffic])
 
-  const wanStatusLabel = useMemo(() => {
-    if (wan?.status) return wan.status
-    if (wan?.online === true || wan?.up === true) return 'Online'
-    if (wan?.online === false || wan?.up === false) return 'Offline'
-    return 'Monitoring'
-  }, [wan])
+  const wanStatusLabel = wan ? (wan.up ? 'Online' : 'Offline') : 'Monitoring'
+  const wanIsUp = Boolean(wan?.up)
+  const wanIP = wan?.ipv4 || '—'
+  const wanLatency = wan ? wan.latency_ms : null
+  const wanLoss = wan ? wan.packet_loss_pct : null
 
-  const wanIsUp = wanStatusLabel.toLowerCase() === 'online' || wanStatusLabel.toLowerCase() === 'up' || wanStatusLabel.toLowerCase() === 'healthy'
-  const wanIP = wan?.public_ipv4 || wan?.ipv4 || '—'
-  const wanLatency = typeof wan?.latency_ms === 'number' ? wan.latency_ms : null
-  const wanLoss = typeof wan?.packet_loss_pct === 'number' ? wan.packet_loss_pct : typeof wan?.loss_pct === 'number' ? wan.loss_pct : null
-
-  const cpuPct = host?.cpu_pct ?? host?.cpu_percent ?? 0
-  const memPct = host?.mem_pct ?? host?.mem_percent ?? host?.memory_percent ?? 0
-  const diskPct = host?.disk_pct ?? host?.disk_percent ?? 0
-  const load1 = host?.load_1 ?? host?.load1
+  const cpuPct = host?.cpu_pct ?? 0
+  const memPct = host?.mem_pct ?? 0
+  const diskPct = host?.disk_pct ?? 0
+  const load1 = host?.load1
 
   const pauseGlobal = async (seconds: number) => {
     setBusyPause(true)
@@ -343,25 +247,17 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
       const trimmed = msg.trim()
       if (trimmed && !out.includes(trimmed)) out.push(trimmed)
     }
-    if (Array.isArray(overviewRaw?.warnings)) {
-      for (const w of overviewRaw.warnings) {
-        if (typeof w === 'string') pushUnique(w)
-      }
-    }
-    if (Array.isArray(host?.warnings)) {
-      for (const w of host.warnings) {
-        if (typeof w === 'string') pushUnique(w)
-      }
-    }
+    for (const w of overview?.warnings || []) pushUnique(w)
+    for (const w of host?.warnings || []) pushUnique(w)
     const conntrackDisabled =
-      overviewRaw?.conntrack_accounting_enabled === false || host?.conntrack_accounting_enabled === false
+      overview?.conntrack_accounting_enabled === false || host?.conntrack_accounting_enabled === false
     if (conntrackDisabled && !out.some((w) => w.toLowerCase().includes('conntrack'))) {
       pushUnique(
         'Conntrack byte accounting is disabled (net.netfilter.nf_conntrack_acct = 0). Per-device bandwidth and flow byte counters will stay at 0 until enabled via: sysctl -w net.netfilter.nf_conntrack_acct=1',
       )
     }
     return out
-  }, [overviewRaw, host])
+  }, [overview, host])
 
   const warningsKey = systemWarnings.join('|')
   const showWarningsBanner = systemWarnings.length > 0 && dismissedWarningsKey !== warningsKey
@@ -657,17 +553,17 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
           ) : (
             <div className="space-y-2.5">
               {topTalkers.map((t, idx) => {
-                const label = t.hostname || t.name || t.ip || t.mac || `Client ${idx + 1}`
-                const totalRate = (t.rx_bps || 0) + (t.tx_bps || 0)
-                const totalBytes = t.total_bytes ?? (t.rx_bytes || 0) + (t.tx_bytes || 0)
-                const maxRate = Math.max(1, (topTalkers[0].rx_bps || 0) + (topTalkers[0].tx_bps || 0))
+                const label = t.display_name || t.hostname || t.ipv4 || t.mac || `Client ${idx + 1}`
+                const totalRate = t.rx_bps + t.tx_bps
+                const totalBytes = t.total_rx_bytes + t.total_tx_bytes
+                const maxRate = Math.max(1, topTalkers[0].rx_bps + topTalkers[0].tx_bps)
                 const pct = totalRate > 0 ? (totalRate / maxRate) * 100 : 15
                 return (
-                  <div key={`${label}-${idx}`} className="space-y-1">
+                  <div key={`${t.device_id || label}-${idx}`} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{label}</span>
-                        {t.ip && <span className="font-mono text-[11px] text-slate-400">{t.ip}</span>}
+                        {t.ipv4 && <span className="font-mono text-[11px] text-slate-400">{t.ipv4}</span>}
                       </div>
                       <div className="shrink-0 font-mono text-slate-600 dark:text-slate-300">
                         {totalRate > 0 ? formatBps(totalRate) : formatBytes(totalBytes)}
@@ -762,9 +658,7 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-blue-500" />
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Host Health {host?.hostname ? `(${host.hostname})` : ''}
-              </h3>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Host Health</h3>
             </div>
             <button onClick={() => onNavigate?.('system')} className="text-xs font-medium text-blue-500 hover:underline">
               System Details

@@ -33,7 +33,7 @@ const NAV_ITEMS: { id: NavId; label: string; subtitle: string; icon: React.Compo
   { id: 'dns', label: 'DNS', subtitle: 'Query log, adblocking, custom records & encrypted upstreams', icon: Shield },
   { id: 'networks', label: 'Networks & DHCP', subtitle: 'Interfaces, IPv4 pools, active leases & IPv6 RA', icon: Router },
   { id: 'alerts', label: 'Alerts & Activity', subtitle: 'Live alert feed, rules & configuration audit log', icon: Bell },
-  { id: 'system', label: 'System & Settings', subtitle: 'Declarative YAML, revisions, Jelly importer & host health', icon: Settings },
+  { id: 'system', label: 'System & Settings', subtitle: 'Declarative YAML, revisions, access control & host health', icon: Settings },
 ]
 
 export default function App() {

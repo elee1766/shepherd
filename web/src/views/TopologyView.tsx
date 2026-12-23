@@ -10,38 +10,19 @@ import {
   Wifi,
   X,
 } from 'lucide-react'
-import { GraphEdge, GraphNode, TopologyGraph, apiFetch, formatBps } from '../api'
+import {
+  GraphEdge,
+  GraphNode,
+  InfraNode,
+  TopologyConfig,
+  TopologyGraph,
+  apiFetch,
+  formatBps,
+} from '../api'
 import { TopologyCanvas } from '../components/TopologyCanvas'
 
 interface TopologyViewProps {
   refreshTick: number
-}
-
-interface InfraNode {
-  id: string
-  name: string
-  kind: string
-  vendor: string
-  management_ip?: string
-  parent_node_id?: string
-  uplink_port?: string
-  snmp_enabled?: boolean
-  snmp_port?: number
-  snmp_version?: string
-  snmp_community?: string
-  snmpv3_user?: string
-  snmpv3_auth_proto?: string
-  snmpv3_auth_pass?: string
-  snmpv3_priv_proto?: string
-  snmpv3_priv_pass?: string
-  port_labels?: Record<string, string>
-  notes?: string
-}
-
-interface TopologyConfig {
-  lldp_enabled: boolean
-  poll_interval_sec: number
-  infra_nodes: InfraNode[]
 }
 
 const emptyInfraForm = (): InfraNode => ({

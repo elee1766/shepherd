@@ -17,96 +17,22 @@ import {
   Trash2,
   UserCheck,
 } from 'lucide-react'
-import { BlocklistStatus, DNSQueryEntry, DNSRecord, WSEvent, apiFetch, timeAgo } from '../api'
+import {
+  BlocklistStatus,
+  DNSConfig,
+  DNSQueryEntry,
+  DNSRecord,
+  DNSStatsSnapshot,
+  DNSTestResult,
+  TLSMode,
+  WSEvent,
+  apiFetch,
+  timeAgo,
+} from '../api'
 
 interface DNSViewProps {
   refreshTick: number
   lastEvent?: WSEvent | null
-}
-
-interface UpstreamHealth {
-  address: string
-  protocol: string
-  healthy: boolean
-  avg_latency_ms: number
-  successes: number
-  errors: number
-  last_error?: string
-  last_checked?: string
-}
-
-interface TLSStatus {
-  mode: string
-  source: string
-  subject?: string
-  not_after?: string
-  loaded_at?: string
-  last_error?: string
-}
-
-interface DNSStats {
-  total_queries?: number
-  blocked_queries?: number
-  cached_queries?: number
-  local_queries?: number
-  blocked_pct?: number
-  avg_latency_ms?: number
-  filter_rules?: number
-  upstreams?: UpstreamHealth[]
-  tls?: TLSStatus
-}
-
-interface DNSConfig {
-  enabled: boolean
-  listen_addresses: string[]
-  port: number
-  doh_enabled: boolean
-  doh_path: string
-  dot_enabled: boolean
-  dot_port: number
-  tls: {
-    mode: string
-    server_name?: string
-    cert_file?: string
-    key_file?: string
-    acme_domains: string[]
-    acme_email?: string
-    acme_challenge?: string
-    acme_dns_provider?: string
-    acme_directory_url?: string
-  }
-  upstream_mode: string
-  upstreams: string[]
-  fallback_upstreams: string[]
-  bootstrap_dns: string[]
-  upstream_timeout_ms: number
-  cache_size: number
-  cache_min_ttl: number
-  cache_max_ttl: number
-  cache_optimistic: boolean
-  rate_limit_per_sec: number
-  refuse_any: boolean
-  blocking_enabled: boolean
-  blocking_mode: string
-  blocked_ttl: number
-  blocklists: BlocklistStatus[]
-  user_rules: string[]
-  custom_records: DNSRecord[]
-  query_log_enabled: boolean
-  query_log_ignored: string[]
-}
-
-interface DNSTestResult {
-  domain: string
-  qtype: string
-  client_ip: string
-  action: string
-  rule?: string
-  source?: string
-  rcode: string
-  answers?: string[]
-  upstream?: string
-  latency_ms: number
 }
 
 type DNSTab = 'queries' | 'blocklists' | 'rules' | 'upstreams' | 'test'
@@ -116,7 +42,7 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
-  const [stats, setStats] = useState<DNSStats | null>(null)
+  const [stats, setStats] = useState<DNSStatsSnapshot | null>(null)
   const [config, setConfig] = useState<DNSConfig | null>(null)
   const [blocklists, setBlocklists] = useState<BlocklistStatus[]>([])
   const [records, setRecords] = useState<DNSRecord[]>([])
@@ -161,12 +87,12 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
   const loadMeta = useCallback(async () => {
     try {
       const [st, cfg, bl, recs] = await Promise.all([
-        apiFetch<DNSStats>('/api/v1/dns/stats'),
+        apiFetch<DNSStatsSnapshot | { enabled: false }>('/api/v1/dns/stats'),
         apiFetch<DNSConfig>('/api/v1/dns/config'),
         apiFetch<BlocklistStatus[]>('/api/v1/dns/blocklists'),
         apiFetch<DNSRecord[]>('/api/v1/dns/records'),
       ])
-      setStats(st || null)
+      setStats(st && 'total_queries' in st ? st : null)
       if (cfg) {
         setConfig(cfg)
         setUserRulesText((cfg.user_rules || []).join('\n'))
@@ -1039,7 +965,10 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
                       onChange={(e) =>
                         setConfig({
                           ...config,
-                          tls: { ...(config.tls || { mode: 'self-signed', acme_domains: [] }), mode: e.target.value },
+                          tls: {
+                            ...(config.tls || { mode: 'self-signed', acme_domains: [] }),
+                            mode: e.target.value as TLSMode,
+                          },
                         })
                       }
                       className="input-field"
@@ -1047,7 +976,6 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
                       <option value="self-signed">Self-Signed</option>
                       <option value="file">Cert File (Caddy Hot-Reload)</option>
                       <option value="acme">Built-in ACME</option>
-                      <option value="auto">Auto</option>
                     </select>
                   </div>
                   <div>
@@ -1065,7 +993,7 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
                   </div>
                 </div>
 
-                {(config.tls?.mode === 'acme' || config.tls?.mode === 'auto') && (
+                {config.tls?.mode === 'acme' && (
                   <div className="rounded-xl border border-blue-500/25 bg-blue-500/5 p-3.5 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>

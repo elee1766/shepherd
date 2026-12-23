@@ -1,14 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
   Columns2,
   Copy,
   Database,
   Download,
   FileCode2,
-  FileUp,
   GitCompareArrows,
   History,
   KeyRound,
@@ -24,123 +22,26 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { ConfigRevision, apiFetch, formatBps, formatBytes, timeAgo } from '../api'
+import {
+  APITokenRecord,
+  CompactResponse,
+  ConfigRevision,
+  HostHealthSnapshot,
+  OverviewSnapshot,
+  RevisionDiffResponse,
+  StateDiff,
+  UpgradeStatus,
+  UserRecord,
+  ValidationErrorItem,
+  apiFetch,
+  formatBps,
+  formatBytes,
+  timeAgo,
+} from '../api'
 import { ProgressBar } from '../components/Charts'
 
 interface SystemViewProps {
   refreshTick: number
-}
-
-interface ChangeEntry {
-  kind: string
-  action: string
-  id: string
-  detail?: string
-}
-
-interface StateDiff {
-  changed: boolean
-  summary: string
-  changes: ChangeEntry[]
-}
-
-interface ValidationErrorItem {
-  path: string
-  message: string
-}
-
-interface UserRecord {
-  id: string
-  username: string
-  role: string
-  created_at: string
-}
-
-interface APITokenRecord {
-  id: string
-  name: string
-  prefix: string
-  scope: string
-  created_by: string
-  created_at: string
-  last_used_at?: string
-  expires_at?: string
-}
-
-interface HostInterface {
-  name?: string
-  interface?: string
-  up?: boolean
-  state?: string
-  oper_state?: string
-  speed_mbps?: number
-  mac?: string
-  ips?: string[]
-  rx_bps?: number
-  tx_bps?: number
-  rx_bytes?: number
-  tx_bytes?: number
-}
-
-interface HostTelemetry {
-  hostname?: string
-  os?: string
-  arch?: string
-  kernel?: string
-  cpu_pct?: number
-  cpu_percent?: number
-  mem_pct?: number
-  mem_percent?: number
-  memory_percent?: number
-  mem_used_bytes?: number
-  mem_total_bytes?: number
-  disk_pct?: number
-  disk_percent?: number
-  disk_used_bytes?: number
-  disk_total_bytes?: number
-  db_size_bytes?: number
-  telemetry_db_size_bytes?: number
-  load_1?: number
-  load1?: number
-  load_5?: number
-  load5?: number
-  load_15?: number
-  load15?: number
-  uptime_sec?: number
-  uptime_seconds?: number
-  interfaces?: HostInterface[]
-}
-
-interface RevisionDiffPayload {
-  revision_id?: number
-  against?: string
-  against_id?: number
-  diff?: StateDiff
-  changes?: ChangeEntry[]
-  summary?: string
-  changed?: boolean
-  from_yaml?: string
-  to_yaml?: string
-  base_yaml?: string
-  target_yaml?: string
-  old_yaml?: string
-  new_yaml?: string
-  left_yaml?: string
-  right_yaml?: string
-  unified_diff?: string
-  yaml_diff?: string
-  from_state?: any
-  to_state?: any
-}
-
-interface CompactResponse {
-  before_bytes?: number
-  after_bytes?: number
-  reclaimed_bytes?: number
-  freed_bytes?: number
-  size_before_bytes?: number
-  size_after_bytes?: number
-  duration_ms?: number
 }
 
 interface DiffLine {
@@ -247,18 +148,7 @@ function toSideBySide(lines: DiffLine[]): SideBySideRow[] {
   return rows
 }
 
-interface UpgradeStatus {
-  version?: string
-  pid?: number
-  supported?: boolean
-  in_progress?: boolean
-  socket_path?: string
-  last_upgrade?: string
-  last_error?: string
-  [key: string]: any
-}
-
-type SystemTab = 'yaml' | 'revisions' | 'jelly' | 'auth' | 'host'
+type SystemTab = 'yaml' | 'revisions' | 'auth' | 'host'
 
 function toYAML(val: any, indent = 0): string {
   const pad = '  '.repeat(indent)
@@ -324,14 +214,9 @@ export function SystemView({ refreshTick }: SystemViewProps) {
   const [diffRevId, setDiffRevId] = useState<number | null>(null)
   const [diffAgainst, setDiffAgainst] = useState<'prev' | 'current'>('prev')
   const [diffViewMode, setDiffViewMode] = useState<'side-by-side' | 'unified'>('side-by-side')
-  const [diffData, setDiffData] = useState<RevisionDiffPayload | null>(null)
+  const [diffData, setDiffData] = useState<RevisionDiffResponse | null>(null)
   const [diffLoading, setDiffLoading] = useState(false)
   const [diffError, setDiffError] = useState<string | null>(null)
-
-  // Jelly Importer tab state
-  const [jellyInputs, setJellyInputs] = useState({ kea4: '', kea6: '', adguard: '', radvd: '' })
-  const [jellyImporting, setJellyImporting] = useState(false)
-  const [jellyResult, setJellyResult] = useState<Record<string, any> | null>(null)
 
   // Users & Tokens tab state
   const [users, setUsers] = useState<UserRecord[]>([])
@@ -341,14 +226,14 @@ export function SystemView({ refreshTick }: SystemViewProps) {
   const [createdRawToken, setCreatedRawToken] = useState<string | null>(null)
 
   // Host, DB Maintenance & Upgrades tab state
-  const [host, setHost] = useState<HostTelemetry | null>(null)
+  const [host, setHost] = useState<HostHealthSnapshot | null>(null)
   const [telemetryDbBytes, setTelemetryDbBytes] = useState<number | null>(null)
   const [upgrade, setUpgrade] = useState<UpgradeStatus | null>(null)
   const [upgradeBinaryPath, setUpgradeBinaryPath] = useState('')
   const [upgrading, setUpgrading] = useState(false)
   const [downloadingBackup, setDownloadingBackup] = useState(false)
   const [compactingDb, setCompactingDb] = useState(false)
-  const [lastCompactInfo, setLastCompactInfo] = useState<{ reclaimed: number; after?: number } | null>(null)
+  const [lastCompactInfo, setLastCompactInfo] = useState<{ reclaimed: number; after: number } | null>(null)
 
   const showToast = (msg: string) => {
     setToast(msg)
@@ -359,7 +244,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setYamlLoading(true)
     try {
       const txt = await apiFetch<string>('/api/v1/state?format=yaml')
-      setYamlText(typeof txt === 'string' ? txt : toYAML(txt))
+      setYamlText(txt)
       setPlanDiff(null)
       setValErrors([])
     } catch (e: any) {
@@ -394,21 +279,19 @@ export function SystemView({ refreshTick }: SystemViewProps) {
   const loadHostAndUpgrade = useCallback(async () => {
     try {
       const [hRes, uRes, ovRes] = await Promise.allSettled([
-        apiFetch<HostTelemetry>('/api/v1/monitor/host'),
+        apiFetch<HostHealthSnapshot | { enabled: false }>('/api/v1/monitor/host'),
         apiFetch<UpgradeStatus>('/api/v1/system/upgrade'),
-        apiFetch<Record<string, any>>('/api/v1/monitor/overview'),
+        apiFetch<OverviewSnapshot | { enabled: false }>('/api/v1/monitor/overview'),
       ])
-      if (hRes.status === 'fulfilled') setHost(hRes.value || null)
+      if (hRes.status === 'fulfilled') {
+        setHost(hRes.value && 'cpu_pct' in hRes.value ? hRes.value : null)
+      }
       if (uRes.status === 'fulfilled') setUpgrade(uRes.value || null)
-      const ovDb =
-        ovRes.status === 'fulfilled' && typeof ovRes.value?.db_size_bytes === 'number'
-          ? ovRes.value.db_size_bytes
-          : null
-      const hostDb =
-        hRes.status === 'fulfilled'
-          ? (hRes.value?.telemetry_db_size_bytes ?? hRes.value?.db_size_bytes ?? null)
-          : null
-      setTelemetryDbBytes(ovDb ?? hostDb)
+      if (ovRes.status === 'fulfilled' && ovRes.value && 'db_size_bytes' in ovRes.value) {
+        setTelemetryDbBytes(ovRes.value.db_size_bytes)
+      } else {
+        setTelemetryDbBytes(null)
+      }
     } catch (e: any) {
       setError(e?.message || 'Failed to load host/upgrade info')
     }
@@ -450,18 +333,18 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     }
   }
 
-  const handleApplyYAML = async (rawBody?: string, customSummary?: string) => {
+  const handleApplyYAML = async () => {
     setYamlLoading(true)
     setError(null)
     setValErrors([])
     try {
-      const sum = (customSummary ?? yamlSummary).trim()
+      const sum = yamlSummary.trim()
       const q = sum ? `?format=yaml&summary=${encodeURIComponent(sum)}` : '?format=yaml'
       const res = await fetch(`/api/v1/state${q}`, {
         method: 'PUT',
         credentials: 'include',
         headers: { 'Content-Type': 'application/yaml' },
-        body: rawBody ?? yamlText,
+        body: yamlText,
       })
       const body = await res.json().catch(() => ({}))
       if (res.status === 422 && Array.isArray(body.errors)) {
@@ -505,9 +388,9 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setDiffLoading(true)
     setDiffError(null)
     try {
-      const data = await apiFetch<RevisionDiffPayload>(
-        `/api/v1/revisions/${id}/diff?against=${encodeURIComponent(against)}`,
-      )
+      const url =
+        against === 'prev' ? `/api/v1/revisions/${id}/diff?against=prev` : `/api/v1/revisions/${id}/diff`
+      const data = await apiFetch<RevisionDiffResponse>(url)
       setDiffData(data || null)
     } catch (e: any) {
       setDiffData(null)
@@ -565,17 +448,11 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setError(null)
     try {
       const res = await apiFetch<CompactResponse>('/api/v1/system/compact', { method: 'POST' })
-      const before = res?.before_bytes ?? res?.size_before_bytes
-      const after = res?.after_bytes ?? res?.size_after_bytes
-      const reclaimed =
-        res?.reclaimed_bytes ??
-        res?.freed_bytes ??
-        (typeof before === 'number' && typeof after === 'number' ? Math.max(0, before - after) : 0)
-      setLastCompactInfo({ reclaimed, after })
-      if (typeof after === 'number') setTelemetryDbBytes(after)
+      setLastCompactInfo({ reclaimed: res.reclaimed_bytes, after: res.after_bytes })
+      setTelemetryDbBytes(res.after_bytes)
       showToast(
-        reclaimed > 0
-          ? `Compacted telemetry DB — reclaimed ${formatBytes(reclaimed)}`
+        res.reclaimed_bytes > 0
+          ? `Compacted telemetry DB — reclaimed ${formatBytes(res.reclaimed_bytes)}`
           : 'Telemetry DB compacted (already optimal, 0 B reclaimed)',
       )
       await loadHostAndUpgrade()
@@ -597,70 +474,6 @@ export function SystemView({ refreshTick }: SystemViewProps) {
       await loadYAML()
     } catch (e: any) {
       setError(e?.message || 'Rollback failed')
-    }
-  }
-
-  const readFileInto = (field: keyof typeof jellyInputs, file: File | null) => {
-    if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => {
-      setJellyInputs((prev) => ({ ...prev, [field]: String(reader.result || '') }))
-    }
-    reader.readAsText(file)
-  }
-
-  const handleImportJelly = async () => {
-    setJellyImporting(true)
-    setError(null)
-    try {
-      const res = await apiFetch<Record<string, any>>('/api/v1/import/jelly', {
-        method: 'POST',
-        body: JSON.stringify(jellyInputs),
-      })
-      setJellyResult(res || null)
-      showToast('Jelly configs analyzed successfully')
-    } catch (e: any) {
-      setError(e?.message || 'Import failed')
-    } finally {
-      setJellyImporting(false)
-    }
-  }
-
-  const loadImportedIntoYAML = () => {
-    if (!jellyResult) return
-    const txt =
-      typeof jellyResult.yaml === 'string'
-        ? jellyResult.yaml
-        : jellyResult.state
-          ? toYAML(jellyResult.state)
-          : toYAML(jellyResult)
-    setYamlText(txt)
-    setPlanDiff(null)
-    setValErrors([])
-    setSubTab('yaml')
-    showToast('Imported state loaded into Declarative YAML editor — run Plan / Diff to review')
-  }
-
-  const applyImportedDirectly = async () => {
-    if (!jellyResult) return
-    const stateObj = jellyResult.state || jellyResult
-    setYamlLoading(true)
-    setError(null)
-    try {
-      const res = await apiFetch<{ changed?: boolean; revision_id?: number; diff?: StateDiff }>(
-        '/api/v1/state?summary=Import+from+Jelly+configs',
-        {
-          method: 'PUT',
-          body: JSON.stringify(stateObj),
-        },
-      )
-      showToast(res.changed ? `Applied imported state as revision #${res.revision_id}` : 'Imported state matches current state')
-      await loadYAML()
-      await loadRevisions()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to apply imported state')
-    } finally {
-      setYamlLoading(false)
     }
   }
 
@@ -732,15 +545,9 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     }
   }
 
-  const jellyConflicts: any[] = Array.isArray(jellyResult?.conflicts)
-    ? jellyResult.conflicts
-    : Array.isArray(jellyResult?.warnings)
-      ? jellyResult.warnings
-      : []
-
-  const cpuPct = host?.cpu_pct ?? host?.cpu_percent ?? 0
-  const memPct = host?.mem_pct ?? host?.mem_percent ?? host?.memory_percent ?? 0
-  const diskPct = host?.disk_pct ?? host?.disk_percent ?? 0
+  const cpuPct = host?.cpu_pct ?? 0
+  const memPct = host?.mem_pct ?? 0
+  const diskPct = host?.disk_pct ?? 0
 
   return (
     <div className="space-y-4">
@@ -766,7 +573,6 @@ export function SystemView({ refreshTick }: SystemViewProps) {
             [
               ['yaml', 'Declarative YAML', FileCode2],
               ['revisions', 'Revisions & Rollback', History],
-              ['jelly', 'Jelly Importer', FileUp],
               ['auth', 'Users & API Tokens', Users],
               ['host', 'Host & Upgrades', Server],
             ] as const
@@ -982,9 +788,9 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                     <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                       <GitCompareArrows className="h-4 w-4 text-blue-500" />
                       Revision #{diffRevId} Diff
-                      {diffData?.against_id ? (
+                      {diffData ? (
                         <span className="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">
-                          (compared against #{diffData.against_id})
+                          (#{diffData.from_revision} → #{diffData.to_revision})
                         </span>
                       ) : null}
                     </h4>
@@ -1063,35 +869,14 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                     </div>
                   ) : diffData ? (
                     (() => {
-                      const structured = diffData.diff || {
-                        changed: Boolean(diffData.changed),
-                        summary: diffData.summary || '',
-                        changes: Array.isArray(diffData.changes) ? diffData.changes : [],
-                      }
+                      const structured = diffData.diff
                       const changes = structured.changes || []
                       const addCount = changes.filter((c) => c.action === 'add').length
                       const updCount = changes.filter((c) => c.action === 'update').length
                       const remCount = changes.filter((c) => c.action === 'remove').length
 
-                      const leftYAML =
-                        diffData.from_yaml ??
-                        diffData.base_yaml ??
-                        diffData.old_yaml ??
-                        diffData.left_yaml ??
-                        (diffData.from_state ? toYAML(diffData.from_state) : undefined)
-                      const rightYAML =
-                        diffData.to_yaml ??
-                        diffData.target_yaml ??
-                        diffData.new_yaml ??
-                        diffData.right_yaml ??
-                        (diffData.to_state ? toYAML(diffData.to_state) : undefined)
-                      const rawUnified = diffData.unified_diff ?? diffData.yaml_diff
-
-                      const computedLines =
-                        typeof leftYAML === 'string' && typeof rightYAML === 'string'
-                          ? computeLineDiff(leftYAML, rightYAML)
-                          : null
-                      const sideRows = computedLines ? toSideBySide(computedLines) : null
+                      const computedLines = computeLineDiff(diffData.from_yaml, diffData.to_yaml)
+                      const sideRows = toSideBySide(computedLines)
 
                       return (
                         <>
@@ -1141,17 +926,15 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                           </div>
 
                           {/* YAML Diff View */}
-                          {computedLines && diffViewMode === 'side-by-side' && sideRows ? (
+                          {diffViewMode === 'side-by-side' ? (
                             <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
                               <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-100 text-[11px] font-semibold text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
                                 <div className="border-r border-slate-200 px-3 py-1.5 dark:border-slate-800">
                                   {diffAgainst === 'prev'
-                                    ? `Base (Previous${diffData.against_id ? ` #${diffData.against_id}` : ''})`
-                                    : `Revision #${diffRevId}`}
+                                    ? `Previous (Revision #${diffData.from_revision})`
+                                    : `Current Active (Revision #${diffData.from_revision})`}
                                 </div>
-                                <div className="px-3 py-1.5">
-                                  {diffAgainst === 'prev' ? `Target (Revision #${diffRevId})` : 'Current Active State'}
-                                </div>
+                                <div className="px-3 py-1.5">Target (Revision #{diffData.to_revision})</div>
                               </div>
                               <div className="max-h-[460px] overflow-auto bg-slate-950 font-mono text-[11px] leading-5 text-slate-200">
                                 {sideRows.map((row, idx) => (
@@ -1194,7 +977,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                                 ))}
                               </div>
                             </div>
-                          ) : computedLines ? (
+                          ) : (
                             <div className="max-h-[480px] overflow-auto rounded-xl border border-slate-200 bg-slate-950 font-mono text-[11px] leading-5 text-slate-200 dark:border-slate-800">
                               {computedLines.map((line, idx) => (
                                 <div
@@ -1227,29 +1010,6 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                                   <span className="whitespace-pre pr-3">{line.text}</span>
                                 </div>
                               ))}
-                            </div>
-                          ) : rawUnified ? (
-                            <div className="max-h-[480px] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] leading-5 dark:border-slate-800">
-                              {rawUnified.split('\n').map((line, idx) => (
-                                <div
-                                  key={idx}
-                                  className={`whitespace-pre px-1.5 ${
-                                    line.startsWith('+') && !line.startsWith('+++')
-                                      ? 'bg-emerald-500/15 text-emerald-300'
-                                      : line.startsWith('-') && !line.startsWith('---')
-                                        ? 'bg-rose-500/15 text-rose-300'
-                                        : line.startsWith('@@')
-                                          ? 'bg-blue-500/10 text-cyan-300'
-                                          : 'text-slate-300'
-                                  }`}
-                                >
-                                  {line || ' '}
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                              No YAML line diff available for this revision.
                             </div>
                           )}
                         </>
@@ -1290,141 +1050,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
         </div>
       )}
 
-      {/* TAB 3: Jelly Importer */}
-      {subTab === 'jelly' && (
-        <div className="space-y-4">
-          <div className="card p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Jelly Migration Importer
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Paste or upload existing <code className="font-mono">kea-dhcp4.conf</code>,{' '}
-                  <code className="font-mono">kea-dhcp6.conf</code>,{' '}
-                  <code className="font-mono">AdGuardHome.yaml</code>, and{' '}
-                  <code className="font-mono">radvd.conf</code> to synthesize Shepherd state &amp; detect drift conflicts
-                </p>
-              </div>
-              <button onClick={handleImportJelly} disabled={jellyImporting} className="btn-primary text-xs">
-                <FileUp className="h-3.5 w-3.5" />
-                {jellyImporting ? 'Analyzing...' : 'Analyze & Import'}
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {(
-                [
-                  ['kea4', 'kea-dhcp4.conf', 'Paste Kea DHCPv4 JSON config...'],
-                  ['kea6', 'kea-dhcp6.conf', 'Paste Kea DHCPv6 JSON config...'],
-                  ['adguard', 'AdGuardHome.yaml', 'Paste AdGuardHome.yaml config...'],
-                  ['radvd', 'radvd.conf', 'Paste radvd.conf interface blocks...'],
-                ] as const
-              ).map(([field, label, placeholder]) => (
-                <div key={field} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">{label}</span>
-                    <label className="cursor-pointer text-blue-500 hover:underline">
-                      Upload file
-                      <input
-                        type="file"
-                        className="hidden"
-                        onChange={(e) => readFileInto(field, e.target.files?.[0] || null)}
-                      />
-                    </label>
-                  </div>
-                  <textarea
-                    rows={6}
-                    value={jellyInputs[field]}
-                    onChange={(e) => setJellyInputs((prev) => ({ ...prev, [field]: e.target.value }))}
-                    placeholder={placeholder}
-                    spellCheck={false}
-                    className="input-field font-mono text-xs"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {jellyResult && (
-            <div className="card p-4 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Import Analysis Report</h4>
-                <div className="flex items-center gap-2">
-                  <button onClick={loadImportedIntoYAML} className="btn-secondary text-xs">
-                    Load into Declarative YAML
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                  <button onClick={applyImportedDirectly} disabled={yamlLoading} className="btn-primary text-xs">
-                    Apply Imported State
-                  </button>
-                </div>
-              </div>
-
-              {/* Stats summary */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                {[
-                  ['Networks', jellyResult.stats?.networks ?? jellyResult.state?.networks?.length ?? 0],
-                  ['Devices', jellyResult.stats?.devices ?? jellyResult.state?.devices?.length ?? 0],
-                  ['Blocklists', jellyResult.stats?.blocklists ?? jellyResult.state?.dns?.blocklists?.length ?? 0],
-                  ['Conflicts', jellyConflicts.length],
-                ].map(([label, val]) => (
-                  <div
-                    key={String(label)}
-                    className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60"
-                  >
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">{label}</div>
-                    <div
-                      className={`mt-1 text-xl font-bold ${
-                        label === 'Conflicts' && Number(val) > 0
-                          ? 'text-amber-400'
-                          : 'text-slate-900 dark:text-slate-100'
-                      }`}
-                    >
-                      {val}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Highlighted Conflicts */}
-              {jellyConflicts.length > 0 && (
-                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-400">
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    Detected Drift &amp; Conflicts ({jellyConflicts.length}) — Review Before Applying
-                  </div>
-                  <div className="space-y-1.5 text-xs text-amber-200/90">
-                    {jellyConflicts.map((c, i) => (
-                      <div key={i} className="rounded-lg bg-slate-950/60 p-2.5 font-mono">
-                        {typeof c === 'string' ? (
-                          c
-                        ) : (
-                          <div>
-                            <span className="font-bold text-amber-300">
-                              {c.hostname || c.entity || c.field || 'Conflict'}
-                            </span>
-                            {c.message || c.detail || c.description ? `: ${c.message || c.detail || c.description}` : ''}
-                            {(c.kea_value || c.adguard_value || c.values) && (
-                              <div className="mt-1 text-[11px] text-slate-300">
-                                {c.kea_value ? `Kea: ${c.kea_value} ` : ''}
-                                {c.adguard_value ? `AdGuard: ${c.adguard_value}` : ''}
-                                {c.values ? JSON.stringify(c.values) : ''}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* TAB 4: Users & API Tokens */}
+      {/* TAB 3: Users & API Tokens */}
       {subTab === 'auth' && (
         <div className="space-y-4">
           {createdRawToken && (
@@ -1584,7 +1210,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
         </div>
       )}
 
-      {/* TAB 5: Host & Zero-Downtime Upgrades */}
+      {/* TAB 4: Host & Zero-Downtime Upgrades */}
       {subTab === 'host' && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -1593,9 +1219,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Server className="h-4 w-4 text-blue-500" />
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Host Telemetry {host?.hostname ? `— ${host.hostname}` : ''}
-                  </h3>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Host Telemetry</h3>
                 </div>
                 <button onClick={loadHostAndUpgrade} className="btn-secondary px-2 py-1 text-xs">
                   <RefreshCw className="h-3 w-3" />
@@ -1636,16 +1260,13 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                 <div>
                   <span className="text-slate-500 dark:text-slate-400">Load Avg: </span>
                   <span className="font-mono">
-                    {(host?.load_1 ?? host?.load1 ?? 0).toFixed(2)} / {(host?.load_5 ?? host?.load5 ?? 0).toFixed(2)} /{' '}
-                    {(host?.load_15 ?? host?.load15 ?? 0).toFixed(2)}
+                    {(host?.load1 ?? 0).toFixed(2)} / {(host?.load5 ?? 0).toFixed(2)} / {(host?.load15 ?? 0).toFixed(2)}
                   </span>
                 </div>
                 <div>
                   <span className="text-slate-500 dark:text-slate-400">Uptime: </span>
                   <span className="font-mono">
-                    {host?.uptime_sec || host?.uptime_seconds
-                      ? `${Math.floor((host.uptime_sec ?? host.uptime_seconds ?? 0) / 3600)}h`
-                      : '—'}
+                    {host?.uptime_sec ? `${Math.floor(host.uptime_sec / 3600)}h` : '—'}
                   </span>
                 </div>
               </div>
@@ -1658,8 +1279,8 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Zero-Downtime Binary Upgrade</h3>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Uses <code className="font-mono">SO_REUSEPORT</code> and Unix-socket FD + ephemeral DNS pause handoff so
-                DNS, DHCP, and HTTP stay live with zero dropped packets.
+                Uses <code className="font-mono">SO_REUSEPORT</code> and FD + ephemeral DNS pause handoff so DNS, DHCP,
+                and HTTP stay live with zero dropped packets.
               </p>
 
               <dl className="grid grid-cols-2 gap-2 text-xs rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
@@ -1673,19 +1294,37 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                     {upgrade?.supported ? 'Supported' : 'Not Active'}
                   </dd>
                 </div>
+                {upgrade?.state && (
+                  <div>
+                    <dt className="text-slate-500 dark:text-slate-400">State</dt>
+                    <dd className="font-mono capitalize">{upgrade.state}</dd>
+                  </div>
+                )}
                 {upgrade?.pid && (
                   <div>
                     <dt className="text-slate-500 dark:text-slate-400">Daemon PID</dt>
                     <dd className="font-mono">{upgrade.pid}</dd>
                   </div>
                 )}
-                {upgrade?.socket_path && (
+                {upgrade?.listeners && upgrade.listeners.length > 0 && (
                   <div>
-                    <dt className="text-slate-500 dark:text-slate-400">Control Socket</dt>
-                    <dd className="truncate font-mono">{upgrade.socket_path}</dd>
+                    <dt className="text-slate-500 dark:text-slate-400">Managed Listeners</dt>
+                    <dd className="font-mono">{upgrade.listeners.length}</dd>
+                  </div>
+                )}
+                {upgrade?.upgraded_at && (
+                  <div>
+                    <dt className="text-slate-500 dark:text-slate-400">Last Upgrade</dt>
+                    <dd className="font-mono">{timeAgo(upgrade.upgraded_at)}</dd>
                   </div>
                 )}
               </dl>
+
+              {upgrade?.last_error && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
+                  Last upgrade error: {upgrade.last_error}
+                </div>
+              )}
 
               <div className="space-y-2">
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -1700,11 +1339,18 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                   />
                   <button
                     onClick={triggerUpgrade}
-                    disabled={upgrading || upgrade?.supported === false}
+                    disabled={
+                      upgrading ||
+                      !upgrade?.supported ||
+                      upgrade.state === 'spawning' ||
+                      upgrade.state === 'draining'
+                    }
                     className="btn-primary text-xs shrink-0"
                   >
                     <Rocket className="h-3.5 w-3.5" />
-                    {upgrading ? 'Upgrading...' : 'Trigger Upgrade'}
+                    {upgrading || upgrade?.state === 'spawning' || upgrade?.state === 'draining'
+                      ? 'Upgrading...'
+                      : 'Trigger Upgrade'}
                   </button>
                 </div>
               </div>
@@ -1784,31 +1430,31 @@ export function SystemView({ refreshTick }: SystemViewProps) {
                     <tr>
                       <th className="px-4 py-2">Interface</th>
                       <th className="px-4 py-2">State</th>
-                      <th className="px-4 py-2">MAC / IPs</th>
+                      <th className="px-4 py-2">Speed / Packets</th>
                       <th className="px-4 py-2 text-right">Rx / Tx Rate</th>
                       <th className="px-4 py-2 text-right">Total Bytes</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono">
-                    {host.interfaces.map((iface, i) => {
-                      const ifName = iface.name || iface.interface || `eth${i}`
-                      const stateText = iface.state || iface.oper_state
-                      const isUp = iface.up ?? stateText?.toLowerCase() === 'up'
+                    {host.interfaces.map((iface) => {
+                      const isUp = iface.oper_state.toLowerCase() === 'up'
                       return (
-                        <tr key={ifName}>
-                          <td className="px-4 py-2 font-semibold">{ifName}</td>
+                        <tr key={iface.name}>
+                          <td className="px-4 py-2 font-semibold">{iface.name}</td>
                           <td className="px-4 py-2">
                             <span
                               className={`rounded-full px-2 py-0.5 font-sans text-[10px] font-semibold uppercase ${
                                 isUp ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-500/15 text-slate-400'
                               }`}
                             >
-                              {stateText || (isUp ? 'up' : 'down')}
+                              {iface.oper_state || 'unknown'}
                             </span>
                           </td>
                           <td className="px-4 py-2 text-[11px] text-slate-400">
-                            <div>{iface.mac || '—'}</div>
-                            {iface.ips && iface.ips.length > 0 && <div>{iface.ips.join(', ')}</div>}
+                            <div>{iface.speed_mbps > 0 ? `${iface.speed_mbps} Mbps` : '—'}</div>
+                            <div>
+                              {iface.rx_packets.toLocaleString()} / {iface.tx_packets.toLocaleString()} pkts
+                            </div>
                           </td>
                           <td className="px-4 py-2 text-right">
                             <span className="text-emerald-500">↓ {formatBps(iface.rx_bps)}</span> /{' '}

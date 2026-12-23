@@ -9,25 +9,11 @@ import {
   Search,
   Sliders,
 } from 'lucide-react'
-import { AlertRecord, AuditEntry, apiFetch, timeAgo } from '../api'
+import { AlertRecord, AlertsConfig, AuditEntry, apiFetch, timeAgo } from '../api'
 
 interface AlertsViewProps {
   refreshTick: number
   onAlertsChanged?: () => void
-}
-
-interface AlertsConfig {
-  enabled: boolean
-  notify_unknown_device: boolean
-  notify_watched_offline: boolean
-  notify_dns_upstream_down: boolean
-  notify_wan_down: boolean
-  notify_wan_ip_change: boolean
-  notify_prefix_change: boolean
-  dhcp_pool_warn_pct: number
-  wan_latency_warn_ms: number
-  cooldown_sec: number
-  db_quota_warn_mb: number
 }
 
 type AlertsTab = 'feed' | 'rules' | 'audit'

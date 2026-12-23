@@ -26,8 +26,10 @@ import {
   Device,
   DeviceDNSStats,
   DeviceGroup,
+  DeviceTrafficStats,
   DiscoveredDevice,
   DNSPause,
+  FlowRecord,
   GraphEdge,
   GraphNode,
   Lease,
@@ -43,39 +45,6 @@ import { TimeSeriesChart } from '../components/Charts'
 
 interface ClientsViewProps {
   refreshTick: number
-}
-
-interface MonitorDevice {
-  device_id?: string
-  mac?: string
-  ip?: string
-  ipv4?: string
-  ipv6?: string
-  rx_bps?: number
-  tx_bps?: number
-  rx_bytes?: number
-  tx_bytes?: number
-  active_flows?: number
-}
-
-interface DeviceFlow {
-  id?: string
-  protocol?: string
-  proto?: string
-  src_ip?: string
-  dst_ip?: string
-  remote_ip?: string
-  dst_port?: number
-  remote_port?: number
-  domain?: string
-  dst_domain?: string
-  remote_domain?: string
-  rx_bytes?: number
-  tx_bytes?: number
-  bytes?: number
-  rx_bps?: number
-  tx_bps?: number
-  state?: string
 }
 
 interface AttachmentInfo {
@@ -162,7 +131,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
   const [devices, setDevices] = useState<Device[]>([])
   const [discovered, setDiscovered] = useState<DiscoveredDevice[]>([])
   const [leases, setLeases] = useState<Lease[]>([])
-  const [monDevices, setMonDevices] = useState<MonitorDevice[]>([])
+  const [monDevices, setMonDevices] = useState<DeviceTrafficStats[]>([])
   const [groups, setGroups] = useState<DeviceGroup[]>([])
   const [networks, setNetworks] = useState<Network[]>([])
   const [pauses, setPauses] = useState<DNSPause[]>([])
@@ -190,7 +159,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
   const [macsText, setMacsText] = useState('')
   const [aliasesText, setAliasesText] = useState('')
   const [customRulesText, setCustomRulesText] = useState('')
-  const [flows, setFlows] = useState<DeviceFlow[]>([])
+  const [flows, setFlows] = useState<FlowRecord[]>([])
   const [flowsLoading, setFlowsLoading] = useState(false)
   const [devChartRange, setDevChartRange] = useState<'1h' | '6h' | '24h'>('1h')
   const [devRxPts, setDevRxPts] = useState<MetricPoint[]>([])
@@ -225,12 +194,12 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
           apiFetch<Device[]>('/api/v1/devices'),
           apiFetch<DiscoveredDevice[]>('/api/v1/discovered'),
           apiFetch<Lease[]>('/api/v1/leases'),
-          apiFetch<MonitorDevice[]>('/api/v1/monitor/devices'),
+          apiFetch<DeviceTrafficStats[]>('/api/v1/monitor/devices'),
           apiFetch<DeviceGroup[]>('/api/v1/groups'),
           apiFetch<Network[]>('/api/v1/networks'),
           apiFetch<DNSPause[]>('/api/v1/dns/pauses'),
           apiFetch<TopologyGraph>('/api/v1/topology/graph'),
-          apiFetch<DeviceDNSStats[] | { devices?: DeviceDNSStats[] }>('/api/v1/dns/devices'),
+          apiFetch<DeviceDNSStats[]>('/api/v1/dns/devices'),
         ])
       if (devRes.status === 'fulfilled') setDevices(Array.isArray(devRes.value) ? devRes.value : [])
       if (discRes.status === 'fulfilled') setDiscovered(Array.isArray(discRes.value) ? discRes.value : [])
@@ -247,9 +216,8 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
           warnings: Array.isArray(topoRes.value.warnings) ? topoRes.value.warnings : [],
         })
       }
-      if (dnsDevRes.status === 'fulfilled' && dnsDevRes.value) {
-        const val = dnsDevRes.value
-        setDnsDevices(Array.isArray(val) ? val : Array.isArray(val.devices) ? val.devices : [])
+      if (dnsDevRes.status === 'fulfilled') {
+        setDnsDevices(Array.isArray(dnsDevRes.value) ? dnsDevRes.value : [])
       }
       setError(null)
     } catch (e: any) {
@@ -340,25 +308,14 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
     const byIp = new Map<string, ClientDNSInfo>()
     const byName = new Map<string, ClientDNSInfo>()
 
-    const toInfo = (d: DeviceDNSStats): ClientDNSInfo => {
-      const total = d.total_queries ?? d.queries ?? d.total ?? 0
-      const blocked = d.blocked_queries ?? d.blocked ?? 0
-      const pct =
-        typeof d.blocked_pct === 'number'
-          ? d.blocked_pct
-          : typeof d.block_pct === 'number'
-            ? d.block_pct
-            : total > 0
-              ? (blocked / total) * 100
-              : 0
-      return { total, blocked, blockedPct: pct }
-    }
-
     for (const d of dnsDevices) {
-      const info = toInfo(d)
+      const info: ClientDNSInfo = {
+        total: d.total_queries,
+        blocked: d.blocked_queries,
+        blockedPct: d.blocked_pct,
+      }
       if (d.device_id) byDevId.set(d.device_id, info)
       if (d.client_ip) byIp.set(d.client_ip.toLowerCase(), info)
-      if (d.device_name) byName.set(d.device_name.toLowerCase(), info)
       if (d.hostname) byName.set(d.hostname.toLowerCase(), info)
     }
 
@@ -388,13 +345,12 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
       }
     }
 
-    const monByDevId = new Map<string, MonitorDevice>()
-    const monByMac = new Map<string, MonitorDevice>()
-    const monByIP = new Map<string, MonitorDevice>()
+    const monByDevId = new Map<string, DeviceTrafficStats>()
+    const monByMac = new Map<string, DeviceTrafficStats>()
+    const monByIP = new Map<string, DeviceTrafficStats>()
     for (const m of monDevices) {
       if (m.device_id) monByDevId.set(m.device_id, m)
       if (m.mac) monByMac.set(m.mac.toLowerCase(), m)
-      if (m.ip) monByIP.set(m.ip, m)
       if (m.ipv4) monByIP.set(m.ipv4, m)
       if (m.ipv6) monByIP.set(m.ipv6, m)
     }
@@ -625,7 +581,7 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
     if (dev.id) {
       setFlowsLoading(true)
       try {
-        const fl = await apiFetch<DeviceFlow[]>(`/api/v1/monitor/devices/${encodeURIComponent(dev.id)}/flows`)
+        const fl = await apiFetch<FlowRecord[]>(`/api/v1/monitor/devices/${encodeURIComponent(dev.id)}/flows`)
         setFlows(Array.isArray(fl) ? fl : [])
       } catch {
         setFlows([])
@@ -1667,22 +1623,19 @@ export function ClientsView({ refreshTick }: ClientsViewProps) {
                         </thead>
                         <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono">
                           {flows.map((fl, i) => {
-                            const host = fl.dst_domain || fl.domain || fl.remote_domain || fl.dst_ip || fl.remote_ip || '—'
-                            const port = fl.dst_port || fl.remote_port
-                            const bytes = fl.bytes ?? (fl.rx_bytes || 0) + (fl.tx_bytes || 0)
-                            const bps = (fl.rx_bps || 0) + (fl.tx_bps || 0)
+                            const host = fl.dst_domain || fl.dst_ip || '—'
+                            const bytes = fl.rx_bytes + fl.tx_bytes
+                            const bps = fl.rx_bps + fl.tx_bps
                             return (
-                              <tr key={fl.id || i}>
+                              <tr key={`${fl.proto}-${fl.src_ip}:${fl.src_port}-${fl.dst_ip}:${fl.dst_port}-${i}`}>
                                 <td className="px-2.5 py-1.5 truncate max-w-[220px]" title={host}>
                                   <span className="inline-flex items-center gap-1">
                                     <ArrowUpRight className="h-3 w-3 text-slate-400 shrink-0" />
                                     {host}
-                                    {port ? `:${port}` : ''}
+                                    {fl.dst_port ? `:${fl.dst_port}` : ''}
                                   </span>
                                 </td>
-                                <td className="px-2.5 py-1.5 uppercase text-slate-400">
-                                  {fl.protocol || fl.proto || 'tcp'}
-                                </td>
+                                <td className="px-2.5 py-1.5 uppercase text-slate-400">{fl.proto}</td>
                                 <td className="px-2.5 py-1.5 text-right">
                                   {bps > 0 ? formatBps(bps) : formatBytes(bytes)}
                                 </td>
