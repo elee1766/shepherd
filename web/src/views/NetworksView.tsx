@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { Lease, Network, PoolUtilization, RAInterfaceStatus, apiFetch, timeAgo } from '../api'
+import { Lease, Network, PoolUtilization, RAInterfaceStatus, api, getErrorMessage, timeAgo } from '../api'
 import { ProgressBar } from '../components/Charts'
 
 interface NetworksViewProps {
@@ -31,6 +31,7 @@ const emptyNetwork = (): Network => ({
   max_lease_duration_sec: 172800,
   authoritative: true,
   dhcpv4_dns_servers: [],
+  dhcpv4_options: [],
   dhcpv4_pools: [{ name: 'default', start: '192.168.1.100', end: '192.168.1.250', client_class: 'any' }],
   ipv6_mode: 'pd-auto',
   ipv6_prefix: '',
@@ -74,10 +75,10 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
   const loadAll = useCallback(async () => {
     try {
       const [nRes, pRes, lRes, raRes] = await Promise.allSettled([
-        apiFetch<Network[]>('/api/v1/networks'),
-        apiFetch<PoolUtilization[]>('/api/v1/dhcp/pools'),
-        apiFetch<Lease[]>('/api/v1/leases?active=false'),
-        apiFetch<RAInterfaceStatus[] | { enabled?: boolean }>('/api/v1/ra/status'),
+        api.networks.list(),
+        api.dhcp.pools(),
+        api.leases.list({ active: 'false' }),
+        api.ra.status(),
       ])
       if (nRes.status === 'fulfilled') setNetworks(Array.isArray(nRes.value) ? nRes.value : [])
       if (pRes.status === 'fulfilled') setPools(Array.isArray(pRes.value) ? pRes.value : [])
@@ -86,8 +87,8 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
         setRaStatus(Array.isArray(raRes.value) ? raRes.value : [])
       }
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load networks & DHCP state')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load networks & DHCP state'))
     } finally {
       setLoading(false)
     }
@@ -122,6 +123,7 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
     setEditNet({
       ...emptyNetwork(),
       ...n,
+      dhcpv4_options: (n.dhcpv4_options || []).map((o) => ({ ...o })),
       dhcpv4_pools: (n.dhcpv4_pools || []).map((p) => ({ ...p })),
       dhcpv4_dns_servers: [...(n.dhcpv4_dns_servers || [])],
     })
@@ -141,24 +143,20 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
         name: editNet.name.trim(),
         interface: editNet.interface.trim(),
         lease_duration_sec: Number(editNet.lease_duration_sec) || 86400,
+        max_lease_duration_sec: Number(editNet.max_lease_duration_sec) || 172800,
+        dhcpv4_options: editNet.dhcpv4_options || [],
         ra_mtu: Number(editNet.ra_mtu) || 1500,
         ra_max_interval_sec: Number(editNet.ra_max_interval_sec) || 60,
       }
       if (isEditingExisting) {
-        await apiFetch(`/api/v1/networks/${encodeURIComponent(payload.id)}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        })
+        await api.networks.update(payload.id, payload)
       } else {
-        await apiFetch('/api/v1/networks', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        })
+        await api.networks.create(payload)
       }
       setModalOpen(false)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save network')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save network'))
     } finally {
       setSaving(false)
     }
@@ -166,21 +164,21 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
 
   const deleteNetwork = async (id: string) => {
     try {
-      await apiFetch(`/api/v1/networks/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await api.networks.delete(id)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete network')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete network'))
     }
   }
 
   const revokeLease = async (ip: string) => {
     setRevokingIp(ip)
     try {
-      await apiFetch(`/api/v1/leases/${encodeURIComponent(ip)}`, { method: 'DELETE' })
+      await api.leases.revoke(ip)
       showToast(`Lease ${ip} revoked`)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to revoke lease')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to revoke lease'))
     } finally {
       setRevokingIp(null)
     }
@@ -190,13 +188,13 @@ export function NetworksView({ refreshTick }: NetworksViewProps) {
     setMakingStaticIp(lease.ip)
     setError(null)
     try {
-      await apiFetch(`/api/v1/leases/${encodeURIComponent(lease.ip)}/make-static`, { method: 'POST' })
+      await api.leases.makeStatic(lease.ip)
       showToast(
         `Converted ${lease.ip}${lease.hostname ? ` (${lease.hostname})` : ''} to a static reservation`,
       )
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to convert lease to static reservation')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to convert lease to static reservation'))
     } finally {
       setMakingStaticIp(null)
     }

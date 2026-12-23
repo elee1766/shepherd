@@ -1,174 +1,304 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
+
 	"github.com/elee1766/shepherd/pkg/auth"
+	"github.com/elee1766/shepherd/pkg/model"
 )
 
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	_, revID := s.deps.Registry.State()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"version":     s.deps.Version,
-		"revision_id": revID,
-		"time":        time.Now().UTC(),
+type HealthResponse struct {
+	Status     string    `json:"status"`
+	Version    string    `json:"version"`
+	RevisionID int64     `json:"revision_id"`
+	Time       time.Time `json:"time"`
+}
+
+type AuthStatusResponse struct {
+	NeedsSetup    bool            `json:"needs_setup"`
+	Authenticated bool            `json:"authenticated"`
+	Principal     *auth.Principal `json:"principal,omitempty"`
+}
+
+type LoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type AuthUserResponse struct {
+	User *model.User `json:"user"`
+}
+
+type CreateUserRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Role     string `json:"role,omitempty"`
+}
+
+type CreateTokenRequest struct {
+	Name          string `json:"name"`
+	Scope         string `json:"scope,omitempty"`
+	ExpiresInDays int    `json:"expires_in_days,omitempty"`
+}
+
+type CreateTokenResponse struct {
+	Token string          `json:"token"`
+	Meta  *model.APIToken `json:"meta"`
+}
+
+func (s *Server) registerAuthRoutes() {
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "getHealth",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/health",
+		Summary:     "Check daemon health and active configuration revision",
+		Tags:        []string{"Health"},
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body HealthResponse }, error) {
+		_, revID := s.deps.Registry.State()
+		return &struct{ Body HealthResponse }{
+			Body: HealthResponse{
+				Status:     "ok",
+				Version:    s.deps.Version,
+				RevisionID: revID,
+				Time:       time.Now().UTC(),
+			},
+		}, nil
 	})
-}
 
-func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	needsSetup, err := s.deps.Auth.NeedsSetup(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	p, authed := s.deps.Auth.Authenticate(r)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"needs_setup":   needsSetup,
-		"authenticated": authed,
-		"principal":     p,
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "getAuthStatus",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/status",
+		Summary:     "Get bootstrap and current session authentication status",
+		Tags:        []string{"Auth"},
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body AuthStatusResponse }, error) {
+		needsSetup, err := s.deps.Auth.NeedsSetup(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		p, authed := auth.FromContext(ctx)
+		resp := AuthStatusResponse{
+			NeedsSetup:    needsSetup,
+			Authenticated: authed,
+		}
+		if authed {
+			resp.Principal = &p
+		}
+		return &struct{ Body AuthStatusResponse }{Body: resp}, nil
 	})
-}
 
-func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	u, err := s.deps.Auth.BootstrapAdmin(r.Context(), req.Username, req.Password)
-	if errors.Is(err, auth.ErrAlreadyInitialized) {
-		writeErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	rawTok, _, err := s.deps.Auth.Login(r.Context(), clientIP(r), req.Username, req.Password)
-	if err == nil {
-		s.deps.Auth.SetSessionCookie(w, rawTok)
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID:   "setupAdmin",
+		Method:        http.MethodPost,
+		Path:          "/api/v1/auth/setup",
+		Summary:       "Bootstrap the initial administrator account",
+		Tags:          []string{"Auth"},
+		DefaultStatus: http.StatusCreated,
+	}, func(ctx context.Context, in *struct{ Body LoginRequest }) (*struct {
+		SetCookie string `header:"Set-Cookie"`
+		Body      AuthUserResponse
+	}, error) {
+		u, err := s.deps.Auth.BootstrapAdmin(ctx, in.Body.Username, in.Body.Password)
+		if errors.Is(err, auth.ErrAlreadyInitialized) {
+			return nil, huma.Error409Conflict(err.Error())
+		}
+		if err != nil {
+			return nil, huma.Error400BadRequest(err.Error())
+		}
+		out := &struct {
+			SetCookie string `header:"Set-Cookie"`
+			Body      AuthUserResponse
+		}{
+			Body: AuthUserResponse{User: u},
+		}
+		if rawTok, _, err := s.deps.Auth.Login(ctx, clientIPFromCtx(ctx), in.Body.Username, in.Body.Password); err == nil {
+			c := s.deps.Auth.BuildSessionCookie(rawTok)
+			out.SetCookie = c.String()
+		}
+		return out, nil
+	})
 
-func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	rawTok, u, err := s.deps.Auth.Login(r.Context(), clientIP(r), req.Username, req.Password)
-	if errors.Is(err, auth.ErrRateLimited) {
-		writeErr(w, http.StatusTooManyRequests, err.Error())
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-	s.deps.Auth.SetSessionCookie(w, rawTok)
-	writeJSON(w, http.StatusOK, map[string]any{"user": u})
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "login",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/auth/login",
+		Summary:     "Authenticate with username and password and set session cookie",
+		Tags:        []string{"Auth"},
+	}, func(ctx context.Context, in *struct{ Body LoginRequest }) (*struct {
+		SetCookie string `header:"Set-Cookie"`
+		Body      AuthUserResponse
+	}, error) {
+		rawTok, u, err := s.deps.Auth.Login(ctx, clientIPFromCtx(ctx), in.Body.Username, in.Body.Password)
+		if errors.Is(err, auth.ErrRateLimited) {
+			return nil, huma.Error429TooManyRequests(err.Error())
+		}
+		if err != nil {
+			return nil, huma.Error401Unauthorized(err.Error())
+		}
+		c := s.deps.Auth.BuildSessionCookie(rawTok)
+		return &struct {
+			SetCookie string `header:"Set-Cookie"`
+			Body      AuthUserResponse
+		}{
+			SetCookie: c.String(),
+			Body:      AuthUserResponse{User: u},
+		}, nil
+	})
 
-func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(auth.SessionCookieName); err == nil {
-		_ = s.deps.Auth.Logout(r.Context(), c.Value)
-	}
-	s.deps.Auth.ClearSessionCookie(w)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "logout",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/auth/logout",
+		Summary:     "Clear the active session cookie and revoke the server session",
+		Tags:        []string{"Auth"},
+	}, func(ctx context.Context, in *struct {
+		SessionCookie string `cookie:"shepherd_session"`
+	}) (*struct {
+		SetCookie string `header:"Set-Cookie"`
+		Body      OKResponse
+	}, error) {
+		if in.SessionCookie != "" {
+			_ = s.deps.Auth.Logout(ctx, in.SessionCookie)
+		}
+		c := s.deps.Auth.BuildClearSessionCookie()
+		return &struct {
+			SetCookie string `header:"Set-Cookie"`
+			Body      OKResponse
+		}{
+			SetCookie: c.String(),
+			Body:      OKResponse{OK: true},
+		}, nil
+	})
 
-func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.FromContext(r.Context())
-	writeJSON(w, http.StatusOK, p)
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "getAuthMe",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/me",
+		Summary:     "Return the authenticated principal",
+		Description: "Required scope: readonly.",
+		Tags:        []string{"Auth"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeReadOnly),
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body auth.Principal }, error) {
+		p, _ := auth.FromContext(ctx)
+		return &struct{ Body auth.Principal }{Body: p}, nil
+	})
 
-func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := s.deps.Stores.Config.ListUsers(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, users)
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "listUsers",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/users",
+		Summary:     "List local user accounts",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Auth"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body []model.User }, error) {
+		users, err := s.deps.Stores.Config.ListUsers(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body []model.User }{Body: nonNilSlice(users)}, nil
+	})
 
-func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		Role     string `json:"role"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	u, err := s.deps.Auth.CreateUser(r.Context(), req.Username, req.Password, req.Role)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	_ = s.deps.Stores.Config.AppendAudit(r.Context(), s.actor(r), "user.create", u.Username, u.Role)
-	writeJSON(w, http.StatusCreated, u)
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID:   "createUser",
+		Method:        http.MethodPost,
+		Path:          "/api/v1/auth/users",
+		Summary:       "Create a local user account",
+		Description:   "Required scope: admin.",
+		Tags:          []string{"Auth"},
+		Security:      authSecurity,
+		Middlewares:   s.requireScope(auth.ScopeAdmin),
+		DefaultStatus: http.StatusCreated,
+	}, func(ctx context.Context, in *struct{ Body CreateUserRequest }) (*struct{ Body *model.User }, error) {
+		u, err := s.deps.Auth.CreateUser(ctx, in.Body.Username, in.Body.Password, in.Body.Role)
+		if err != nil {
+			return nil, huma.Error400BadRequest(err.Error())
+		}
+		_ = s.deps.Stores.Config.AppendAudit(ctx, actorFromCtx(ctx), "user.create", u.Username, u.Role)
+		return &struct{ Body *model.User }{Body: u}, nil
+	})
 
-func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := s.deps.Stores.Config.DeleteUser(r.Context(), id); err != nil {
-		writeMutationErr(w, err)
-		return
-	}
-	_ = s.deps.Stores.Config.AppendAudit(r.Context(), s.actor(r), "user.delete", id, "")
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "deleteUser",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/auth/users/{id}",
+		Summary:     "Delete a local user account",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Auth"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, in *PathIDInput) (*struct{ Body DeletedResponse }, error) {
+		if err := s.deps.Stores.Config.DeleteUser(ctx, in.ID); err != nil {
+			return nil, mutationErr(err)
+		}
+		_ = s.deps.Stores.Config.AppendAudit(ctx, actorFromCtx(ctx), "user.delete", in.ID, "")
+		return &struct{ Body DeletedResponse }{Body: DeletedResponse{Deleted: in.ID}}, nil
+	})
 
-func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
-	toks, err := s.deps.Stores.Config.ListAPITokens(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, toks)
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "listTokens",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/auth/tokens",
+		Summary:     "List API bearer tokens",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Auth"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body []model.APIToken }, error) {
+		toks, err := s.deps.Stores.Config.ListAPITokens(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body []model.APIToken }{Body: nonNilSlice(toks)}, nil
+	})
 
-func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name          string `json:"name"`
-		Scope         string `json:"scope"`
-		ExpiresInDays int    `json:"expires_in_days"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	var exp *time.Time
-	if req.ExpiresInDays > 0 {
-		t := time.Now().UTC().Add(time.Duration(req.ExpiresInDays) * 24 * time.Hour)
-		exp = &t
-	}
-	raw, tok, err := s.deps.Auth.CreateAPIToken(r.Context(), req.Name, req.Scope, s.actor(r), exp)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	_ = s.deps.Stores.Config.AppendAudit(r.Context(), s.actor(r), "token.create", tok.Name, tok.Scope)
-	writeJSON(w, http.StatusCreated, map[string]any{"token": raw, "meta": tok})
-}
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID:   "createToken",
+		Method:        http.MethodPost,
+		Path:          "/api/v1/auth/tokens",
+		Summary:       "Create a scoped API bearer token",
+		Description:   "Required scope: admin. Token scopes: admin, propose, readonly, metrics.",
+		Tags:          []string{"Auth"},
+		Security:      authSecurity,
+		Middlewares:   s.requireScope(auth.ScopeAdmin),
+		DefaultStatus: http.StatusCreated,
+	}, func(ctx context.Context, in *struct{ Body CreateTokenRequest }) (*struct{ Body CreateTokenResponse }, error) {
+		var exp *time.Time
+		if in.Body.ExpiresInDays > 0 {
+			t := time.Now().UTC().Add(time.Duration(in.Body.ExpiresInDays) * 24 * time.Hour)
+			exp = &t
+		}
+		raw, tok, err := s.deps.Auth.CreateAPIToken(ctx, in.Body.Name, in.Body.Scope, actorFromCtx(ctx), exp)
+		if err != nil {
+			return nil, huma.Error400BadRequest(err.Error())
+		}
+		_ = s.deps.Stores.Config.AppendAudit(ctx, actorFromCtx(ctx), "token.create", tok.Name, tok.Scope)
+		return &struct{ Body CreateTokenResponse }{
+			Body: CreateTokenResponse{Token: raw, Meta: tok},
+		}, nil
+	})
 
-func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := s.deps.Stores.Config.DeleteAPIToken(r.Context(), id); err != nil {
-		writeMutationErr(w, err)
-		return
-	}
-	_ = s.deps.Stores.Config.AppendAudit(r.Context(), s.actor(r), "token.delete", id, "")
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "deleteToken",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/auth/tokens/{id}",
+		Summary:     "Revoke an API bearer token",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Auth"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, in *PathIDInput) (*struct{ Body DeletedResponse }, error) {
+		if err := s.deps.Stores.Config.DeleteAPIToken(ctx, in.ID); err != nil {
+			return nil, mutationErr(err)
+		}
+		_ = s.deps.Stores.Config.AppendAudit(ctx, actorFromCtx(ctx), "token.delete", in.ID, "")
+		return &struct{ Body DeletedResponse }{Body: DeletedResponse{Deleted: in.ID}}, nil
+	})
 }

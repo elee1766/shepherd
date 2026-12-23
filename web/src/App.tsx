@@ -16,7 +16,7 @@ import {
   User,
   X,
 } from 'lucide-react'
-import { AlertRecord, AuthStatus, DataFlag, Proposal, WSEvent, apiFetch, useShepherdWS } from './api'
+import { AuthStatus, WSEvent, api, getErrorMessage, useShepherdWS } from './api'
 import { OverviewView } from './views/OverviewView'
 import { TopologyView } from './views/TopologyView'
 import { ClientsView } from './views/ClientsView'
@@ -78,11 +78,11 @@ export default function App() {
 
   const checkAuth = useCallback(async () => {
     try {
-      const status = await apiFetch<AuthStatus>('/api/v1/auth/status')
+      const status = await api.auth.status()
       setAuth(status)
       setAuthError(null)
-    } catch (e: any) {
-      setAuthError(e?.message || 'Unable to reach Shepherd API')
+    } catch (e: unknown) {
+      setAuthError(getErrorMessage(e, 'Unable to reach Shepherd API'))
     } finally {
       setAuthLoading(false)
     }
@@ -95,7 +95,7 @@ export default function App() {
   const fetchUnackedCount = useCallback(async () => {
     if (!auth?.authenticated) return
     try {
-      const list = await apiFetch<AlertRecord[]>('/api/v1/alerts?unacked=true&limit=200')
+      const list = await api.alerts.list({ unacked: true, limit: 200 })
       setUnackedCount(Array.isArray(list) ? list.length : 0)
     } catch {
       // ignore transient errors
@@ -106,8 +106,8 @@ export default function App() {
     if (!auth?.authenticated) return
     try {
       const [propRes, flagRes] = await Promise.allSettled([
-        apiFetch<Proposal[]>('/api/v1/proposals?status=active'),
-        apiFetch<DataFlag[]>('/api/v1/flags?status=active'),
+        api.proposals.list({ status: 'active' }),
+        api.flags.list({ status: 'active' }),
       ])
       const propCount = propRes.status === 'fulfilled' && Array.isArray(propRes.value) ? propRes.value.length : 0
       const flagCount = flagRes.status === 'fulfilled' && Array.isArray(flagRes.value) ? flagRes.value.length : 0
@@ -165,15 +165,12 @@ export default function App() {
     setSubmittingAuth(true)
     setAuthError(null)
     try {
-      await apiFetch('/api/v1/auth/setup', {
-        method: 'POST',
-        body: JSON.stringify({ username: username.trim(), password }),
-      })
+      await api.auth.setup({ username: username.trim(), password })
       setPassword('')
       setConfirmPassword('')
       await checkAuth()
-    } catch (e: any) {
-      setAuthError(e?.message || 'Setup failed')
+    } catch (e: unknown) {
+      setAuthError(getErrorMessage(e, 'Setup failed'))
     } finally {
       setSubmittingAuth(false)
     }
@@ -185,14 +182,11 @@ export default function App() {
     setSubmittingAuth(true)
     setAuthError(null)
     try {
-      await apiFetch('/api/v1/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ username: username.trim(), password }),
-      })
+      await api.auth.login({ username: username.trim(), password })
       setPassword('')
       await checkAuth()
-    } catch (e: any) {
-      setAuthError(e?.message || 'Invalid credentials')
+    } catch (e: unknown) {
+      setAuthError(getErrorMessage(e, 'Invalid credentials'))
     } finally {
       setSubmittingAuth(false)
     }
@@ -200,7 +194,7 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
-      await apiFetch('/api/v1/auth/logout', { method: 'POST' })
+      await api.auth.logout()
     } finally {
       setAuth({ needs_setup: false, authenticated: false })
       setUnackedCount(0)

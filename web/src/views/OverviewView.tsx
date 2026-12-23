@@ -29,9 +29,10 @@ import {
   MetricPoint,
   OverviewSnapshot,
   WANHealthSnapshot,
-  apiFetch,
+  api,
   formatBps,
   formatBytes,
+  getErrorMessage,
   timeAgo,
 } from '../api'
 import { ProgressBar, TimeSeriesChart } from '../components/Charts'
@@ -83,31 +84,20 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
         qpsRes,
         blkQpsRes,
       ] = await Promise.allSettled([
-        apiFetch<OverviewSnapshot | { enabled: false }>('/api/v1/monitor/overview'),
-        apiFetch<DNSStatsSnapshot | { enabled: false }>('/api/v1/dns/stats'),
-        apiFetch<DNSPause[]>('/api/v1/dns/pauses'),
-        apiFetch<Device[]>('/api/v1/devices'),
-        apiFetch<DiscoveredDevice[]>('/api/v1/discovered'),
-        apiFetch<DeviceTrafficStats[]>('/api/v1/monitor/devices'),
-        apiFetch<AlertRecord[]>('/api/v1/alerts?unacked=true&limit=8'),
-        apiFetch<MetricPoint[]>(
-          `/api/v1/metrics/query?series=wan_rx_bps&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-        ),
-        apiFetch<MetricPoint[]>(
-          `/api/v1/metrics/query?series=wan_tx_bps&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-        ),
-        apiFetch<MetricPoint[]>(
-          `/api/v1/metrics/query?series=dns_qps&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-        ),
-        apiFetch<MetricPoint[]>(
-          `/api/v1/metrics/query?series=dns_blocked_qps&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-        ),
+        api.monitor.overview(),
+        api.dns.stats(),
+        api.dns.listPauses(),
+        api.devices.list(),
+        api.discovered.list(),
+        api.monitor.devices(),
+        api.alerts.list({ unacked: true, limit: 8 }),
+        api.metrics.query({ series: 'wan_rx_bps', resolution: res, from, to }),
+        api.metrics.query({ series: 'wan_tx_bps', resolution: res, from, to }),
+        api.metrics.query({ series: 'dns_qps', resolution: res, from, to }),
+        api.metrics.query({ series: 'dns_blocked_qps', resolution: res, from, to }),
       ])
 
-      const ov =
-        ovRes.status === 'fulfilled' && ovRes.value && 'wan' in ovRes.value && 'host' in ovRes.value
-          ? ovRes.value
-          : null
+      const ov = ovRes.status === 'fulfilled' && ovRes.value && 'wan' in ovRes.value && 'host' in ovRes.value ? ovRes.value : null
       setOverview(ov)
 
       if (dnsRes.status === 'fulfilled') {
@@ -125,8 +115,8 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
       if (qpsRes.status === 'fulfilled') setDnsQpsPts(Array.isArray(qpsRes.value) ? qpsRes.value : [])
       if (blkQpsRes.status === 'fulfilled') setDnsBlockedPts(Array.isArray(blkQpsRes.value) ? blkQpsRes.value : [])
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load dashboard telemetry')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load dashboard telemetry'))
     } finally {
       setLoading(false)
     }
@@ -198,17 +188,14 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const pauseGlobal = async (seconds: number) => {
     setBusyPause(true)
     try {
-      await apiFetch('/api/v1/dns/pauses', {
-        method: 'POST',
-        body: JSON.stringify({
-          scope: 'global',
-          duration_seconds: seconds,
-          reason: `Quick pause (${Math.round(seconds / 60)}m) from Overview`,
-        }),
+      await api.dns.setPause({
+        scope: 'global',
+        duration_seconds: seconds,
+        reason: `Quick pause (${Math.round(seconds / 60)}m) from Overview`,
       })
       await loadData()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to pause adblocking')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to pause adblocking'))
     } finally {
       setBusyPause(false)
     }
@@ -217,10 +204,10 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const clearPause = async (scope: string) => {
     setBusyPause(true)
     try {
-      await apiFetch(`/api/v1/dns/pauses/${encodeURIComponent(scope)}`, { method: 'DELETE' })
+      await api.dns.clearPause(scope)
       await loadData()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to resume blocking')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to resume blocking'))
     } finally {
       setBusyPause(false)
     }
@@ -229,11 +216,11 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const ackAlert = async (id: string) => {
     setAckingId(id)
     try {
-      await apiFetch(`/api/v1/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST' })
+      await api.alerts.ack(id)
       setAlerts((prev) => prev.filter((a) => a.id !== id))
       onAlertsChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to acknowledge alert')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to acknowledge alert'))
     } finally {
       setAckingId(null)
     }

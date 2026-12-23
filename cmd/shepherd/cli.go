@@ -16,6 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/elee1766/shepherd/pkg/api"
 	"github.com/elee1766/shepherd/pkg/model"
 	"github.com/elee1766/shepherd/pkg/registry"
 )
@@ -149,6 +150,38 @@ func cmdStatus(args []string) error {
 	}
 	printPrettyJSON(resp)
 	return nil
+}
+
+func cmdOpenAPI(args []string) error {
+	fs := flag.NewFlagSet("openapi", flag.ExitOnError)
+	format := fs.String("format", "json", "Output format: json or yaml")
+	outPath := fs.String("o", "", "Optional output file path (defaults to stdout)")
+	_ = fs.Parse(args)
+
+	srv := api.NewServer(api.Deps{Version: version})
+	defer srv.Close()
+
+	var raw []byte
+	var err error
+	switch strings.ToLower(strings.TrimSpace(*format)) {
+	case "json":
+		raw, err = json.MarshalIndent(srv.OpenAPI(), "", "  ")
+		if err == nil {
+			raw = append(raw, '\n')
+		}
+	case "yaml", "yml":
+		raw, err = srv.OpenAPI().YAML()
+	default:
+		return fmt.Errorf("unsupported format %q (expected json or yaml)", *format)
+	}
+	if err != nil {
+		return err
+	}
+	if *outPath != "" {
+		return os.WriteFile(*outPath, raw, 0o644)
+	}
+	_, err = os.Stdout.Write(raw)
+	return err
 }
 
 func cmdProposals(args []string) error {

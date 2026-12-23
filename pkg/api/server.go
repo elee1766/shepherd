@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,54 +11,69 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/gorilla/websocket"
 	"gopkg.in/yaml.v3"
 
 	"github.com/elee1766/shepherd/pkg/auth"
 	"github.com/elee1766/shepherd/pkg/bus"
+	"github.com/elee1766/shepherd/pkg/dhcp4"
+	sdns "github.com/elee1766/shepherd/pkg/dns"
+	"github.com/elee1766/shepherd/pkg/lifecycle"
 	"github.com/elee1766/shepherd/pkg/model"
+	"github.com/elee1766/shepherd/pkg/monitor"
+	"github.com/elee1766/shepherd/pkg/ra"
+	"github.com/elee1766/shepherd/pkg/reconcile"
 	"github.com/elee1766/shepherd/pkg/registry"
 	"github.com/elee1766/shepherd/pkg/store"
+	"github.com/elee1766/shepherd/pkg/topology"
 )
+
+func init() {
+	// Emit non-nullable array schemas in OpenAPI 3.1; handlers always return initialized slices.
+	huma.DefaultArrayNullable = false
+}
 
 // Optional subsystem providers wired in by runtime components.
 
 type DNSProvider interface {
-	Stats() any
-	DeviceStats() any
-	BlocklistStatus() any
+	Stats() sdns.StatsSnapshot
+	DeviceStats() []sdns.DeviceDNSStats
+	BlocklistStatus() []sdns.BlocklistInfo
 	RefreshBlocklists(ctx context.Context) error
-	TestDomain(ctx context.Context, domain, qtype, clientIP string) (any, error)
+	TestDomain(ctx context.Context, domain, qtype, clientIP string) (sdns.TestResult, error)
 	DoHHandler() http.Handler
 }
 
 type DHCPProvider interface {
 	RevokeLease(ctx context.Context, ip string) error
-	PoolUtilization() any
-	RAStatus() any
+	PoolUtilization() []dhcp4.PoolUtilization
+	RAStatus() []ra.InterfaceStatus
 }
 
 type MonitorProvider interface {
-	Overview() any
-	DeviceStats() any
-	DeviceFlows(deviceID string) any
-	WANHealth() any
-	HostHealth() any
+	Overview() monitor.OverviewSnapshot
+	DeviceStats() []monitor.DeviceTrafficStats
+	DeviceFlows(deviceID string) []monitor.FlowRecord
+	WANHealth() monitor.WANHealthSnapshot
+	HostHealth() monitor.HostHealthSnapshot
 	QuerySeries(ctx context.Context, resolution, series, label string, from, to time.Time) ([]model.MetricPoint, error)
 	PrometheusHandler() http.Handler
 }
 
 type TopologyProvider interface {
-	Graph() any
+	Graph() *topology.Graph
 	TriggerPoll(ctx context.Context) error
 }
 
 type UpgradeProvider interface {
-	Status() any
+	Status() lifecycle.UpgradeStatus
 	TriggerUpgrade(ctx context.Context, binaryPath string) error
 }
 
@@ -65,7 +81,7 @@ type ReconcileProvider interface {
 	SubmitProposal(ctx context.Context, p model.Proposal, actor string) (*model.Proposal, error)
 	ApproveProposal(ctx context.Context, id, reviewer, note string) (*model.Proposal, error)
 	RejectProposal(ctx context.Context, id, reviewer, note string) (*model.Proposal, error)
-	ReconcileOnce(ctx context.Context) (any, error)
+	ReconcileOnce(ctx context.Context) (reconcile.ReconcileSummary, error)
 	FlagData(ctx context.Context, f model.DataFlag, actor string) (*model.DataFlag, error)
 	ResolveFlag(ctx context.Context, id, status, reviewer, note string) (*model.DataFlag, error)
 }
@@ -90,30 +106,70 @@ type Deps struct {
 type Server struct {
 	deps     Deps
 	mux      *http.ServeMux
+	humaAPI  huma.API
 	upgrader websocket.Upgrader
 	wsMu     sync.Mutex
 	wsConns  map[*websocket.Conn]struct{}
 	stopCh   chan struct{}
 }
 
+type clientIPCtxKey struct{}
+
+var authSecurity = []map[string][]string{
+	{"bearerAuth": {}},
+	{"cookieAuth": {}},
+}
+
 func NewServer(deps Deps) *Server {
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
+	ver := deps.Version
+	if ver == "" {
+		ver = "dev"
+	}
+
+	mux := http.NewServeMux()
+	cfg := huma.DefaultConfig("Shepherd API", ver)
+	cfg.Info.Description = "Unified router control plane API (DHCPv4/v6, RA, DNS, monitoring, topology, alerts, declarative state, and agent proposal reconciliation)."
+	cfg.CreateHooks = nil
+	cfg.SchemasPath = ""
+	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		"bearerAuth": {
+			Type:         "http",
+			Scheme:       "bearer",
+			BearerFormat: "shep_...",
+			Description:  "API token (scopes: admin, propose, readonly, metrics).",
+		},
+		"cookieAuth": {
+			Type:        "apiKey",
+			In:          "cookie",
+			Name:        auth.SessionCookieName,
+			Description: "Session cookie set by POST /api/v1/auth/login or POST /api/v1/auth/setup.",
+		},
+	}
+
 	s := &Server{
-		deps: deps,
-		mux:  http.NewServeMux(),
+		deps:    deps,
+		mux:     mux,
+		humaAPI: humago.New(mux, cfg),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 		wsConns: make(map[*websocket.Conn]struct{}),
 		stopCh:  make(chan struct{}),
 	}
+	s.humaAPI.UseMiddleware(s.authAndMetaMiddleware)
 	s.routes()
 	if deps.Bus != nil {
 		go s.broadcastLoop()
 	}
 	return s
+}
+
+// OpenAPI returns the live OpenAPI 3.1 specification generated from all registered operations.
+func (s *Server) OpenAPI() *huma.OpenAPI {
+	return s.humaAPI.OpenAPI()
 }
 
 func (s *Server) Close() {
@@ -130,135 +186,54 @@ func (s *Server) Close() {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return s.yamlStateMiddleware(s.mux)
+}
+
+func (s *Server) authAndMetaMiddleware(ctx huma.Context, next func(huma.Context)) {
+	r, _ := humago.Unwrap(ctx)
+	reqCtx := context.WithValue(ctx.Context(), clientIPCtxKey{}, clientIP(r))
+	if s.deps.Auth != nil {
+		if p, ok := s.deps.Auth.Authenticate(r); ok {
+			reqCtx = auth.WithPrincipal(reqCtx, p)
+		}
+	}
+	next(huma.WithContext(ctx, reqCtx))
+}
+
+func (s *Server) requireScope(required string) huma.Middlewares {
+	return huma.Middlewares{
+		func(ctx huma.Context, next func(huma.Context)) {
+			p, ok := auth.FromContext(ctx.Context())
+			if !ok {
+				_ = huma.WriteErr(s.humaAPI, ctx, http.StatusUnauthorized, "authentication required")
+				return
+			}
+			if !p.HasScope(required) {
+				_ = huma.WriteErr(s.humaAPI, ctx, http.StatusForbidden, "insufficient permissions")
+				return
+			}
+			next(ctx)
+		},
+	}
 }
 
 func (s *Server) routes() {
-	ro := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopeReadOnly, h) }
-	prop := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopePropose, h) }
-	adm := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopeAdmin, h) }
-	met := func(h http.HandlerFunc) http.Handler { return s.deps.Auth.RequireScope(auth.ScopeMetrics, h) }
+	s.registerAuthRoutes()
+	s.registerStateRoutes()
+	s.registerNetworkRoutes()
+	s.registerDNSRoutes()
+	s.registerSystemRoutes()
+	s.registerProposalRoutes()
 
-	// Public health & auth endpoints
-	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
-	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
-	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
-	s.mux.Handle("GET /api/v1/auth/me", ro(s.handleAuthMe))
+	// Non-JSON / streaming / binary / protocol endpoints stay on stdlib http.ServeMux.
+	if s.deps.Auth != nil {
+		s.mux.Handle("GET /metrics", s.deps.Auth.RequireScope(auth.ScopeMetrics, http.HandlerFunc(s.handlePrometheusMetrics)))
+		s.mux.Handle("GET /api/v1/system/backup", s.deps.Auth.RequireScope(auth.ScopeAdmin, http.HandlerFunc(s.handleSystemBackup)))
+		s.mux.Handle("GET /api/v1/ws", s.deps.Auth.RequireScope(auth.ScopeReadOnly, http.HandlerFunc(s.handleWS)))
+	}
 
-	// Users & API tokens (admin only)
-	s.mux.Handle("GET /api/v1/auth/users", adm(s.handleListUsers))
-	s.mux.Handle("POST /api/v1/auth/users", adm(s.handleCreateUser))
-	s.mux.Handle("DELETE /api/v1/auth/users/{id}", adm(s.handleDeleteUser))
-	s.mux.Handle("GET /api/v1/auth/tokens", adm(s.handleListTokens))
-	s.mux.Handle("POST /api/v1/auth/tokens", adm(s.handleCreateToken))
-	s.mux.Handle("DELETE /api/v1/auth/tokens/{id}", adm(s.handleDeleteToken))
-
-	// Declarative state & revisions
-	s.mux.Handle("GET /api/v1/state", ro(s.handleGetState))
-	s.mux.Handle("POST /api/v1/state/plan", adm(s.handlePlanState))
-	s.mux.Handle("PUT /api/v1/state", adm(s.handleApplyState))
-	s.mux.Handle("GET /api/v1/revisions", ro(s.handleListRevisions))
-	s.mux.Handle("GET /api/v1/revisions/{id}", ro(s.handleGetRevision))
-	s.mux.Handle("GET /api/v1/revisions/{id}/diff", ro(s.handleDiffRevision))
-	s.mux.Handle("POST /api/v1/revisions/{id}/rollback", adm(s.handleRollbackRevision))
-	s.mux.Handle("GET /api/v1/audit", ro(s.handleListAudit))
-
-	// Networks & Groups
-	s.mux.Handle("GET /api/v1/networks", ro(s.handleListNetworks))
-	s.mux.Handle("POST /api/v1/networks", adm(s.handleUpsertNetwork))
-	s.mux.Handle("PUT /api/v1/networks/{id}", adm(s.handleUpsertNetwork))
-	s.mux.Handle("DELETE /api/v1/networks/{id}", adm(s.handleDeleteNetwork))
-	s.mux.Handle("GET /api/v1/groups", ro(s.handleListGroups))
-	s.mux.Handle("POST /api/v1/groups", adm(s.handleUpsertGroup))
-	s.mux.Handle("PUT /api/v1/groups/{name}", adm(s.handleUpsertGroup))
-	s.mux.Handle("DELETE /api/v1/groups/{name}", adm(s.handleDeleteGroup))
-
-	// Devices & Discovered
-	s.mux.Handle("GET /api/v1/devices", ro(s.handleListDevices))
-	s.mux.Handle("POST /api/v1/devices", adm(s.handleUpsertDevice))
-	s.mux.Handle("GET /api/v1/devices/{id}", ro(s.handleGetDevice))
-	s.mux.Handle("PUT /api/v1/devices/{id}", adm(s.handleUpsertDevice))
-	s.mux.Handle("DELETE /api/v1/devices/{id}", adm(s.handleDeleteDevice))
-	s.mux.Handle("GET /api/v1/discovered", ro(s.handleListDiscovered))
-	s.mux.Handle("POST /api/v1/discovered/{mac}/promote", adm(s.handlePromoteDiscovered))
-
-	// DHCP leases & RA
-	s.mux.Handle("GET /api/v1/leases", ro(s.handleListLeases))
-	s.mux.Handle("POST /api/v1/leases/{ip}/make-static", adm(s.handleMakeLeaseStatic))
-	s.mux.Handle("DELETE /api/v1/leases/{ip}", adm(s.handleRevokeLease))
-	s.mux.Handle("GET /api/v1/dhcp/pools", ro(s.handleDHCPPools))
-	s.mux.Handle("GET /api/v1/ra/status", ro(s.handleRAStatus))
-
-	// DNS config, records, blocklists, pauses, logs & test
-	s.mux.Handle("GET /api/v1/dns/config", ro(s.handleGetDNSConfig))
-	s.mux.Handle("PUT /api/v1/dns/config", adm(s.handleUpdateDNSConfig))
-	s.mux.Handle("GET /api/v1/dns/records", ro(s.handleListDNSRecords))
-	s.mux.Handle("POST /api/v1/dns/records", adm(s.handleUpsertDNSRecord))
-	s.mux.Handle("PUT /api/v1/dns/records/{id}", adm(s.handleUpsertDNSRecord))
-	s.mux.Handle("DELETE /api/v1/dns/records/{id}", adm(s.handleDeleteDNSRecord))
-	s.mux.Handle("GET /api/v1/dns/blocklists", ro(s.handleListBlocklists))
-	s.mux.Handle("POST /api/v1/dns/blocklists", adm(s.handleUpsertBlocklist))
-	s.mux.Handle("PUT /api/v1/dns/blocklists/{id}", adm(s.handleUpsertBlocklist))
-	s.mux.Handle("DELETE /api/v1/dns/blocklists/{id}", adm(s.handleDeleteBlocklist))
-	s.mux.Handle("POST /api/v1/dns/blocklists/refresh", adm(s.handleRefreshBlocklists))
-	s.mux.Handle("GET /api/v1/dns/pauses", ro(s.handleListDNSPauses))
-	s.mux.Handle("POST /api/v1/dns/pauses", adm(s.handleSetDNSPause))
-	s.mux.Handle("DELETE /api/v1/dns/pauses/{scope}", adm(s.handleClearDNSPause))
-	s.mux.Handle("GET /api/v1/dns/queries", ro(s.handleQueryDNSLog))
-	s.mux.Handle("GET /api/v1/dns/stats", ro(s.handleDNSStats))
-	s.mux.Handle("GET /api/v1/dns/devices", ro(s.handleDNSDeviceStats))
-	s.mux.Handle("POST /api/v1/dns/test", ro(s.handleDNSTest))
-
-	// Monitoring & Metrics
-	s.mux.Handle("GET /api/v1/monitor/overview", ro(s.handleMonitorOverview))
-	s.mux.Handle("GET /api/v1/monitor/devices", ro(s.handleMonitorDevices))
-	s.mux.Handle("GET /api/v1/monitor/devices/{id}/flows", ro(s.handleMonitorDeviceFlows))
-	s.mux.Handle("GET /api/v1/monitor/wan", ro(s.handleMonitorWAN))
-	s.mux.Handle("GET /api/v1/monitor/host", ro(s.handleMonitorHost))
-	s.mux.Handle("GET /api/v1/metrics/query", ro(s.handleMetricsQuery))
-	s.mux.Handle("GET /metrics", met(s.handlePrometheusMetrics))
-
-	// Topology
-	s.mux.Handle("GET /api/v1/topology/config", ro(s.handleGetTopologyConfig))
-	s.mux.Handle("PUT /api/v1/topology/config", adm(s.handleUpdateTopologyConfig))
-	s.mux.Handle("POST /api/v1/topology/nodes", adm(s.handleUpsertInfraNode))
-	s.mux.Handle("PUT /api/v1/topology/nodes/{id}", adm(s.handleUpsertInfraNode))
-	s.mux.Handle("DELETE /api/v1/topology/nodes/{id}", adm(s.handleDeleteInfraNode))
-	s.mux.Handle("GET /api/v1/topology/graph", ro(s.handleTopologyGraph))
-	s.mux.Handle("POST /api/v1/topology/poll", adm(s.handleTopologyPoll))
-
-	// Alerts
-	s.mux.Handle("GET /api/v1/alerts/config", ro(s.handleGetAlertsConfig))
-	s.mux.Handle("PUT /api/v1/alerts/config", adm(s.handleUpdateAlertsConfig))
-	s.mux.Handle("GET /api/v1/alerts", ro(s.handleListAlerts))
-	s.mux.Handle("POST /api/v1/alerts/{id}/ack", adm(s.handleAckAlert))
-
-	// Proposals, Data Quality Flags & Reconciliation
-	s.mux.Handle("GET /api/v1/proposals", ro(s.handleListProposals))
-	s.mux.Handle("GET /api/v1/proposals/{id}", ro(s.handleGetProposal))
-	s.mux.Handle("POST /api/v1/proposals", prop(s.handleSubmitProposal))
-	s.mux.Handle("POST /api/v1/proposals/{id}/approve", adm(s.handleApproveProposal))
-	s.mux.Handle("POST /api/v1/proposals/{id}/reject", adm(s.handleRejectProposal))
-	s.mux.Handle("POST /api/v1/reconcile/run", adm(s.handleRunReconcile))
-	s.mux.Handle("GET /api/v1/reconcile/config", ro(s.handleGetReconcileConfig))
-	s.mux.Handle("PUT /api/v1/reconcile/config", adm(s.handleUpdateReconcileConfig))
-	s.mux.Handle("GET /api/v1/flags", ro(s.handleListFlags))
-	s.mux.Handle("POST /api/v1/flags", prop(s.handleCreateFlag))
-	s.mux.Handle("POST /api/v1/flags/{id}/resolve", adm(s.handleResolveFlag))
-
-	// Maintenance & Upgrades
-	s.mux.Handle("GET /api/v1/system/backup", adm(s.handleSystemBackup))
-	s.mux.Handle("POST /api/v1/system/compact", adm(s.handleSystemCompact))
-	s.mux.Handle("GET /api/v1/system/upgrade", ro(s.handleUpgradeStatus))
-	s.mux.Handle("POST /api/v1/system/upgrade", adm(s.handleTriggerUpgrade))
-
-	// WebSocket live event stream
-	s.mux.Handle("GET /api/v1/ws", ro(s.handleWS))
-
-	// Optional DoH endpoint on the same HTTP server when enabled
-	if s.deps.DNS != nil && s.deps.DNS.DoHHandler() != nil {
+	// Optional DoH endpoint on the same HTTP server when enabled.
+	if s.deps.DNS != nil && s.deps.DNS.DoHHandler() != nil && s.deps.Registry != nil {
 		st, _ := s.deps.Registry.State()
 		dohPath := st.DNS.DoHPath
 		if dohPath == "" {
@@ -267,17 +242,132 @@ func (s *Server) routes() {
 		s.mux.Handle(dohPath, s.deps.DNS.DoHHandler())
 	}
 
-	// Embedded Web UI SPA
+	// Embedded Web UI SPA.
 	if s.deps.WebFS != nil {
 		s.mux.Handle("/", spaHandler(s.deps.WebFS))
 	}
 }
 
-func (s *Server) actor(r *http.Request) string {
-	if p, ok := auth.FromContext(r.Context()); ok {
+func actorFromCtx(ctx context.Context) string {
+	if p, ok := auth.FromContext(ctx); ok {
 		return p.Subject
 	}
 	return "unknown"
+}
+
+func clientIPFromCtx(ctx context.Context) string {
+	if ip, ok := ctx.Value(clientIPCtxKey{}).(string); ok {
+		return ip
+	}
+	return ""
+}
+
+func nonNilSlice[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+func mutationErr(err error) error {
+	var valErrs registry.ValidationErrors
+	if errors.As(err, &valErrs) {
+		details := make([]error, 0, len(valErrs))
+		for _, ve := range valErrs {
+			details = append(details, &huma.ErrorDetail{
+				Location: ve.Path,
+				Message:  ve.Message,
+			})
+		}
+		return huma.Error422UnprocessableEntity("validation failed", details...)
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return huma.Error404NotFound(err.Error())
+	}
+	return huma.Error500InternalServerError(err.Error())
+}
+
+// --- Shared Simple Response Types ---
+
+type DeletedResponse struct {
+	Deleted string `json:"deleted"`
+}
+
+type OKResponse struct {
+	OK bool `json:"ok"`
+}
+
+type PathIDInput struct {
+	ID string `path:"id"`
+}
+
+// --- Declarative YAML Middleware for /api/v1/state* ---
+
+func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// GET /api/v1/state with ?format=yaml or Accept: application/yaml
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/state" && wantsYAML(r) {
+			if s.deps.Auth == nil {
+				writeErr(w, http.StatusServiceUnavailable, "auth unavailable")
+				return
+			}
+			s.deps.Auth.RequireScope(auth.ScopeReadOnly, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				st, revID := s.deps.Registry.State()
+				w.Header().Set("X-Shepherd-Revision", strconv.FormatInt(revID, 10))
+				b, err := yaml.Marshal(st)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				w.Header().Set("Content-Type", "application/yaml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(b)
+			})).ServeHTTP(w, r)
+			return
+		}
+
+		// POST /api/v1/state/plan and PUT /api/v1/state support YAML bodies and JSON {"state": ...} envelopes.
+		if (r.Method == http.MethodPost && r.URL.Path == "/api/v1/state/plan") ||
+			(r.Method == http.MethodPut && r.URL.Path == "/api/v1/state") {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+			_ = r.Body.Close()
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if isYAMLRequest(r) {
+				var st model.DesiredState
+				if err := yaml.Unmarshal(raw, &st); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				jsonBytes, err := json.Marshal(st)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(jsonBytes))
+				r.ContentLength = int64(len(jsonBytes))
+				r.Header.Set("Content-Type", "application/json")
+			} else {
+				if !json.Valid(raw) {
+					writeErr(w, http.StatusBadRequest, "invalid JSON state payload")
+					return
+				}
+				// Accept optional {"state": DesiredState} JSON envelope alongside direct DesiredState.
+				var envelope struct {
+					State json.RawMessage `json:"state"`
+				}
+				if err := json.Unmarshal(raw, &envelope); err == nil && len(bytes.TrimSpace(envelope.State)) > 0 && bytes.TrimSpace(envelope.State)[0] == '{' {
+					raw = envelope.State
+				}
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				r.ContentLength = int64(len(raw))
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // --- WebSocket Live Event Feed ---
@@ -298,7 +388,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close()
 	}()
 
-	// Drain client messages (pings/pongs/close)
+	// Drain client messages (pings/pongs/close).
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			return
@@ -334,7 +424,7 @@ func (s *Server) broadcastLoop() {
 	}
 }
 
-// --- Request & Response Helpers ---
+// --- HTTP Helpers for Non-Huma Handlers ---
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -344,25 +434,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
-}
-
-func writeMutationErr(w http.ResponseWriter, err error) {
-	var valErrs registry.ValidationErrors
-	if errors.As(err, &valErrs) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation failed", "errors": valErrs})
-		return
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	writeErr(w, http.StatusInternalServerError, err.Error())
-}
-
-func decodeJSON(r *http.Request, dst any) error {
-	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
-	return dec.Decode(dst)
 }
 
 func isYAMLRequest(r *http.Request) bool {
@@ -379,33 +450,6 @@ func isYAMLRequest(r *http.Request) bool {
 	default:
 		return false
 	}
-}
-
-func decodeStateBody(r *http.Request) (*model.DesiredState, error) {
-	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
-	if isYAMLRequest(r) {
-		var st model.DesiredState
-		if err := yaml.Unmarshal(raw, &st); err != nil {
-			return nil, err
-		}
-		return &st, nil
-	}
-	// JSON: accept either {"state": DesiredState} envelope or a direct DesiredState object.
-	var envelope struct {
-		State *model.DesiredState `json:"state"`
-	}
-	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.State != nil {
-		return envelope.State, nil
-	}
-	var st model.DesiredState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, err
-	}
-	return &st, nil
 }
 
 func wantsYAML(r *http.Request) bool {

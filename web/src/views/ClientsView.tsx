@@ -38,9 +38,10 @@ import {
   MetricPoint,
   Network,
   TopologyGraph,
-  apiFetch,
+  api,
   formatBps,
   formatBytes,
+  getErrorMessage,
   timeAgo,
 } from '../api'
 import { TimeSeriesChart } from '../components/Charts'
@@ -139,7 +140,12 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
   const [groups, setGroups] = useState<DeviceGroup[]>([])
   const [networks, setNetworks] = useState<Network[]>([])
   const [pauses, setPauses] = useState<DNSPause[]>([])
-  const [topologyGraph, setTopologyGraph] = useState<TopologyGraph>({ nodes: [], edges: [] })
+  const [topologyGraph, setTopologyGraph] = useState<TopologyGraph>({
+    generated_at: '',
+    nodes: [],
+    edges: [],
+    warnings: [],
+  })
   const [dnsDevices, setDnsDevices] = useState<DeviceDNSStats[]>([])
   const [deviceFlags, setDeviceFlags] = useState<DataFlag[]>([])
 
@@ -203,16 +209,16 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
     try {
       const [devRes, discRes, leaseRes, monRes, grpRes, netRes, pauseRes, topoRes, dnsDevRes, flagRes] =
         await Promise.allSettled([
-          apiFetch<Device[]>('/api/v1/devices'),
-          apiFetch<DiscoveredDevice[]>('/api/v1/discovered'),
-          apiFetch<Lease[]>('/api/v1/leases'),
-          apiFetch<DeviceTrafficStats[]>('/api/v1/monitor/devices'),
-          apiFetch<DeviceGroup[]>('/api/v1/groups'),
-          apiFetch<Network[]>('/api/v1/networks'),
-          apiFetch<DNSPause[]>('/api/v1/dns/pauses'),
-          apiFetch<TopologyGraph>('/api/v1/topology/graph'),
-          apiFetch<DeviceDNSStats[]>('/api/v1/dns/devices'),
-          apiFetch<DataFlag[]>('/api/v1/flags?status=active&target_kind=device'),
+          api.devices.list(),
+          api.discovered.list(),
+          api.leases.list(),
+          api.monitor.devices(),
+          api.groups.list(),
+          api.networks.list(),
+          api.dns.listPauses(),
+          api.topology.graph(),
+          api.dns.devices(),
+          api.flags.list({ status: 'active', target_kind: 'device' }),
         ])
       if (devRes.status === 'fulfilled') setDevices(Array.isArray(devRes.value) ? devRes.value : [])
       if (discRes.status === 'fulfilled') setDiscovered(Array.isArray(discRes.value) ? discRes.value : [])
@@ -223,7 +229,7 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
       if (pauseRes.status === 'fulfilled') setPauses(Array.isArray(pauseRes.value) ? pauseRes.value : [])
       if (topoRes.status === 'fulfilled' && topoRes.value) {
         setTopologyGraph({
-          generated_at: topoRes.value.generated_at,
+          generated_at: topoRes.value.generated_at || '',
           nodes: Array.isArray(topoRes.value.nodes) ? topoRes.value.nodes : [],
           edges: Array.isArray(topoRes.value.edges) ? topoRes.value.edges : [],
           warnings: Array.isArray(topoRes.value.warnings) ? topoRes.value.warnings : [],
@@ -236,8 +242,8 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
         setDeviceFlags(Array.isArray(flagRes.value) ? flagRes.value : [])
       }
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load clients')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load clients'))
     } finally {
       setLoading(false)
     }
@@ -317,7 +323,8 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
           detail: edge.remote_port ? `Remote: ${edge.remote_port}` : undefined,
         }
       }
-      const ifaceLabel = edge.port || (parent?.metadata?.interface as string | undefined) || fallbackIface || parentName
+      const metaIface = typeof parent?.metadata?.interface === 'string' ? parent.metadata.interface : undefined
+      const ifaceLabel = edge.port || metaIface || fallbackIface || parentName
       const speed = formatLinkSpeedShort(edge.speed_mbps)
       return {
         label: `${ifaceLabel}${speed ? ` (${speed})` : ''}`,
@@ -563,12 +570,8 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
       const to = now.toISOString()
       const res = range === '1h' ? '10s' : '1m'
       const [rxRes, txRes] = await Promise.allSettled([
-        apiFetch<MetricPoint[]>(
-          `/api/v1/metrics/query?series=device_rx_bps&label=${encodeURIComponent(deviceId)}&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-        ),
-        apiFetch<MetricPoint[]>(
-          `/api/v1/metrics/query?series=device_tx_bps&label=${encodeURIComponent(deviceId)}&resolution=${res}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-        ),
+        api.metrics.query({ series: 'device_rx_bps', label: deviceId, resolution: res, from, to }),
+        api.metrics.query({ series: 'device_tx_bps', label: deviceId, resolution: res, from, to }),
       ])
       setDevRxPts(rxRes.status === 'fulfilled' && Array.isArray(rxRes.value) ? rxRes.value : [])
       setDevTxPts(txRes.status === 'fulfilled' && Array.isArray(txRes.value) ? txRes.value : [])
@@ -613,7 +616,7 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
     if (dev.id) {
       setFlowsLoading(true)
       try {
-        const fl = await apiFetch<FlowRecord[]>(`/api/v1/monitor/devices/${encodeURIComponent(dev.id)}/flows`)
+        const fl = await api.monitor.deviceFlows(dev.id)
         setFlows(Array.isArray(fl) ? fl : [])
       } catch {
         setFlows([])
@@ -679,22 +682,16 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
         },
       }
       if (editingGroupOriginalName) {
-        await apiFetch(`/api/v1/groups/${encodeURIComponent(editingGroupOriginalName)}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        })
+        await api.groups.update(editingGroupOriginalName, payload)
         showToast(`Group "${cleanName}" updated`)
       } else {
-        await apiFetch('/api/v1/groups', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        })
+        await api.groups.create(payload)
         showToast(`Group "${cleanName}" created`)
       }
       setGroupModalOpen(false)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save device group')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save device group'))
     } finally {
       setSavingGroup(false)
     }
@@ -711,16 +708,13 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
           blocking_enabled: !g.dns_profile?.blocking_enabled,
         },
       }
-      await apiFetch(`/api/v1/groups/${encodeURIComponent(g.name)}`, {
-        method: 'PUT',
-        body: JSON.stringify(updated),
-      })
+      await api.groups.update(g.name, updated)
       showToast(
         `DNS blocking ${updated.dns_profile.blocking_enabled ? 'enabled' : 'disabled'} for group "${g.name}"`,
       )
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to toggle group DNS blocking')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to toggle group DNS blocking'))
     } finally {
       setTogglingGroup(null)
     }
@@ -729,13 +723,13 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
   const handleDeleteGroup = async (name: string) => {
     setError(null)
     try {
-      await apiFetch(`/api/v1/groups/${encodeURIComponent(name)}`, { method: 'DELETE' })
+      await api.groups.delete(name)
       setConfirmDeleteGroup(null)
       if (groupFilter === name) setGroupFilter('all')
       showToast(`Group "${name}" deleted`)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete group')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete group'))
     }
   }
 
@@ -767,20 +761,14 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
         },
       }
       if (editDev.id) {
-        await apiFetch(`/api/v1/devices/${encodeURIComponent(editDev.id)}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        })
+        await api.devices.update(editDev.id, payload)
       } else {
-        await apiFetch('/api/v1/devices', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        })
+        await api.devices.create(payload)
       }
       setDrawerOpen(false)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save device')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save device'))
     } finally {
       setSaving(false)
     }
@@ -791,11 +779,11 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
     setDeleting(true)
     setError(null)
     try {
-      await apiFetch(`/api/v1/devices/${encodeURIComponent(editDev.id)}`, { method: 'DELETE' })
+      await api.devices.delete(editDev.id)
       setDrawerOpen(false)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete device')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete device'))
     } finally {
       setDeleting(false)
     }
@@ -809,20 +797,17 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
     setPausingDev(true)
     try {
       if (activeDevicePause) {
-        await apiFetch(`/api/v1/dns/pauses/${encodeURIComponent(devicePauseScope)}`, { method: 'DELETE' })
+        await api.dns.clearPause(devicePauseScope)
       } else {
-        await apiFetch('/api/v1/dns/pauses', {
-          method: 'POST',
-          body: JSON.stringify({
-            scope: devicePauseScope,
-            duration_seconds: 900,
-            reason: `Paused 15m for ${editDev.hostname}`,
-          }),
+        await api.dns.setPause({
+          scope: devicePauseScope,
+          duration_seconds: 900,
+          reason: `Paused 15m for ${editDev.hostname}`,
         })
       }
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to toggle device DNS pause')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to toggle device DNS pause'))
     } finally {
       setPausingDev(false)
     }
@@ -833,15 +818,12 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
     setSubmittingFlag(true)
     setError(null)
     try {
-      await apiFetch('/api/v1/flags', {
-        method: 'POST',
-        body: JSON.stringify({
-          target_kind: 'device',
-          target_id: editDev.id,
-          field: flagField.trim() || undefined,
-          reason: flagReason,
-          note: flagNote.trim(),
-        }),
+      await api.flags.create({
+        target_kind: 'device',
+        target_id: editDev.id,
+        field: flagField.trim() || undefined,
+        reason: flagReason,
+        note: flagNote.trim(),
       })
       setFlagFormOpen(false)
       setFlagReason('outdated')
@@ -850,8 +832,8 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
       showToast(`Flagged "${editDev.display_name || editDev.hostname}" for review`)
       await loadAll()
       onFlagsChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to submit data quality flag')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to submit data quality flag'))
     } finally {
       setSubmittingFlag(false)
     }
@@ -881,9 +863,12 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
     setSaving(true)
     setError(null)
     try {
-      const payload: Partial<Device> = {
+      const payload: Device = {
+        id: '',
         hostname: promoteForm.hostname.trim(),
         display_name: promoteForm.display_name.trim(),
+        device_type: '',
+        notes: '',
         macs: [promoteTarget.mac],
         groups: promoteForm.groups,
         watch_offline: promoteForm.watch_offline,
@@ -900,14 +885,11 @@ export function ClientsView({ refreshTick, onFlagsChanged }: ClientsViewProps) {
         aliases: [],
         dns_policy: { blocking_mode: promoteForm.blocking_mode, custom_rules: [] },
       }
-      await apiFetch(`/api/v1/discovered/${encodeURIComponent(promoteTarget.mac)}/promote`, {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      })
+      await api.discovered.promote(promoteTarget.mac, payload)
       setPromoteTarget(null)
       await loadAll()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to promote device')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to promote device'))
     } finally {
       setSaving(false)
     }

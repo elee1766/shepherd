@@ -167,7 +167,7 @@ func (e *Engine) LLDPListener() *LLDPListener {
 }
 
 // Graph implements api.TopologyProvider, returning a snapshot of the live topology graph.
-func (e *Engine) Graph() any {
+func (e *Engine) Graph() *Graph {
 	return e.CurrentGraph()
 }
 

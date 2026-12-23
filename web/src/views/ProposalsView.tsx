@@ -20,7 +20,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { DataFlag, Proposal, ReconcileConfig, apiFetch, timeAgo } from '../api'
+import { DataFlag, Proposal, ReconcileConfig, api, getErrorMessage, timeAgo } from '../api'
 
 interface ProposalsViewProps {
   refreshTick: number
@@ -163,7 +163,7 @@ function flagStatusClass(status: string): string {
   }
 }
 
-function formatPayloadJSON(payload: any): string {
+function formatPayloadJSON(payload: unknown): string {
   if (payload === null || payload === undefined) return 'null'
   if (typeof payload === 'string') {
     try {
@@ -227,12 +227,9 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
   }
 
   const loadProposals = useCallback(async () => {
-    const query = proposalFilter === 'all' ? '' : `?status=${encodeURIComponent(proposalFilter)}`
     const [listRes, activeRes] = await Promise.allSettled([
-      apiFetch<Proposal[]>(`/api/v1/proposals${query}`),
-      proposalFilter === 'active'
-        ? Promise.resolve(null)
-        : apiFetch<Proposal[]>('/api/v1/proposals?status=active'),
+      api.proposals.list(proposalFilter === 'all' ? undefined : { status: proposalFilter }),
+      proposalFilter === 'active' ? Promise.resolve(null) : api.proposals.list({ status: 'active' }),
     ])
     if (listRes.status === 'fulfilled') {
       const rows = Array.isArray(listRes.value) ? listRes.value : []
@@ -249,10 +246,9 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
   }, [proposalFilter])
 
   const loadFlags = useCallback(async () => {
-    const query = flagFilter === 'all' ? '' : `?status=${encodeURIComponent(flagFilter)}`
     const [listRes, activeRes] = await Promise.allSettled([
-      apiFetch<DataFlag[]>(`/api/v1/flags${query}`),
-      flagFilter === 'active' ? Promise.resolve(null) : apiFetch<DataFlag[]>('/api/v1/flags?status=active'),
+      api.flags.list(flagFilter === 'all' ? undefined : { status: flagFilter }),
+      flagFilter === 'active' ? Promise.resolve(null) : api.flags.list({ status: 'active' }),
     ])
     if (listRes.status === 'fulfilled') {
       const rows = Array.isArray(listRes.value) ? listRes.value : []
@@ -269,7 +265,7 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
   }, [flagFilter])
 
   const loadPolicy = useCallback(async () => {
-    const cfg = await apiFetch<ReconcileConfig>('/api/v1/reconcile/config')
+    const cfg = await api.reconcile.getConfig()
     if (cfg) {
       setPolicy({
         enabled: Boolean(cfg.enabled),
@@ -293,7 +289,7 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
       const results = await Promise.allSettled(tasks)
       const firstRejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined
       if (firstRejected) {
-        setError(firstRejected.reason?.message || 'Failed to load review queue data')
+        setError(getErrorMessage(firstRejected.reason, 'Failed to load review queue data'))
       } else {
         setError(null)
       }
@@ -341,23 +337,24 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     setReconciling(true)
     setError(null)
     try {
-      const res = await apiFetch<Record<string, any> | undefined>('/api/v1/reconcile/run', { method: 'POST' })
-      if (res && typeof res === 'object') {
-        const parts: string[] = []
-        if (typeof res.checked === 'number') parts.push(`${res.checked} checked`)
-        if (typeof res.validated === 'number') parts.push(`${res.validated} validated`)
-        if (typeof res.applied === 'number') parts.push(`${res.applied} applied`)
-        if (typeof res.conflicted === 'number' && res.conflicted > 0) parts.push(`${res.conflicted} conflicted`)
-        if (typeof res.invalid === 'number' && res.invalid > 0) parts.push(`${res.invalid} invalid`)
-        if (typeof res.superseded === 'number' && res.superseded > 0) parts.push(`${res.superseded} superseded`)
-        showToast(parts.length > 0 ? `Reconciliation complete: ${parts.join(', ')}` : 'Reconciliation pass completed')
+      const res = await api.reconcile.run()
+      if (res) {
+        const parts: string[] = [
+          `${res.checked} checked`,
+          `${res.validated} validated`,
+          `${res.applied} applied`,
+        ]
+        if (res.conflicted > 0) parts.push(`${res.conflicted} conflicted`)
+        if (res.invalid > 0) parts.push(`${res.invalid} invalid`)
+        if (res.superseded > 0) parts.push(`${res.superseded} superseded`)
+        showToast(`Reconciliation complete: ${parts.join(', ')}`)
       } else {
         showToast('Reconciliation pass completed')
       }
       await loadAll()
       onQueueChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Reconciliation run failed')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Reconciliation run failed'))
     } finally {
       setReconciling(false)
     }
@@ -368,10 +365,7 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     setError(null)
     try {
       const note = (reviewNotes[p.id] || '').trim()
-      await apiFetch(`/api/v1/proposals/${encodeURIComponent(p.id)}/approve`, {
-        method: 'POST',
-        body: JSON.stringify({ note }),
-      })
+      await api.proposals.approve(p.id, { note })
       setReviewNotes((prev) => {
         const next = { ...prev }
         delete next[p.id]
@@ -380,8 +374,8 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
       showToast(`Approved and applied proposal "${p.summary}"`)
       await loadAll()
       onQueueChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to approve proposal')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to approve proposal'))
     } finally {
       setActingProposalId(null)
     }
@@ -392,10 +386,7 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     setError(null)
     try {
       const note = (reviewNotes[p.id] || '').trim()
-      await apiFetch(`/api/v1/proposals/${encodeURIComponent(p.id)}/reject`, {
-        method: 'POST',
-        body: JSON.stringify({ note }),
-      })
+      await api.proposals.reject(p.id, { note })
       setReviewNotes((prev) => {
         const next = { ...prev }
         delete next[p.id]
@@ -404,8 +395,8 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
       showToast(`Rejected proposal "${p.summary}"`)
       await loadAll()
       onQueueChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to reject proposal')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to reject proposal'))
     } finally {
       setActingProposalId(null)
     }
@@ -417,23 +408,20 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     setCreatingFlag(true)
     setError(null)
     try {
-      await apiFetch('/api/v1/flags', {
-        method: 'POST',
-        body: JSON.stringify({
-          target_kind: flagForm.target_kind,
-          target_id: flagForm.target_id.trim(),
-          field: flagForm.field.trim() || undefined,
-          reason: flagForm.reason,
-          note: flagForm.note.trim(),
-        }),
+      await api.flags.create({
+        target_kind: flagForm.target_kind,
+        target_id: flagForm.target_id.trim(),
+        field: flagForm.field.trim() || undefined,
+        reason: flagForm.reason,
+        note: flagForm.note.trim(),
       })
       setFlagModalOpen(false)
       setFlagForm({ target_kind: 'device', target_id: '', field: '', reason: 'outdated', note: '' })
       showToast('Data quality flag created')
       await loadAll()
       onQueueChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to create data flag')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to create data flag'))
     } finally {
       setCreatingFlag(false)
     }
@@ -444,10 +432,7 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     setError(null)
     try {
       const note = (flagResolutionNotes[f.id] || '').trim()
-      await apiFetch(`/api/v1/flags/${encodeURIComponent(f.id)}/resolve`, {
-        method: 'POST',
-        body: JSON.stringify({ status, note }),
-      })
+      await api.flags.resolve(f.id, { status, note })
       setFlagResolutionNotes((prev) => {
         const next = { ...prev }
         delete next[f.id]
@@ -456,8 +441,8 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
       showToast(`Flag on ${f.target_kind}/${f.target_id} marked ${status}`)
       await loadAll()
       onQueueChanged?.()
-    } catch (e: any) {
-      setError(e?.message || `Failed to mark flag ${status}`)
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, `Failed to mark flag ${status}`))
     } finally {
       setActingFlagId(null)
     }
@@ -494,14 +479,11 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
         min_auto_apply_confidence: Number(clampedConf.toFixed(2)),
         kind_policies: cleanPolicies,
       }
-      await apiFetch('/api/v1/reconcile/config', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      })
+      await api.reconcile.updateConfig(payload)
       setPolicy(payload)
       showToast('Reconciler policy saved')
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save reconciler policy')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save reconciler policy'))
     } finally {
       setSavingPolicy(false)
     }

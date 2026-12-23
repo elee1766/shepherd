@@ -1,662 +1,461 @@
 import { useEffect, useRef, useState } from 'react'
+import createClient from 'openapi-fetch'
+import type { components, paths } from './schema'
 
-export interface Principal {
-  subject: string
-  role: string
-  method: string
-}
+export type { components, paths }
+export type Schema = components['schemas']
 
-export interface AuthStatus {
-  needs_setup: boolean
-  authenticated: boolean
-  principal?: Principal
-}
+// OpenAPI 3.1 schema type aliases (single source of truth from ./schema)
+export type Principal = Schema['Principal']
+export type AuthStatus = Schema['AuthStatusResponse']
+export type AuthUserResponse = Schema['AuthUserResponse']
+export type UserRecord = Schema['User']
+export type APITokenRecord = Schema['APIToken']
+export type CreateTokenRequest = Schema['CreateTokenRequest']
+export type CreateTokenResponse = Schema['CreateTokenResponse']
+export type CreateUserRequest = Schema['CreateUserRequest']
+export type LoginRequest = Schema['LoginRequest']
 
-export interface UserRecord {
-  id: string
-  username: string
-  role: string
-  created_at: string
-}
+export type Network = Schema['Network']
+export type IPv4Pool = Schema['IPv4Pool']
+export type DHCPOption = Schema['DHCPOption']
+export type DeviceGroup = Schema['DeviceGroup']
+export type GroupDNSProfile = Schema['GroupDNSProfile']
+export type Device = Schema['Device']
+export type DeviceDNSPolicy = Schema['DeviceDNSPolicy']
+export type Reservation = Schema['Reservation']
+export type DiscoveredDevice = Schema['DiscoveredDevice']
+export type Lease = Schema['Lease']
 
-export interface APITokenRecord {
-  id: string
-  name: string
-  prefix: string
-  scope: string
-  created_by: string
-  created_at: string
-  last_used_at?: string
-  expires_at?: string
-}
+export type DNSQueryEntry = Schema['DNSQueryEntry']
+export type DNSRecord = Schema['DNSRecord']
+export type Blocklist = Schema['Blocklist']
+export type BlocklistInfo = Schema['BlocklistInfo']
+export type BlocklistStatus = Schema['BlocklistInfo']
+export type TLSConfig = Schema['TLSConfig']
+export type DNSConfig = Schema['DNSConfig']
+export type UpstreamHealth = Schema['UpstreamHealth']
+export type TLSStatus = Schema['TLSStatus']
+export type RankedCount = Schema['RankedCount']
+export type DNSStatsSnapshot = Schema['StatsSnapshot']
+export type DNSTestResult = Schema['TestResult']
+export type TestDomainRequest = Schema['TestDomainRequest']
+export type DNSPause = Schema['DNSPause']
+export type SetDNSPauseRequest = Schema['SetDNSPauseRequest']
+export type DeviceDNSStats = Schema['DeviceDNSStats']
+export type DNSUpstreamSummary = Schema['DNSUpstreamSummary']
+export type DNSSummary = Schema['DNSSummary']
 
-export interface Network {
-  id: string
-  name: string
-  interface: string
-  enabled: boolean
-  ipv4_cidr: string
-  ipv4_gateway: string
-  dhcpv4_enabled: boolean
-  lease_duration_sec: number
-  max_lease_duration_sec?: number
-  authoritative: boolean
-  dhcpv4_dns_servers?: string[]
-  dhcpv4_pools: { name: string; start: string; end: string; client_class: string }[]
-  ipv6_mode: string
-  ipv6_prefix?: string
-  dhcpv6_enabled: boolean
-  dhcpv6_pool_start?: string
-  dhcpv6_pool_end?: string
-  dhcpv6_dns_server?: string
-  ra_enabled: boolean
-  ra_managed_flag: boolean
-  ra_other_config_flag: boolean
-  ra_autonomous_flag: boolean
-  ra_mtu: number
-  ra_max_interval_sec: number
-  ra_advertise_dns: boolean
-}
+export type PoolUtilization = Schema['PoolUtilization']
+export type RAInterfaceStatus = Schema['InterfaceStatus']
 
-export interface DeviceGroup {
-  name: string
-  description?: string
-  color?: string
-  firewall_zone?: string
-  dns_profile: { blocking_enabled: boolean; upstream_override?: string }
-}
+export type AlertsConfig = Schema['AlertsConfig']
+export type AlertRecord = Schema['AlertRecord']
 
-export interface Device {
-  id: string
-  hostname: string
-  display_name?: string
-  device_type?: string
-  notes?: string
-  macs: string[]
-  reservations: { network_id: string; ipv4?: string; ipv6_interface_id?: string }[]
-  aliases: string[]
-  groups: string[]
-  watch_offline?: boolean
-  dns_policy: { blocking_mode?: string; custom_rules: string[] }
-}
+export type Proposal = Schema['Proposal']
+export type SubmitProposalRequest = Schema['SubmitProposalRequest']
+export type ReviewNoteRequest = Schema['ReviewNoteRequest']
+export type DataFlag = Schema['DataFlag']
+export type CreateFlagRequest = Schema['CreateFlagRequest']
+export type ResolveFlagRequest = Schema['ResolveFlagRequest']
+export type ReconcileConfig = Schema['ReconcileConfig']
+export type ReconcileSummary = Schema['ReconcileSummary']
 
-export interface DiscoveredDevice {
-  mac: string
-  vendor?: string
-  last_ipv4?: string
-  last_ipv6?: string
-  observed_hostname?: string
-  fingerprint?: string
-  network_id?: string
-  interface?: string
-  first_seen: string
-  last_seen: string
-  online: boolean
-  device_id?: string
-}
+export type DesiredState = Schema['DesiredState']
+export type SystemConfig = Schema['SystemConfig']
+export type ConfigRevision = Schema['ConfigRevision']
+export type RevisionDetailResponse = Schema['RevisionDetailResponse']
+export type ChangeEntry = Schema['ChangeEntry']
+export type StateDiff = Schema['StateDiff']
+export type ValidationErrorItem = Schema['ValidationError']
+export type RevisionDiffResponse = Schema['RevisionDiffResponse']
+export type RollbackResponse = Schema['RollbackResponse']
+export type ApplyStateResponse = Schema['ApplyStateResponse']
+export type PlanStateResponse = Schema['PlanStateResponse']
+export type CompactResponse = Schema['CompactResponse']
+export type AuditEntry = Schema['AuditEntry']
+export type MetricPoint = Schema['MetricPoint']
 
-export interface Lease {
-  id: string
-  family: number
-  network_id: string
-  ip: string
-  mac: string
-  duid?: string
-  hostname?: string
-  device_id?: string
-  pool_name?: string
-  is_static: boolean
-  acquired_at: string
-  expires_at: string
-  state: string
-}
+export type InfraNode = Schema['InfraNode']
+export type ManualDeviceLink = Schema['ManualDeviceLink']
+export type TopologyConfig = Schema['TopologyConfig']
+export type GraphNode = Schema['GraphNode']
+export type GraphEdge = Schema['GraphEdge']
+export type TopologyGraph = Schema['Graph']
 
-export interface DNSQueryEntry {
-  id: number
-  timestamp: string
-  client_ip: string
-  device_id?: string
-  device_name?: string
-  domain: string
-  qtype: string
-  protocol: string
-  action: string
-  rule?: string
-  upstream?: string
-  rcode: string
-  answer?: string
-  duration_ms: number
-}
+export type WANHealthSnapshot = Schema['WANHealthSnapshot']
+export type InterfaceStats = Schema['InterfaceStats']
+export type HostHealthSnapshot = Schema['HostHealthSnapshot']
+export type OverviewSnapshot = Schema['OverviewSnapshot']
+export type DeviceTrafficStats = Schema['DeviceTrafficStats']
+export type FlowRecord = Schema['FlowRecord']
+export type UpgradeStatus = Schema['UpgradeStatus']
+export type TriggerUpgradeRequest = Schema['TriggerUpgradeRequest']
 
-export interface DNSRecord {
-  id: string
-  domain: string
-  type: string
-  value: string
-  ttl: number
-  enabled: boolean
-  comment?: string
-}
+export type ErrorModel = Schema['ErrorModel']
+export type ErrorDetail = Schema['ErrorDetail']
 
-export interface BlocklistStatus {
-  id: string
-  name: string
-  url: string
-  enabled: boolean
-  refresh_interval_hours: number
-  rule_count: number
-  last_updated?: string
-  last_error?: string
-}
-
+// UI-only types outside the OpenAPI REST schema
 export type TLSMode = 'self-signed' | 'file' | 'acme'
-
-export interface TLSConfig {
-  mode: TLSMode
-  server_name?: string
-  cert_file?: string
-  key_file?: string
-  acme_domains: string[]
-  acme_email?: string
-  acme_challenge?: string
-  acme_dns_provider?: string
-  acme_directory_url?: string
-}
-
-export interface DNSConfig {
-  enabled: boolean
-  listen_addresses: string[]
-  port: number
-  doh_enabled: boolean
-  doh_path: string
-  dot_enabled: boolean
-  dot_port: number
-  tls: TLSConfig
-  upstream_mode: string
-  upstreams: string[]
-  fallback_upstreams: string[]
-  bootstrap_dns: string[]
-  upstream_timeout_ms: number
-  cache_size: number
-  cache_min_ttl: number
-  cache_max_ttl: number
-  cache_optimistic: boolean
-  rate_limit_per_sec: number
-  refuse_any: boolean
-  blocking_enabled: boolean
-  blocking_mode: string
-  blocked_ttl: number
-  blocklists: BlocklistStatus[]
-  user_rules: string[]
-  custom_records: DNSRecord[]
-  query_log_enabled: boolean
-  query_log_ignored: string[]
-}
-
-export interface UpstreamHealth {
-  address: string
-  protocol: string
-  healthy: boolean
-  avg_latency_ms: number
-  successes: number
-  errors: number
-  last_error?: string
-  last_checked?: string
-}
-
-export interface TLSStatus {
-  mode: string
-  source: string
-  subject?: string
-  not_after?: string
-  loaded_at?: string
-  last_error?: string
-}
-
-export interface RankedCount {
-  key: string
-  count: number
-}
-
-export interface DNSStatsSnapshot {
-  total_queries: number
-  blocked_queries: number
-  cached_queries: number
-  local_queries: number
-  error_queries: number
-  blocked_pct: number
-  avg_latency_ms: number
-  filter_rules: number
-  upstreams: UpstreamHealth[]
-  tls: TLSStatus
-  top_domains: RankedCount[]
-  top_blocked: RankedCount[]
-  top_clients: RankedCount[]
-}
-
-export interface DNSTestResult {
-  domain: string
-  qtype: string
-  client_ip: string
-  action: string
-  rule?: string
-  source?: string
-  rcode: string
-  answers: string[]
-  upstream?: string
-  latency_ms: number
-}
-
-export interface DNSPause {
-  scope: string
-  until: string
-  reason?: string
-  created_by?: string
-}
-
-export interface PoolUtilization {
-  network_id: string
-  network_name: string
-  pool_name: string
-  client_class: string
-  start: string
-  end: string
-  total: number
-  used: number
-  percent: number
-}
-
-export interface RAInterfaceStatus {
-  network_id: string
-  interface: string
-  active_prefix?: string
-  deprecated_prefix?: string
-  managed_flag: boolean
-  other_config_flag: boolean
-  autonomous_flag: boolean
-  mtu: number
-  rdnss?: string
-  last_advertised_at?: string
-  advertisements_sent: number
-}
-
-export interface AlertsConfig {
-  enabled: boolean
-  notify_unknown_device: boolean
-  notify_watched_offline: boolean
-  notify_dns_upstream_down: boolean
-  notify_wan_down: boolean
-  notify_wan_ip_change: boolean
-  notify_prefix_change: boolean
-  dhcp_pool_warn_pct: number
-  wan_latency_warn_ms: number
-  cooldown_sec: number
-  db_quota_warn_mb: number
-}
-
-export interface AlertRecord {
-  id: string
-  rule: string
-  severity: string
-  title: string
-  message: string
-  entity_key?: string
-  device_id?: string
-  created_at: string
-  acknowledged_at?: string
-  resolved_at?: string
-}
-
-export interface Proposal {
-  id: string
-  kind: string
-  target_key: string
-  payload: any
-  summary: string
-  rationale?: string
-  confidence: number
-  proposed_by: string
-  flag_id?: string
-  status: string
-  validation_errors?: string[]
-  conflicts_with?: string[]
-  diff_summary?: string
-  applied_revision_id?: number
-  reviewed_by?: string
-  review_note?: string
-  created_at: string
-  updated_at: string
-  reconciled_at?: string
-  resolved_at?: string
-}
-
-export interface DataFlag {
-  id: string
-  target_kind: string
-  target_id: string
-  field?: string
-  reason: string
-  note: string
-  reported_by: string
-  status: string
-  linked_proposal_id?: string
-  resolved_by?: string
-  resolution_note?: string
-  created_at: string
-  updated_at: string
-  resolved_at?: string
-}
-
-export interface ReconcileConfig {
-  enabled: boolean
-  interval_sec: number
-  default_action: string
-  min_auto_apply_confidence: number
-  kind_policies: Record<string, string>
-}
-
-export interface ConfigRevision {
-  id: number
-  created_at: string
-  actor: string
-  summary: string
-  diff_summary: string
-}
-
-export interface ChangeEntry {
-  kind: string
-  action: string
-  id: string
-  detail?: string
-}
-
-export interface StateDiff {
-  changed: boolean
-  summary: string
-  changes: ChangeEntry[]
-}
-
-export interface ValidationErrorItem {
-  path: string
-  message: string
-}
-
-export interface RevisionDiffResponse {
-  from_revision: number
-  to_revision: number
-  diff: StateDiff
-  from_yaml: string
-  to_yaml: string
-}
-
-export interface CompactResponse {
-  before_bytes: number
-  after_bytes: number
-  reclaimed_bytes: number
-}
-
-export interface AuditEntry {
-  id: number
-  created_at: string
-  actor: string
-  action: string
-  target: string
-  detail?: string
-}
-
-export interface MetricPoint {
-  timestamp: string
-  series: string
-  label: string
-  value: number
-}
-
-export interface InfraNode {
-  id: string
-  name: string
-  kind: string
-  vendor: string
-  management_ip?: string
-  parent_node_id?: string
-  uplink_port?: string
-  snmp_enabled?: boolean
-  snmp_port?: number
-  snmp_version?: string
-  snmp_community?: string
-  snmpv3_user?: string
-  snmpv3_auth_proto?: string
-  snmpv3_auth_pass?: string
-  snmpv3_priv_proto?: string
-  snmpv3_priv_pass?: string
-  port_labels?: Record<string, string>
-  notes?: string
-}
-
-export interface ManualDeviceLink {
-  device_id: string
-  infra_node_id: string
-  port?: string
-  connection_type?: string
-  ssid?: string
-}
-
-export interface TopologyConfig {
-  lldp_enabled: boolean
-  poll_interval_sec: number
-  infra_nodes: InfraNode[]
-  device_links: ManualDeviceLink[]
-}
-
-export interface GraphNode {
-  id: string
-  kind: string
-  name: string
-  vendor?: string
-  ip?: string
-  mac?: string
-  online: boolean
-  groups?: string[]
-  rx_bps?: number
-  tx_bps?: number
-  port_count?: number
-  metadata?: Record<string, any>
-}
-
-export interface GraphEdge {
-  id: string
-  source: string
-  target: string
-  kind: string
-  port?: string
-  remote_port?: string
-  speed_mbps?: number
-  ssid?: string
-  band?: string
-  rssi?: number
-  rx_bps?: number
-  tx_bps?: number
-  source_type?: string
-}
-
-export interface TopologyGraph {
-  generated_at?: string
-  nodes: GraphNode[]
-  edges: GraphEdge[]
-  warnings?: string[]
-}
-
-export interface DeviceDNSStats {
-  device_id: string
-  client_ip: string
-  hostname: string
-  total_queries: number
-  blocked_queries: number
-  blocked_pct: number
-  last_query_at?: string
-}
-
-export interface DNSUpstreamSummary {
-  address: string
-  protocol: string
-  healthy: boolean
-  avg_latency_ms: number
-}
-
-export interface DNSSummary {
-  total_queries: number
-  blocked_queries: number
-  cached_queries: number
-  local_queries: number
-  error_queries: number
-  blocked_pct: number
-  avg_latency_ms: number
-  qps: number
-  upstreams?: DNSUpstreamSummary[]
-}
-
-export interface WANHealthSnapshot {
-  up: boolean
-  interface: string
-  ipv4?: string
-  ipv6?: string
-  prev_ipv4?: string
-  prev_ipv6?: string
-  ip_changed?: boolean
-  latency_ms: number
-  jitter_ms: number
-  packet_loss_pct: number
-  uptime_pct: number
-  last_checked: string
-  last_error?: string
-}
-
-export interface InterfaceStats {
-  name: string
-  oper_state: string
-  speed_mbps: number
-  rx_bytes: number
-  tx_bytes: number
-  rx_packets: number
-  tx_packets: number
-  rx_bps: number
-  tx_bps: number
-}
-
-export interface HostHealthSnapshot {
-  cpu_pct: number
-  mem_used_bytes: number
-  mem_total_bytes: number
-  mem_pct: number
-  disk_used_bytes: number
-  disk_total_bytes: number
-  disk_pct: number
-  load1: number
-  load5: number
-  load15: number
-  uptime_sec: number
-  interfaces: InterfaceStats[]
-  conntrack_accounting_enabled?: boolean
-  warnings?: string[]
-  sampled_at: string
-}
-
-export interface OverviewSnapshot {
-  wan: WANHealthSnapshot
-  total_rx_bps: number
-  total_tx_bps: number
-  active_clients: number
-  total_devices: number
-  active_flows: number
-  dns: DNSSummary
-  host: HostHealthSnapshot
-  conntrack_accounting_enabled?: boolean
-  warnings?: string[]
-  db_size_bytes: number
-  updated_at: string
-}
-
-export interface DeviceTrafficStats {
-  device_id: string
-  hostname: string
-  display_name?: string
-  mac?: string
-  ipv4?: string
-  ipv6?: string
-  groups: string[]
-  online: boolean
-  rx_bps: number
-  tx_bps: number
-  total_rx_bytes: number
-  total_tx_bytes: number
-  active_flows: number
-  last_seen?: string
-}
-
-export interface FlowRecord {
-  proto: string
-  src_ip: string
-  src_port: number
-  dst_ip: string
-  dst_port: number
-  dst_domain?: string
-  rx_bytes: number
-  tx_bytes: number
-  rx_packets: number
-  tx_packets: number
-  rx_bps: number
-  tx_bps: number
-}
-
-export interface UpgradeStatus {
-  version: string
-  pid?: number
-  supported: boolean
-  state?: string
-  inherited?: boolean
-  parent_pid?: number
-  child_pid?: number
-  listeners?: string[]
-  last_error?: string
-  upgraded_at?: string
-}
 
 export interface WSEvent {
   type: string
   timestamp: string
-  payload?: any
+  payload?: unknown
 }
 
-export async function apiFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: 'include',
-    ...init,
-    headers: {
-      ...(init?.body && !(init.headers as Record<string, string>)?.['Content-Type']
-        ? { 'Content-Type': 'application/json' }
-        : {}),
-      ...(init?.headers || {}),
-    },
-  })
-  const text = await res.text()
-  if (!res.ok) {
-    let msg = text || `HTTP ${res.status}`
-    try {
-      const parsed = JSON.parse(text)
-      if (parsed.error) msg = parsed.error
-      if (parsed.errors && Array.isArray(parsed.errors)) {
-        msg += ': ' + parsed.errors.map((e: any) => `${e.path}: ${e.message}`).join('; ')
-      }
-    } catch {
-      // keep raw text
+export const apiClient = createClient<paths>({
+  credentials: 'include',
+})
+
+interface RawErrorBody {
+  detail?: unknown
+  title?: unknown
+  error?: unknown
+  status?: unknown
+  errors?: Array<{ location?: unknown; path?: unknown; message?: unknown }>
+}
+
+export function formatAPIError(error: unknown, response?: Response): string {
+  if (typeof error === 'string' && error.trim()) {
+    return error.trim()
+  }
+  if (error && typeof error === 'object') {
+    const err = error as RawErrorBody
+    const status = typeof err.status === 'number' ? err.status : response?.status
+    const base =
+      (typeof err.detail === 'string' && err.detail.trim()) ||
+      (typeof err.error === 'string' && err.error.trim()) ||
+      (typeof err.title === 'string' && err.title.trim()) ||
+      (status ? `HTTP ${status}` : 'Request failed')
+
+    if (Array.isArray(err.errors) && err.errors.length > 0) {
+      const details = err.errors
+        .map((item) => {
+          const loc =
+            typeof item.location === 'string' && item.location
+              ? item.location
+              : typeof item.path === 'string' && item.path
+                ? item.path
+                : ''
+          const msg = typeof item.message === 'string' ? item.message : ''
+          if (loc && msg) return `${loc}: ${msg}`
+          return msg || loc
+        })
+        .filter(Boolean)
+        .join('; ')
+      if (details) return `${base}: ${details}`
     }
-    throw new Error(msg)
+    return base
   }
-  if (!text) return undefined as T
-  const ct = res.headers.get('Content-Type') || ''
-  if (ct.includes('yaml') || ct.includes('text/plain')) {
-    return text as unknown as T
+  if (response) {
+    return response.statusText ? `HTTP ${response.status} ${response.statusText}` : `HTTP ${response.status}`
   }
-  return JSON.parse(text) as T
+  return 'Request failed'
+}
+
+export function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  return fallback
+}
+
+export async function unwrap<T>(
+  promise: Promise<{ data?: T; error?: unknown; response: Response }>,
+): Promise<T> {
+  const { data, error, response } = await promise
+  if (error !== undefined || !response.ok) {
+    throw new Error(formatAPIError(error, response))
+  }
+  return data as T
+}
+
+function extractValidationErrors(body: unknown): ValidationErrorItem[] | null {
+  if (!body || typeof body !== 'object') return null
+  const raw = (body as RawErrorBody).errors
+  if (!Array.isArray(raw) || raw.length === 0) return null
+  return raw.map((item) => ({
+    path:
+      typeof item.path === 'string' && item.path
+        ? item.path
+        : typeof item.location === 'string'
+          ? item.location
+          : '',
+    message: typeof item.message === 'string' ? item.message : 'validation error',
+  }))
+}
+
+export type YAMLPlanOutcome =
+  | { valid: true; diff: StateDiff }
+  | { valid: false; errors: ValidationErrorItem[] }
+
+export type YAMLApplyOutcome =
+  | { ok: true; result: ApplyStateResponse }
+  | { ok: false; errors: ValidationErrorItem[] }
+
+export const api = {
+  auth: {
+    status: () => unwrap(apiClient.GET('/api/v1/auth/status')),
+    setup: (body: LoginRequest) => unwrap(apiClient.POST('/api/v1/auth/setup', { body })),
+    login: (body: LoginRequest) => unwrap(apiClient.POST('/api/v1/auth/login', { body })),
+    logout: () => unwrap(apiClient.POST('/api/v1/auth/logout')),
+    listUsers: () => unwrap(apiClient.GET('/api/v1/auth/users')),
+    createUser: (body: CreateUserRequest) => unwrap(apiClient.POST('/api/v1/auth/users', { body })),
+    deleteUser: (id: string) => unwrap(apiClient.DELETE('/api/v1/auth/users/{id}', { params: { path: { id } } })),
+    listTokens: () => unwrap(apiClient.GET('/api/v1/auth/tokens')),
+    createToken: (body: CreateTokenRequest) => unwrap(apiClient.POST('/api/v1/auth/tokens', { body })),
+    deleteToken: (id: string) => unwrap(apiClient.DELETE('/api/v1/auth/tokens/{id}', { params: { path: { id } } })),
+  },
+
+  alerts: {
+    list: (query?: { limit?: number; unacked?: boolean }) =>
+      unwrap(apiClient.GET('/api/v1/alerts', { params: { query } })),
+    ack: (id: string) => unwrap(apiClient.POST('/api/v1/alerts/{id}/ack', { params: { path: { id } } })),
+    getConfig: () => unwrap(apiClient.GET('/api/v1/alerts/config')),
+    updateConfig: (body: AlertsConfig) => unwrap(apiClient.PUT('/api/v1/alerts/config', { body })),
+  },
+
+  audit: {
+    list: (query?: { limit?: number }) => unwrap(apiClient.GET('/api/v1/audit', { params: { query } })),
+  },
+
+  devices: {
+    list: () => unwrap(apiClient.GET('/api/v1/devices')),
+    get: (id: string) => unwrap(apiClient.GET('/api/v1/devices/{id}', { params: { path: { id } } })),
+    create: (body: Device) => unwrap(apiClient.POST('/api/v1/devices', { body })),
+    update: (id: string, body: Device) =>
+      unwrap(apiClient.PUT('/api/v1/devices/{id}', { params: { path: { id } }, body })),
+    delete: (id: string) => unwrap(apiClient.DELETE('/api/v1/devices/{id}', { params: { path: { id } } })),
+  },
+
+  discovered: {
+    list: () => unwrap(apiClient.GET('/api/v1/discovered')),
+    promote: (mac: string, body: Device) =>
+      unwrap(apiClient.POST('/api/v1/discovered/{mac}/promote', { params: { path: { mac } }, body })),
+  },
+
+  groups: {
+    list: () => unwrap(apiClient.GET('/api/v1/groups')),
+    create: (body: DeviceGroup) => unwrap(apiClient.POST('/api/v1/groups', { body })),
+    update: (name: string, body: DeviceGroup) =>
+      unwrap(apiClient.PUT('/api/v1/groups/{name}', { params: { path: { name } }, body })),
+    delete: (name: string) => unwrap(apiClient.DELETE('/api/v1/groups/{name}', { params: { path: { name } } })),
+  },
+
+  networks: {
+    list: () => unwrap(apiClient.GET('/api/v1/networks')),
+    create: (body: Network) => unwrap(apiClient.POST('/api/v1/networks', { body })),
+    update: (id: string, body: Network) =>
+      unwrap(apiClient.PUT('/api/v1/networks/{id}', { params: { path: { id } }, body })),
+    delete: (id: string) => unwrap(apiClient.DELETE('/api/v1/networks/{id}', { params: { path: { id } } })),
+  },
+
+  dhcp: {
+    pools: () => unwrap(apiClient.GET('/api/v1/dhcp/pools')),
+  },
+
+  leases: {
+    list: (query?: { family?: number; active?: string }) =>
+      unwrap(apiClient.GET('/api/v1/leases', { params: { query } })),
+    revoke: (ip: string) => unwrap(apiClient.DELETE('/api/v1/leases/{ip}', { params: { path: { ip } } })),
+    makeStatic: (ip: string) => unwrap(apiClient.POST('/api/v1/leases/{ip}/make-static', { params: { path: { ip } } })),
+  },
+
+  ra: {
+    status: () => unwrap(apiClient.GET('/api/v1/ra/status')),
+  },
+
+  dns: {
+    stats: () => unwrap(apiClient.GET('/api/v1/dns/stats')),
+    getConfig: () => unwrap(apiClient.GET('/api/v1/dns/config')),
+    updateConfig: (body: DNSConfig) => unwrap(apiClient.PUT('/api/v1/dns/config', { body })),
+    devices: () => unwrap(apiClient.GET('/api/v1/dns/devices')),
+    queries: (query?: {
+      client_ip?: string
+      device_id?: string
+      domain?: string
+      action?: string
+      limit?: number
+      offset?: number
+    }) => unwrap(apiClient.GET('/api/v1/dns/queries', { params: { query } })),
+    listBlocklists: () => unwrap(apiClient.GET('/api/v1/dns/blocklists')),
+    createBlocklist: (body: Blocklist) => unwrap(apiClient.POST('/api/v1/dns/blocklists', { body })),
+    updateBlocklist: (id: string, body: Blocklist) =>
+      unwrap(apiClient.PUT('/api/v1/dns/blocklists/{id}', { params: { path: { id } }, body })),
+    deleteBlocklist: (id: string) =>
+      unwrap(apiClient.DELETE('/api/v1/dns/blocklists/{id}', { params: { path: { id } } })),
+    refreshBlocklists: () => unwrap(apiClient.POST('/api/v1/dns/blocklists/refresh')),
+    listRecords: () => unwrap(apiClient.GET('/api/v1/dns/records')),
+    createRecord: (body: DNSRecord) => unwrap(apiClient.POST('/api/v1/dns/records', { body })),
+    updateRecord: (id: string, body: DNSRecord) =>
+      unwrap(apiClient.PUT('/api/v1/dns/records/{id}', { params: { path: { id } }, body })),
+    deleteRecord: (id: string) =>
+      unwrap(apiClient.DELETE('/api/v1/dns/records/{id}', { params: { path: { id } } })),
+    listPauses: () => unwrap(apiClient.GET('/api/v1/dns/pauses')),
+    setPause: (body: SetDNSPauseRequest) => unwrap(apiClient.POST('/api/v1/dns/pauses', { body })),
+    clearPause: (scope: string) =>
+      unwrap(apiClient.DELETE('/api/v1/dns/pauses/{scope}', { params: { path: { scope } } })),
+    test: (body: TestDomainRequest) => unwrap(apiClient.POST('/api/v1/dns/test', { body })),
+  },
+
+  monitor: {
+    overview: () => unwrap(apiClient.GET('/api/v1/monitor/overview')),
+    host: () => unwrap(apiClient.GET('/api/v1/monitor/host')),
+    wan: () => unwrap(apiClient.GET('/api/v1/monitor/wan')),
+    devices: () => unwrap(apiClient.GET('/api/v1/monitor/devices')),
+    deviceFlows: (id: string) =>
+      unwrap(apiClient.GET('/api/v1/monitor/devices/{id}/flows', { params: { path: { id } } })),
+  },
+
+  metrics: {
+    query: (query: {
+      series: string
+      resolution?: string
+      label?: string
+      from?: string
+      to?: string
+    }) => unwrap(apiClient.GET('/api/v1/metrics/query', { params: { query } })),
+  },
+
+  topology: {
+    graph: () => unwrap(apiClient.GET('/api/v1/topology/graph')),
+    getConfig: () => unwrap(apiClient.GET('/api/v1/topology/config')),
+    updateConfig: (body: TopologyConfig) => unwrap(apiClient.PUT('/api/v1/topology/config', { body })),
+    poll: () => unwrap(apiClient.POST('/api/v1/topology/poll')),
+    createNode: (body: InfraNode) => unwrap(apiClient.POST('/api/v1/topology/nodes', { body })),
+    updateNode: (id: string, body: InfraNode) =>
+      unwrap(apiClient.PUT('/api/v1/topology/nodes/{id}', { params: { path: { id } }, body })),
+    deleteNode: (id: string) =>
+      unwrap(apiClient.DELETE('/api/v1/topology/nodes/{id}', { params: { path: { id } } })),
+  },
+
+  proposals: {
+    list: (query?: { status?: string; kind?: string; limit?: number }) =>
+      unwrap(apiClient.GET('/api/v1/proposals', { params: { query } })),
+    get: (id: string) => unwrap(apiClient.GET('/api/v1/proposals/{id}', { params: { path: { id } } })),
+    submit: (body: SubmitProposalRequest) => unwrap(apiClient.POST('/api/v1/proposals', { body })),
+    approve: (id: string, body?: ReviewNoteRequest) =>
+      unwrap(apiClient.POST('/api/v1/proposals/{id}/approve', { params: { path: { id } }, body })),
+    reject: (id: string, body?: ReviewNoteRequest) =>
+      unwrap(apiClient.POST('/api/v1/proposals/{id}/reject', { params: { path: { id } }, body })),
+  },
+
+  flags: {
+    list: (query?: { status?: string; target_kind?: string; target_id?: string; limit?: number }) =>
+      unwrap(apiClient.GET('/api/v1/flags', { params: { query } })),
+    create: (body: CreateFlagRequest) => unwrap(apiClient.POST('/api/v1/flags', { body })),
+    resolve: (id: string, body?: ResolveFlagRequest) =>
+      unwrap(apiClient.POST('/api/v1/flags/{id}/resolve', { params: { path: { id } }, body })),
+  },
+
+  reconcile: {
+    getConfig: () => unwrap(apiClient.GET('/api/v1/reconcile/config')),
+    updateConfig: (body: ReconcileConfig) => unwrap(apiClient.PUT('/api/v1/reconcile/config', { body })),
+    run: () => unwrap(apiClient.POST('/api/v1/reconcile/run')),
+  },
+
+  revisions: {
+    list: (query?: { limit?: number }) => unwrap(apiClient.GET('/api/v1/revisions', { params: { query } })),
+    get: (id: number) => unwrap(apiClient.GET('/api/v1/revisions/{id}', { params: { path: { id } } })),
+    diff: (id: number, query?: { against?: string }) =>
+      unwrap(apiClient.GET('/api/v1/revisions/{id}/diff', { params: { path: { id }, query } })),
+    rollback: (id: number) => unwrap(apiClient.POST('/api/v1/revisions/{id}/rollback', { params: { path: { id } } })),
+  },
+
+  // Raw fetch strictly for non-JSON YAML state and binary backup endpoints
+  state: {
+    async getYAML(): Promise<string> {
+      const res = await fetch('/api/v1/state?format=yaml', { credentials: 'include' })
+      const text = await res.text()
+      if (!res.ok) {
+        let parsed: unknown = text
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          // keep raw text
+        }
+        throw new Error(formatAPIError(parsed, res))
+      }
+      return text
+    },
+
+    async planYAML(yamlText: string): Promise<YAMLPlanOutcome> {
+      const res = await fetch('/api/v1/state/plan?format=yaml', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/yaml' },
+        body: yamlText,
+      })
+      const text = await res.text()
+      let body: unknown = text
+      try {
+        body = text ? JSON.parse(text) : {}
+      } catch {
+        // keep raw text
+      }
+      if (res.status === 422) {
+        const errors = extractValidationErrors(body)
+        if (errors) return { valid: false, errors }
+      }
+      if (!res.ok) {
+        throw new Error(formatAPIError(body, res))
+      }
+      const parsed = body as PlanStateResponse
+      return {
+        valid: true,
+        diff: parsed.diff || { changed: false, summary: 'no changes', changes: [] },
+      }
+    },
+
+    async applyYAML(yamlText: string, summary?: string): Promise<YAMLApplyOutcome> {
+      const q = summary ? `?format=yaml&summary=${encodeURIComponent(summary)}` : '?format=yaml'
+      const res = await fetch(`/api/v1/state${q}`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/yaml' },
+        body: yamlText,
+      })
+      const text = await res.text()
+      let body: unknown = text
+      try {
+        body = text ? JSON.parse(text) : {}
+      } catch {
+        // keep raw text
+      }
+      if (res.status === 422) {
+        const errors = extractValidationErrors(body)
+        if (errors) return { ok: false, errors }
+      }
+      if (!res.ok) {
+        throw new Error(formatAPIError(body, res))
+      }
+      return { ok: true, result: body as ApplyStateResponse }
+    },
+  },
+
+  system: {
+    upgradeStatus: () => unwrap(apiClient.GET('/api/v1/system/upgrade')),
+    triggerUpgrade: (body?: TriggerUpgradeRequest) => unwrap(apiClient.POST('/api/v1/system/upgrade', { body })),
+    compact: () => unwrap(apiClient.POST('/api/v1/system/compact')),
+    async downloadBackup(): Promise<{ blob: Blob; filename: string }> {
+      const res = await fetch('/api/v1/system/backup', { credentials: 'include' })
+      if (!res.ok) {
+        const text = await res.text().catch(() => '')
+        let parsed: unknown = text
+        try {
+          parsed = text ? JSON.parse(text) : text
+        } catch {
+          // keep raw text
+        }
+        throw new Error(formatAPIError(parsed, res))
+      }
+      const blob = await res.blob()
+      const cd = res.headers.get('Content-Disposition') || ''
+      const match = /filename="?([^";]+)"?/i.exec(cd)
+      const filename = match?.[1] || `shepherd-config-${new Date().toISOString().slice(0, 10)}.db`
+      return { blob, filename }
+    },
+  },
 }
 
 export function useShepherdWS(enabled: boolean, onEvent: (ev: WSEvent) => void) {
@@ -684,7 +483,7 @@ export function useShepherdWS(enabled: boolean, onEvent: (ev: WSEvent) => void) 
       ws.onerror = () => ws?.close()
       ws.onmessage = (e) => {
         try {
-          cbRef.current(JSON.parse(e.data))
+          cbRef.current(JSON.parse(e.data) as WSEvent)
         } catch {
           // ignore non-json
         }

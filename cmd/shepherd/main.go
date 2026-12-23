@@ -35,6 +35,8 @@ func main() {
 		err = cmdProposals(args)
 	case "flags":
 		err = cmdFlags(args)
+	case "openapi":
+		err = cmdOpenAPI(args)
 	case "status":
 		err = cmdStatus(args)
 	case "version":
@@ -62,6 +64,7 @@ Usage:
   shepherd backup -o FILE     Download an online SQLite backup of config.db from a running server
   shepherd proposals <cmd>    List, approve, or reject agent proposals (list|approve|reject)
   shepherd flags <cmd>        List, create, or resolve data quality flags (list|create|resolve)
+  shepherd openapi [flags]    Print the OpenAPI 3.1 specification (JSON or YAML)
   shepherd status [flags]     Query health and revision status of a running server
   shepherd version            Print version`)
 }

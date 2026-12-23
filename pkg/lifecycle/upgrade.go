@@ -266,7 +266,7 @@ func (m *UpgradeManager) Done() <-chan struct{} {
 }
 
 // Status satisfies api.UpgradeProvider.
-func (m *UpgradeManager) Status() any {
+func (m *UpgradeManager) Status() UpgradeStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	listeners := make([]string, 0, len(m.listeners))

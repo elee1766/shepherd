@@ -255,7 +255,7 @@ func (s *Service) Stop() {
 
 // --- api.MonitorProvider implementation ---
 
-func (s *Service) Overview() any {
+func (s *Service) Overview() OverviewSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ov := s.overview
@@ -274,7 +274,7 @@ func (s *Service) Overview() any {
 	return ov
 }
 
-func (s *Service) DeviceStats() any {
+func (s *Service) DeviceStats() []DeviceTrafficStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]DeviceTrafficStats, len(s.deviceStats))
@@ -286,7 +286,7 @@ func (s *Service) DeviceStats() any {
 	return out
 }
 
-func (s *Service) DeviceFlows(deviceID string) any {
+func (s *Service) DeviceFlows(deviceID string) []FlowRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	flows := s.deviceFlows[deviceID]
@@ -298,13 +298,13 @@ func (s *Service) DeviceFlows(deviceID string) any {
 	return out
 }
 
-func (s *Service) WANHealth() any {
+func (s *Service) WANHealth() WANHealthSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.wanHealth
 }
 
-func (s *Service) HostHealth() any {
+func (s *Service) HostHealth() HostHealthSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := s.hostHealth

@@ -9,7 +9,7 @@ import {
   Search,
   Sliders,
 } from 'lucide-react'
-import { AlertRecord, AlertsConfig, AuditEntry, apiFetch, timeAgo } from '../api'
+import { AlertRecord, AlertsConfig, AuditEntry, api, getErrorMessage, timeAgo } from '../api'
 
 interface AlertsViewProps {
   refreshTick: number
@@ -42,16 +42,16 @@ export function AlertsView({ refreshTick, onAlertsChanged }: AlertsViewProps) {
   const loadAll = useCallback(async () => {
     try {
       const [alRes, cfgRes, audRes] = await Promise.all([
-        apiFetch<AlertRecord[]>(`/api/v1/alerts?limit=150&unacked=${onlyUnacked ? 'true' : 'false'}`),
-        apiFetch<AlertsConfig>('/api/v1/alerts/config'),
-        apiFetch<AuditEntry[]>('/api/v1/audit?limit=150'),
+        api.alerts.list({ limit: 150, unacked: onlyUnacked }),
+        api.alerts.getConfig(),
+        api.audit.list({ limit: 150 }),
       ])
       setAlerts(Array.isArray(alRes) ? alRes : [])
       setConfig(cfgRes || null)
       setAudit(Array.isArray(audRes) ? audRes : [])
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load alerts & audit log')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load alerts & audit log'))
     } finally {
       setLoading(false)
     }
@@ -80,11 +80,11 @@ export function AlertsView({ refreshTick, onAlertsChanged }: AlertsViewProps) {
   const ackAlert = async (id: string) => {
     setAckingId(id)
     try {
-      await apiFetch(`/api/v1/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST' })
+      await api.alerts.ack(id)
       await loadAll()
       onAlertsChanged?.()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to acknowledge alert')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to acknowledge alert'))
     } finally {
       setAckingId(null)
     }
@@ -96,19 +96,16 @@ export function AlertsView({ refreshTick, onAlertsChanged }: AlertsViewProps) {
     setSavingConfig(true)
     setError(null)
     try {
-      await apiFetch('/api/v1/alerts/config', {
-        method: 'PUT',
-        body: JSON.stringify({
-          ...config,
-          dhcp_pool_warn_pct: Number(config.dhcp_pool_warn_pct) || 80,
-          wan_latency_warn_ms: Number(config.wan_latency_warn_ms) || 150,
-          cooldown_sec: Number(config.cooldown_sec) || 300,
-          db_quota_warn_mb: Number(config.db_quota_warn_mb) || 1024,
-        }),
+      await api.alerts.updateConfig({
+        ...config,
+        dhcp_pool_warn_pct: Number(config.dhcp_pool_warn_pct) || 80,
+        wan_latency_warn_ms: Number(config.wan_latency_warn_ms) || 150,
+        cooldown_sec: Number(config.cooldown_sec) || 300,
+        db_quota_warn_mb: Number(config.db_quota_warn_mb) || 1024,
       })
       showToast('Alert rules and thresholds saved')
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save alert rules')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save alert rules'))
     } finally {
       setSavingConfig(false)
     }

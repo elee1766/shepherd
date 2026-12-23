@@ -1,0 +1,7715 @@
+{
+  "components": {
+    "schemas": {
+      "APIToken": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "scope",
+          "created_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AcknowledgedResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledged": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "acknowledged"
+        ],
+        "type": "object"
+      },
+      "AlertRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledged_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "entity_key": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "rule",
+          "severity",
+          "title",
+          "message",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AlertsConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "cooldown_sec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "db_quota_warn_mb": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dhcp_pool_warn_pct": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "notify_dns_upstream_down": {
+            "type": "boolean"
+          },
+          "notify_prefix_change": {
+            "type": "boolean"
+          },
+          "notify_unknown_device": {
+            "type": "boolean"
+          },
+          "notify_wan_down": {
+            "type": "boolean"
+          },
+          "notify_wan_ip_change": {
+            "type": "boolean"
+          },
+          "notify_watched_offline": {
+            "type": "boolean"
+          },
+          "wan_latency_warn_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "notify_unknown_device",
+          "notify_watched_offline",
+          "notify_dns_upstream_down",
+          "notify_wan_down",
+          "notify_wan_ip_change",
+          "notify_prefix_change",
+          "dhcp_pool_warn_pct",
+          "wan_latency_warn_ms",
+          "cooldown_sec",
+          "db_quota_warn_mb"
+        ],
+        "type": "object"
+      },
+      "ApplyStateResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "diff": {
+            "$ref": "#/components/schemas/StateDiff"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/ConfigRevision"
+          },
+          "revision_id": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "changed",
+          "diff",
+          "revision_id"
+        ],
+        "type": "object"
+      },
+      "AuditEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "actor",
+          "action",
+          "target"
+        ],
+        "type": "object"
+      },
+      "AuthStatusResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "authenticated": {
+            "type": "boolean"
+          },
+          "needs_setup": {
+            "type": "boolean"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/Principal"
+          }
+        },
+        "required": [
+          "needs_setup",
+          "authenticated"
+        ],
+        "type": "object"
+      },
+      "AuthUserResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "user": {
+            "$ref": "#/components/schemas/User"
+          }
+        },
+        "required": [
+          "user"
+        ],
+        "type": "object"
+      },
+      "Blocklist": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "refresh_interval_hours": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "url",
+          "enabled",
+          "refresh_interval_hours"
+        ],
+        "type": "object"
+      },
+      "BlocklistInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "last_updated": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "refresh_interval_hours": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rule_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule_count",
+          "id",
+          "name",
+          "url",
+          "enabled",
+          "refresh_interval_hours"
+        ],
+        "type": "object"
+      },
+      "ChangeEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "action",
+          "id"
+        ],
+        "type": "object"
+      },
+      "ClearedResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "cleared": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cleared"
+        ],
+        "type": "object"
+      },
+      "CompactResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "after_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "before_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reclaimed_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "before_bytes",
+          "after_bytes",
+          "reclaimed_bytes"
+        ],
+        "type": "object"
+      },
+      "ConfigRevision": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "diff_summary": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "state_json": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "actor",
+          "summary",
+          "diff_summary"
+        ],
+        "type": "object"
+      },
+      "CreateFlagRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "description": "Optional specific field name",
+            "type": "string"
+          },
+          "id": {
+            "description": "Optional flag ID; generated if omitted",
+            "type": "string"
+          },
+          "note": {
+            "description": "Explanation of what appears outdated or incorrect",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Flag reason (outdated, possibly_incorrect, stale, duplicate, missing_metadata)",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Identifier of the flagged entity",
+            "type": "string"
+          },
+          "target_kind": {
+            "description": "Entity kind (device, network, dns_record, group, infra_node, device_link, dns_config)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_kind",
+          "target_id"
+        ],
+        "type": "object"
+      },
+      "CreateTokenRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_in_days": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CreateTokenResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "meta": {
+            "$ref": "#/components/schemas/APIToken"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "meta"
+        ],
+        "type": "object"
+      },
+      "CreateUserRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
+      "DHCPOption": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "value"
+        ],
+        "type": "object"
+      },
+      "DNSConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "blocked_ttl": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "blocking_enabled": {
+            "type": "boolean"
+          },
+          "blocking_mode": {
+            "type": "string"
+          },
+          "blocklists": {
+            "items": {
+              "$ref": "#/components/schemas/Blocklist"
+            },
+            "type": "array"
+          },
+          "bootstrap_dns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cache_max_ttl": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cache_min_ttl": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cache_optimistic": {
+            "type": "boolean"
+          },
+          "cache_size": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "custom_records": {
+            "items": {
+              "$ref": "#/components/schemas/DNSRecord"
+            },
+            "type": "array"
+          },
+          "doh_enabled": {
+            "type": "boolean"
+          },
+          "doh_path": {
+            "type": "string"
+          },
+          "dot_enabled": {
+            "type": "boolean"
+          },
+          "dot_port": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fallback_upstreams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "listen_addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "port": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "query_log_enabled": {
+            "type": "boolean"
+          },
+          "query_log_ignored": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rate_limit_per_sec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refuse_any": {
+            "type": "boolean"
+          },
+          "tls": {
+            "$ref": "#/components/schemas/TLSConfig"
+          },
+          "upstream_mode": {
+            "type": "string"
+          },
+          "upstream_timeout_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "upstreams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "user_rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled",
+          "listen_addresses",
+          "port",
+          "doh_enabled",
+          "doh_path",
+          "dot_enabled",
+          "dot_port",
+          "tls",
+          "upstream_mode",
+          "upstreams",
+          "fallback_upstreams",
+          "bootstrap_dns",
+          "upstream_timeout_ms",
+          "cache_size",
+          "cache_min_ttl",
+          "cache_max_ttl",
+          "cache_optimistic",
+          "rate_limit_per_sec",
+          "refuse_any",
+          "blocking_enabled",
+          "blocking_mode",
+          "blocked_ttl",
+          "blocklists",
+          "user_rules",
+          "custom_records",
+          "query_log_enabled",
+          "query_log_ignored"
+        ],
+        "type": "object"
+      },
+      "DNSPause": {
+        "additionalProperties": false,
+        "properties": {
+          "created_by": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "until": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "until"
+        ],
+        "type": "object"
+      },
+      "DNSQueryEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "client_ip": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "qtype": {
+            "type": "string"
+          },
+          "rcode": {
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "upstream": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "timestamp",
+          "client_ip",
+          "domain",
+          "qtype",
+          "protocol",
+          "action",
+          "rcode",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "DNSRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "ttl": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "domain",
+          "type",
+          "value",
+          "ttl",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "DNSSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "avg_latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "blocked_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "blocked_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cached_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "local_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "qps": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstreams": {
+            "items": {
+              "$ref": "#/components/schemas/DNSUpstreamSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "total_queries",
+          "blocked_queries",
+          "cached_queries",
+          "local_queries",
+          "error_queries",
+          "blocked_pct",
+          "avg_latency_ms",
+          "qps"
+        ],
+        "type": "object"
+      },
+      "DNSUpstreamSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "avg_latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "protocol",
+          "healthy",
+          "avg_latency_ms"
+        ],
+        "type": "object"
+      },
+      "DataFlag": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "linked_proposal_id": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reported_by": {
+            "type": "string"
+          },
+          "resolution_note": {
+            "type": "string"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "resolved_by": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "target_kind": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "target_kind",
+          "target_id",
+          "reason",
+          "note",
+          "reported_by",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "DeletedResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DesiredState": {
+        "additionalProperties": false,
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/AlertsConfig"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/Device"
+            },
+            "type": "array"
+          },
+          "dns": {
+            "$ref": "#/components/schemas/DNSConfig"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/DeviceGroup"
+            },
+            "type": "array"
+          },
+          "networks": {
+            "items": {
+              "$ref": "#/components/schemas/Network"
+            },
+            "type": "array"
+          },
+          "reconcile": {
+            "$ref": "#/components/schemas/ReconcileConfig"
+          },
+          "system": {
+            "$ref": "#/components/schemas/SystemConfig"
+          },
+          "topology": {
+            "$ref": "#/components/schemas/TopologyConfig"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "system",
+          "networks",
+          "groups",
+          "devices",
+          "dns",
+          "topology",
+          "alerts",
+          "reconcile"
+        ],
+        "type": "object"
+      },
+      "Device": {
+        "additionalProperties": false,
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "device_type": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "dns_policy": {
+            "$ref": "#/components/schemas/DeviceDNSPolicy"
+          },
+          "groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "macs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "notes": {
+            "type": "string"
+          },
+          "reservations": {
+            "items": {
+              "$ref": "#/components/schemas/Reservation"
+            },
+            "type": "array"
+          },
+          "watch_offline": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "hostname",
+          "macs",
+          "reservations",
+          "aliases",
+          "groups",
+          "dns_policy"
+        ],
+        "type": "object"
+      },
+      "DeviceDNSPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "blocking_mode": {
+            "type": "string"
+          },
+          "custom_rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "custom_rules"
+        ],
+        "type": "object"
+      },
+      "DeviceDNSStats": {
+        "additionalProperties": false,
+        "properties": {
+          "blocked_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "blocked_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "client_ip": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "last_query_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "total_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device_id",
+          "client_ip",
+          "hostname",
+          "total_queries",
+          "blocked_queries",
+          "blocked_pct"
+        ],
+        "type": "object"
+      },
+      "DeviceGroup": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "dns_profile": {
+            "$ref": "#/components/schemas/GroupDNSProfile"
+          },
+          "firewall_zone": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "dns_profile"
+        ],
+        "type": "object"
+      },
+      "DeviceTrafficStats": {
+        "additionalProperties": false,
+        "properties": {
+          "active_flows": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "ipv4": {
+            "type": "string"
+          },
+          "ipv6": {
+            "type": "string"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_rx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_tx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_bps": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "device_id",
+          "hostname",
+          "groups",
+          "online",
+          "rx_bps",
+          "tx_bps",
+          "total_rx_bytes",
+          "total_tx_bytes",
+          "active_flows"
+        ],
+        "type": "object"
+      },
+      "DiscoveredDevice": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "first_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "interface": {
+            "type": "string"
+          },
+          "last_ipv4": {
+            "type": "string"
+          },
+          "last_ipv6": {
+            "type": "string"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "network_id": {
+            "type": "string"
+          },
+          "observed_hostname": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "vendor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mac",
+          "first_seen",
+          "last_seen",
+          "online"
+        ],
+        "type": "object"
+      },
+      "ErrorDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "location": {
+            "description": "Where the error occurred, e.g. 'body.items[3].tags' or 'path.thing-id'",
+            "type": "string"
+          },
+          "message": {
+            "description": "Error message text",
+            "type": "string"
+          },
+          "value": {
+            "description": "The value at the given location"
+          }
+        },
+        "type": "object"
+      },
+      "ErrorModel": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "description": "A human-readable explanation specific to this occurrence of the problem.",
+            "examples": [
+              "Property foo is required but is missing."
+            ],
+            "type": "string"
+          },
+          "errors": {
+            "description": "Optional list of individual error details",
+            "items": {
+              "$ref": "#/components/schemas/ErrorDetail"
+            },
+            "type": "array"
+          },
+          "instance": {
+            "description": "A URI reference that identifies the specific occurrence of the problem.",
+            "examples": [
+              "https://example.com/error-log/abc123"
+            ],
+            "format": "uri",
+            "type": "string"
+          },
+          "status": {
+            "description": "HTTP status code",
+            "examples": [
+              400
+            ],
+            "format": "int64",
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short, human-readable summary of the problem type. This value should not change between occurrences of the error.",
+            "examples": [
+              "Bad Request"
+            ],
+            "type": "string"
+          },
+          "type": {
+            "default": "about:blank",
+            "description": "A URI reference to human-readable documentation for the error.",
+            "examples": [
+              "https://example.com/errors/example"
+            ],
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "FlowRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "dst_domain": {
+            "type": "string"
+          },
+          "dst_ip": {
+            "type": "string"
+          },
+          "dst_port": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proto": {
+            "type": "string"
+          },
+          "rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "rx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_packets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "src_ip": {
+            "type": "string"
+          },
+          "src_port": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "tx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_packets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proto",
+          "src_ip",
+          "src_port",
+          "dst_ip",
+          "dst_port",
+          "rx_bytes",
+          "tx_bytes",
+          "rx_packets",
+          "tx_packets",
+          "rx_bps",
+          "tx_bps"
+        ],
+        "type": "object"
+      },
+      "Graph": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/GraphEdge"
+            },
+            "type": "array"
+          },
+          "generated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/GraphNode"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generated_at",
+          "nodes",
+          "edges",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "GraphEdge": {
+        "additionalProperties": false,
+        "properties": {
+          "band": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "port": {
+            "type": "string"
+          },
+          "remote_port": {
+            "type": "string"
+          },
+          "rssi": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "source": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "speed_mbps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ssid": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "tx_bps": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "target",
+          "kind",
+          "rx_bps",
+          "tx_bps",
+          "source_type"
+        ],
+        "type": "object"
+      },
+      "GraphNode": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "ip": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "port_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "tx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "vendor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "online",
+          "rx_bps",
+          "tx_bps"
+        ],
+        "type": "object"
+      },
+      "GroupDNSProfile": {
+        "additionalProperties": false,
+        "properties": {
+          "blocking_enabled": {
+            "type": "boolean"
+          },
+          "upstream_override": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blocking_enabled"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "time": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "revision_id",
+          "time"
+        ],
+        "type": "object"
+      },
+      "HostHealthSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "conntrack_accounting_enabled": {
+            "type": "boolean"
+          },
+          "cpu_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "disk_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "disk_total_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_used_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "interfaces": {
+            "items": {
+              "$ref": "#/components/schemas/InterfaceStats"
+            },
+            "type": "array"
+          },
+          "load1": {
+            "format": "double",
+            "type": "number"
+          },
+          "load15": {
+            "format": "double",
+            "type": "number"
+          },
+          "load5": {
+            "format": "double",
+            "type": "number"
+          },
+          "mem_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "mem_total_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mem_used_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sampled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "uptime_sec": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cpu_pct",
+          "mem_used_bytes",
+          "mem_total_bytes",
+          "mem_pct",
+          "disk_used_bytes",
+          "disk_total_bytes",
+          "disk_pct",
+          "load1",
+          "load5",
+          "load15",
+          "uptime_sec",
+          "interfaces",
+          "sampled_at"
+        ],
+        "type": "object"
+      },
+      "IPv4Pool": {
+        "additionalProperties": false,
+        "properties": {
+          "client_class": {
+            "type": "string"
+          },
+          "end": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "start",
+          "end",
+          "client_class"
+        ],
+        "type": "object"
+      },
+      "InfraNode": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "management_ip": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "string"
+          },
+          "parent_node_id": {
+            "type": "string"
+          },
+          "port_labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "snmp_community": {
+            "type": "string"
+          },
+          "snmp_enabled": {
+            "type": "boolean"
+          },
+          "snmp_port": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "snmp_version": {
+            "type": "string"
+          },
+          "snmpv3_auth_pass": {
+            "type": "string"
+          },
+          "snmpv3_auth_proto": {
+            "type": "string"
+          },
+          "snmpv3_priv_pass": {
+            "type": "string"
+          },
+          "snmpv3_priv_proto": {
+            "type": "string"
+          },
+          "snmpv3_user": {
+            "type": "string"
+          },
+          "uplink_port": {
+            "type": "string"
+          },
+          "vendor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "vendor",
+          "port_labels"
+        ],
+        "type": "object"
+      },
+      "InterfaceStats": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "oper_state": {
+            "type": "string"
+          },
+          "rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "rx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_packets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "speed_mbps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "tx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_packets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "oper_state",
+          "speed_mbps",
+          "rx_bytes",
+          "tx_bytes",
+          "rx_packets",
+          "tx_packets",
+          "rx_bps",
+          "tx_bps"
+        ],
+        "type": "object"
+      },
+      "InterfaceStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "active_prefix": {
+            "type": "string"
+          },
+          "advertisements_sent": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "autonomous_flag": {
+            "type": "boolean"
+          },
+          "deprecated_prefix": {
+            "type": "string"
+          },
+          "interface": {
+            "type": "string"
+          },
+          "last_advertised_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "managed_flag": {
+            "type": "boolean"
+          },
+          "mtu": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "network_id": {
+            "type": "string"
+          },
+          "other_config_flag": {
+            "type": "boolean"
+          },
+          "rdnss": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "network_id",
+          "interface",
+          "managed_flag",
+          "other_config_flag",
+          "autonomous_flag",
+          "mtu",
+          "advertisements_sent"
+        ],
+        "type": "object"
+      },
+      "Lease": {
+        "additionalProperties": false,
+        "properties": {
+          "acquired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "duid": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "family": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "ip": {
+            "type": "string"
+          },
+          "is_static": {
+            "type": "boolean"
+          },
+          "mac": {
+            "type": "string"
+          },
+          "network_id": {
+            "type": "string"
+          },
+          "pool_name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "family",
+          "network_id",
+          "ip",
+          "mac",
+          "is_static",
+          "acquired_at",
+          "expires_at",
+          "state"
+        ],
+        "type": "object"
+      },
+      "LoginRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
+      "ManualDeviceLink": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_type": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "infra_node_id": {
+            "type": "string"
+          },
+          "port": {
+            "type": "string"
+          },
+          "ssid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "infra_node_id"
+        ],
+        "type": "object"
+      },
+      "MetricPoint": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "series": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "value": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "timestamp",
+          "series",
+          "label",
+          "value"
+        ],
+        "type": "object"
+      },
+      "Network": {
+        "additionalProperties": false,
+        "properties": {
+          "authoritative": {
+            "type": "boolean"
+          },
+          "dhcpv4_dns_servers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dhcpv4_enabled": {
+            "type": "boolean"
+          },
+          "dhcpv4_options": {
+            "items": {
+              "$ref": "#/components/schemas/DHCPOption"
+            },
+            "type": "array"
+          },
+          "dhcpv4_pools": {
+            "items": {
+              "$ref": "#/components/schemas/IPv4Pool"
+            },
+            "type": "array"
+          },
+          "dhcpv6_dns_server": {
+            "type": "string"
+          },
+          "dhcpv6_enabled": {
+            "type": "boolean"
+          },
+          "dhcpv6_pool_end": {
+            "type": "string"
+          },
+          "dhcpv6_pool_start": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "interface": {
+            "type": "string"
+          },
+          "ipv4_cidr": {
+            "type": "string"
+          },
+          "ipv4_gateway": {
+            "type": "string"
+          },
+          "ipv6_mode": {
+            "type": "string"
+          },
+          "ipv6_prefix": {
+            "type": "string"
+          },
+          "lease_duration_sec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_lease_duration_sec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ra_advertise_dns": {
+            "type": "boolean"
+          },
+          "ra_autonomous_flag": {
+            "type": "boolean"
+          },
+          "ra_enabled": {
+            "type": "boolean"
+          },
+          "ra_managed_flag": {
+            "type": "boolean"
+          },
+          "ra_max_interval_sec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ra_mtu": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ra_other_config_flag": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "interface",
+          "enabled",
+          "ipv4_cidr",
+          "ipv4_gateway",
+          "dhcpv4_enabled",
+          "lease_duration_sec",
+          "max_lease_duration_sec",
+          "authoritative",
+          "dhcpv4_pools",
+          "dhcpv4_options",
+          "ipv6_mode",
+          "dhcpv6_enabled",
+          "ra_enabled",
+          "ra_managed_flag",
+          "ra_other_config_flag",
+          "ra_autonomous_flag",
+          "ra_mtu",
+          "ra_max_interval_sec",
+          "ra_advertise_dns"
+        ],
+        "type": "object"
+      },
+      "OKResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "OverviewSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "active_clients": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "active_flows": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "conntrack_accounting_enabled": {
+            "type": "boolean"
+          },
+          "db_size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dns": {
+            "$ref": "#/components/schemas/DNSSummary"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HostHealthSnapshot"
+          },
+          "total_devices": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_tx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "wan": {
+            "$ref": "#/components/schemas/WANHealthSnapshot"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "wan",
+          "total_rx_bps",
+          "total_tx_bps",
+          "active_clients",
+          "total_devices",
+          "active_flows",
+          "dns",
+          "host",
+          "db_size_bytes",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "PlanStateResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "diff": {
+            "$ref": "#/components/schemas/StateDiff"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid"
+        ],
+        "type": "object"
+      },
+      "PoolUtilization": {
+        "additionalProperties": false,
+        "properties": {
+          "client_class": {
+            "type": "string"
+          },
+          "end": {
+            "type": "string"
+          },
+          "network_id": {
+            "type": "string"
+          },
+          "network_name": {
+            "type": "string"
+          },
+          "percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "pool_name": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "used": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "network_id",
+          "network_name",
+          "pool_name",
+          "client_class",
+          "start",
+          "end",
+          "total",
+          "used",
+          "percent"
+        ],
+        "type": "object"
+      },
+      "Principal": {
+        "additionalProperties": false,
+        "properties": {
+          "method": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "role",
+          "method"
+        ],
+        "type": "object"
+      },
+      "Proposal": {
+        "additionalProperties": false,
+        "properties": {
+          "applied_revision_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "conflicts_with": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "diff_summary": {
+            "type": "string"
+          },
+          "flag_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "payload": {},
+          "proposed_by": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "reconciled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "review_note": {
+            "type": "string"
+          },
+          "reviewed_by": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "target_key": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "validation_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "target_key",
+          "payload",
+          "summary",
+          "confidence",
+          "proposed_by",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "RankedCount": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "count"
+        ],
+        "type": "object"
+      },
+      "ReconcileConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "default_action": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "interval_sec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind_policies": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "min_auto_apply_confidence": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "enabled",
+          "interval_sec",
+          "default_action",
+          "min_auto_apply_confidence",
+          "kind_policies"
+        ],
+        "type": "object"
+      },
+      "ReconcileSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "applied": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "checked": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "conflicted": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "invalid": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ran_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "superseded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "validated": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "checked",
+          "validated",
+          "applied",
+          "superseded",
+          "conflicted",
+          "invalid",
+          "ran_at"
+        ],
+        "type": "object"
+      },
+      "Reservation": {
+        "additionalProperties": false,
+        "properties": {
+          "ipv4": {
+            "type": "string"
+          },
+          "ipv6_interface_id": {
+            "type": "string"
+          },
+          "network_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "network_id"
+        ],
+        "type": "object"
+      },
+      "ResolveFlagRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "description": "Optional resolution note",
+            "type": "string"
+          },
+          "status": {
+            "description": "Target status: resolved, dismissed, open, or in_review (default resolved)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ReviewNoteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "description": "Optional reviewer note",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RevisionDetailResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "$ref": "#/components/schemas/ConfigRevision"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DesiredState"
+          }
+        },
+        "required": [
+          "revision",
+          "state"
+        ],
+        "type": "object"
+      },
+      "RevisionDiffResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "diff": {
+            "$ref": "#/components/schemas/StateDiff"
+          },
+          "from_revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "from_yaml": {
+            "type": "string"
+          },
+          "to_revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "to_yaml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from_revision",
+          "to_revision",
+          "diff",
+          "from_yaml",
+          "to_yaml"
+        ],
+        "type": "object"
+      },
+      "RevokedResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revoked": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "RollbackResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "diff": {
+            "$ref": "#/components/schemas/StateDiff"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/ConfigRevision"
+          }
+        },
+        "required": [
+          "revision",
+          "diff"
+        ],
+        "type": "object"
+      },
+      "SetDNSPauseRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_seconds": {
+            "description": "Pause duration in seconds (1 to 86400)",
+            "format": "int64",
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Optional reason for pausing blocking",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Pause scope: global, device:\u003cid\u003e, or group:\u003cname\u003e",
+            "type": "string"
+          }
+        },
+        "required": [
+          "duration_seconds"
+        ],
+        "type": "object"
+      },
+      "StateDiff": {
+        "additionalProperties": false,
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/ChangeEntry"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "summary",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "StateResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DesiredState"
+          }
+        },
+        "required": [
+          "revision_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "StatsSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "avg_latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "blocked_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "blocked_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cached_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "filter_rules": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "local_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tls": {
+            "$ref": "#/components/schemas/TLSStatus"
+          },
+          "top_blocked": {
+            "items": {
+              "$ref": "#/components/schemas/RankedCount"
+            },
+            "type": "array"
+          },
+          "top_clients": {
+            "items": {
+              "$ref": "#/components/schemas/RankedCount"
+            },
+            "type": "array"
+          },
+          "top_domains": {
+            "items": {
+              "$ref": "#/components/schemas/RankedCount"
+            },
+            "type": "array"
+          },
+          "total_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstreams": {
+            "items": {
+              "$ref": "#/components/schemas/UpstreamHealth"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "total_queries",
+          "blocked_queries",
+          "cached_queries",
+          "local_queries",
+          "error_queries",
+          "blocked_pct",
+          "avg_latency_ms",
+          "filter_rules",
+          "upstreams",
+          "tls",
+          "top_domains",
+          "top_blocked",
+          "top_clients"
+        ],
+        "type": "object"
+      },
+      "SubmitProposalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "confidence": {
+            "description": "Agent confidence score between 0.0 and 1.0",
+            "format": "double",
+            "type": "number"
+          },
+          "flag_id": {
+            "description": "Optional data quality flag ID addressed by this proposal",
+            "type": "string"
+          },
+          "id": {
+            "description": "Optional proposal ID; generated if omitted",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Mutation kind (upsert_device, delete_device, upsert_dns_record, delete_dns_record, add_user_rule, remove_user_rule, upsert_group, delete_group, upsert_network, delete_network, upsert_infra_node, delete_infra_node, upsert_device_link, delete_device_link)",
+            "type": "string"
+          },
+          "payload": {
+            "description": "JSON payload matching the proposal kind"
+          },
+          "rationale": {
+            "description": "Explanation or evidence supporting the suggestion",
+            "type": "string"
+          },
+          "summary": {
+            "description": "Short human-readable summary of the suggested edit",
+            "type": "string"
+          },
+          "target_key": {
+            "description": "Optional target entity key for cross-proposal conflict detection",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "SystemConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "hostname": {
+            "type": "string"
+          },
+          "local_domain": {
+            "type": "string"
+          },
+          "metrics_prometheus_enabled": {
+            "type": "boolean"
+          },
+          "offline_grace_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "query_log_max_rows": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "query_log_retention_days": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "serve_bare_hostnames": {
+            "type": "boolean"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "wan_interface": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hostname",
+          "local_domain",
+          "serve_bare_hostnames",
+          "wan_interface",
+          "timezone",
+          "query_log_retention_days",
+          "query_log_max_rows",
+          "metrics_prometheus_enabled",
+          "offline_grace_seconds"
+        ],
+        "type": "object"
+      },
+      "TLSConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "acme_challenge": {
+            "type": "string"
+          },
+          "acme_directory_url": {
+            "type": "string"
+          },
+          "acme_dns_provider": {
+            "type": "string"
+          },
+          "acme_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "acme_email": {
+            "type": "string"
+          },
+          "cert_file": {
+            "type": "string"
+          },
+          "key_file": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "server_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "acme_domains"
+        ],
+        "type": "object"
+      },
+      "TLSStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "last_error": {
+            "type": "string"
+          },
+          "loaded_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "not_after": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "source"
+        ],
+        "type": "object"
+      },
+      "TestDomainRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "client_ip": {
+            "description": "Optional client IP for per-client policy simulation",
+            "type": "string"
+          },
+          "domain": {
+            "description": "Domain name to test",
+            "type": "string"
+          },
+          "qtype": {
+            "description": "DNS query type (default A)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain"
+        ],
+        "type": "object"
+      },
+      "TestResult": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "answers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "client_ip": {
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "qtype": {
+            "type": "string"
+          },
+          "rcode": {
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "upstream": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "qtype",
+          "client_ip",
+          "action",
+          "rcode",
+          "answers",
+          "latency_ms"
+        ],
+        "type": "object"
+      },
+      "TopologyConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "device_links": {
+            "items": {
+              "$ref": "#/components/schemas/ManualDeviceLink"
+            },
+            "type": "array"
+          },
+          "infra_nodes": {
+            "items": {
+              "$ref": "#/components/schemas/InfraNode"
+            },
+            "type": "array"
+          },
+          "lldp_enabled": {
+            "type": "boolean"
+          },
+          "poll_interval_sec": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lldp_enabled",
+          "poll_interval_sec",
+          "infra_nodes",
+          "device_links"
+        ],
+        "type": "object"
+      },
+      "TriggerUpgradeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "binary_path": {
+            "description": "Optional path to replacement shepherd binary",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "UpgradeStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "child_pid": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "inherited": {
+            "type": "boolean"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "listeners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent_pid": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "pid": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "supported": {
+            "type": "boolean"
+          },
+          "upgraded_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "pid",
+          "supported",
+          "state",
+          "inherited",
+          "listeners"
+        ],
+        "type": "object"
+      },
+      "UpgradeTriggeredResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "UpstreamHealth": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "avg_latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "errors": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "last_checked": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "successes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address",
+          "protocol",
+          "healthy",
+          "avg_latency_ms",
+          "successes",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "User": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "role",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ValidationError": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ],
+        "type": "object"
+      },
+      "WANHealthSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "interface": {
+            "type": "string"
+          },
+          "ip_changed": {
+            "type": "boolean"
+          },
+          "ipv4": {
+            "type": "string"
+          },
+          "ipv6": {
+            "type": "string"
+          },
+          "jitter_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "last_checked": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "packet_loss_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "prev_ipv4": {
+            "type": "string"
+          },
+          "prev_ipv6": {
+            "type": "string"
+          },
+          "up": {
+            "type": "boolean"
+          },
+          "uptime_pct": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "up",
+          "interface",
+          "latency_ms",
+          "jitter_ms",
+          "packet_loss_pct",
+          "uptime_pct",
+          "last_checked"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "shep_...",
+        "description": "API token (scopes: admin, propose, readonly, metrics).",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "cookieAuth": {
+        "description": "Session cookie set by POST /api/v1/auth/login or POST /api/v1/auth/setup.",
+        "in": "cookie",
+        "name": "shepherd_session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Unified router control plane API (DHCPv4/v6, RA, DNS, monitoring, topology, alerts, declarative state, and agent proposal reconciliation).",
+    "title": "Shepherd API",
+    "version": "dev"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/alerts": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listAlerts",
+        "parameters": [
+          {
+            "description": "Maximum alerts to return",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum alerts to return",
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only return unacknowledged alerts when true",
+            "explode": false,
+            "in": "query",
+            "name": "unacked",
+            "schema": {
+              "description": "Only return unacknowledged alerts when true",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AlertRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List alert history",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/api/v1/alerts/config": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getAlertsConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertsConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get alert thresholds and notification rules",
+        "tags": [
+          "Alerts"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateAlertsConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertsConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertsConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update alert thresholds and notification rules",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/api/v1/alerts/{id}/ack": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "ackAlert",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcknowledgedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Acknowledge an alert",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listAudit",
+        "parameters": [
+          {
+            "description": "Maximum audit entries to return",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum audit entries to return",
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AuditEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List administrative audit log entries",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthUserResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Authenticate with username and password and set session cookie",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "parameters": [
+          {
+            "in": "cookie",
+            "name": "shepherd_session",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OKResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Clear the active session cookie and revoke the server session",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getAuthMe",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Principal"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Return the authenticated principal",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/setup": {
+      "post": {
+        "operationId": "setupAdmin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthUserResponse"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Bootstrap the initial administrator account",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/status": {
+      "get": {
+        "operationId": "getAuthStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthStatusResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Get bootstrap and current session authentication status",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/tokens": {
+      "get": {
+        "description": "Required scope: admin.",
+        "operationId": "listTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/APIToken"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List API bearer tokens",
+        "tags": [
+          "Auth"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin. Token scopes: admin, propose, readonly, metrics.",
+        "operationId": "createToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTokenResponse"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create a scoped API bearer token",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/tokens/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Revoke an API bearer token",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/users": {
+      "get": {
+        "description": "Required scope: admin.",
+        "operationId": "listUsers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/User"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List local user accounts",
+        "tags": [
+          "Auth"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createUser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create a local user account",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/auth/users/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete a local user account",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/v1/devices": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Device"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List known devices in the registry",
+        "tags": [
+          "Devices"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createDevice",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Device"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a known device",
+        "tags": [
+          "Devices"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete a known device by ID",
+        "tags": [
+          "Devices"
+        ]
+      },
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get a known device by ID or hostname",
+        "tags": [
+          "Devices"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateDevice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Device"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update a known device by ID",
+        "tags": [
+          "Devices"
+        ]
+      }
+    },
+    "/api/v1/dhcp/pools": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getDHCPPools",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PoolUtilization"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get live DHCPv4 pool utilization statistics",
+        "tags": [
+          "DHCP"
+        ]
+      }
+    },
+    "/api/v1/discovered": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listDiscovered",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DiscoveredDevice"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List passively discovered devices observed on the network",
+        "tags": [
+          "Devices"
+        ]
+      }
+    },
+    "/api/v1/discovered/{mac}/promote": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "promoteDiscovered",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "mac",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Device"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Promote a discovered MAC address into a known device",
+        "tags": [
+          "Devices"
+        ]
+      }
+    },
+    "/api/v1/dns/blocklists": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listBlocklists",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BlocklistInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List configured DNS blocklists and live rule counts",
+        "tags": [
+          "DNS"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createBlocklist",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Blocklist"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Blocklist"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a DNS blocklist subscription",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/blocklists/refresh": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "refreshBlocklists",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BlocklistInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Fetch and recompile all enabled DNS blocklists immediately",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/blocklists/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteBlocklist",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete a DNS blocklist subscription by ID",
+        "tags": [
+          "DNS"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateBlocklist",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Blocklist"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Blocklist"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update a DNS blocklist subscription by ID",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/config": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getDNSConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DNSConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get DNS resolver, TLS, and blocking configuration",
+        "tags": [
+          "DNS"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateDNSConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DNSConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DNSConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update DNS resolver, TLS, and blocking configuration",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/devices": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getDNSDeviceStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceDNSStats"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get per-device DNS query and block rate statistics",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/pauses": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listDNSPauses",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DNSPause"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List active temporary DNS blocking pauses",
+        "tags": [
+          "DNS"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "setDNSPause",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDNSPauseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DNSPause"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Temporarily pause DNS blocking globally or for a device/group",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/pauses/{scope}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "clearDNSPause",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Resume DNS blocking for a paused scope immediately",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/queries": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "queryDNSLog",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "client_ip",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "device_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "domain",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "action",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DNSQueryEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Query the DNS query log with optional filters",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/records": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listDNSRecords",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DNSRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List custom local DNS records",
+        "tags": [
+          "DNS"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createDNSRecord",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DNSRecord"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DNSRecord"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a custom local DNS record",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/records/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteDNSRecord",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete a custom local DNS record by ID",
+        "tags": [
+          "DNS"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateDNSRecord",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DNSRecord"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DNSRecord"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update a custom local DNS record by ID",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/stats": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getDNSStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatsSnapshot"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get aggregate DNS resolver, blocking, upstream, and TLS statistics",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/dns/test": {
+      "post": {
+        "description": "Required scope: readonly.",
+        "operationId": "testDomain",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestDomainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Simulate DNS resolution and filter rule evaluation for a domain",
+        "tags": [
+          "DNS"
+        ]
+      }
+    },
+    "/api/v1/flags": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listFlags",
+        "parameters": [
+          {
+            "description": "Filter by status (active, open, in_review, resolved, dismissed)",
+            "explode": false,
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "description": "Filter by status (active, open, in_review, resolved, dismissed)",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by target entity kind",
+            "explode": false,
+            "in": "query",
+            "name": "target_kind",
+            "schema": {
+              "description": "Filter by target entity kind",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by target entity ID",
+            "explode": false,
+            "in": "query",
+            "name": "target_id",
+            "schema": {
+              "description": "Filter by target entity ID",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum flags to return",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum flags to return",
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DataFlag"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List data quality flags marking potentially outdated or incorrect registry records",
+        "tags": [
+          "Flags"
+        ]
+      },
+      "post": {
+        "description": "Required scope: propose (or admin).",
+        "operationId": "createFlag",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateFlagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataFlag"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Flag an existing registry record as outdated or possibly incorrect",
+        "tags": [
+          "Flags"
+        ]
+      }
+    },
+    "/api/v1/flags/{id}/resolve": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "resolveFlag",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveFlagRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataFlag"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update the resolution status of a data quality flag",
+        "tags": [
+          "Flags"
+        ]
+      }
+    },
+    "/api/v1/groups": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listGroups",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceGroup"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List device groups and DNS profiles",
+        "tags": [
+          "Groups"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createGroup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceGroup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceGroup"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a device group",
+        "tags": [
+          "Groups"
+        ]
+      }
+    },
+    "/api/v1/groups/{name}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteGroup",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete a device group by name",
+        "tags": [
+          "Groups"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateGroup",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceGroup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceGroup"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a device group by name",
+        "tags": [
+          "Groups"
+        ]
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Check daemon health and active configuration revision",
+        "tags": [
+          "Health"
+        ]
+      }
+    },
+    "/api/v1/leases": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listLeases",
+        "parameters": [
+          {
+            "description": "Address family filter: 4, 6, or 0 for all",
+            "explode": false,
+            "in": "query",
+            "name": "family",
+            "schema": {
+              "description": "Address family filter: 4, 6, or 0 for all",
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Set to 'false' to include expired/released leases",
+            "explode": false,
+            "in": "query",
+            "name": "active",
+            "schema": {
+              "description": "Set to 'false' to include expired/released leases",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Lease"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List DHCPv4/DHCPv6 leases",
+        "tags": [
+          "DHCP"
+        ]
+      }
+    },
+    "/api/v1/leases/{ip}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "revokeLease",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ip",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Revoke an active DHCP lease by IP address",
+        "tags": [
+          "DHCP"
+        ]
+      }
+    },
+    "/api/v1/leases/{ip}/make-static": {
+      "post": {
+        "description": "Required scope: admin. Returns 201 if a new known device was created, or 200 if an existing device was updated.",
+        "operationId": "makeLeaseStatic",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ip",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Convert a dynamic DHCP lease into a static reservation on a known device",
+        "tags": [
+          "DHCP"
+        ]
+      }
+    },
+    "/api/v1/metrics/query": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "queryMetrics",
+        "parameters": [
+          {
+            "description": "Rollup resolution: 10s, 1m, or 1h (default 10s)",
+            "explode": false,
+            "in": "query",
+            "name": "resolution",
+            "schema": {
+              "description": "Rollup resolution: 10s, 1m, or 1h (default 10s)",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Metric series name (required)",
+            "explode": false,
+            "in": "query",
+            "name": "series",
+            "schema": {
+              "description": "Metric series name (required)",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional label filter",
+            "explode": false,
+            "in": "query",
+            "name": "label",
+            "schema": {
+              "description": "Optional label filter",
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC3339 start timestamp (default now-1h)",
+            "explode": false,
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "description": "RFC3339 start timestamp (default now-1h)",
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC3339 end timestamp (default now)",
+            "explode": false,
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "description": "RFC3339 end timestamp (default now)",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MetricPoint"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Query historical time-series metrics from the embedded TSDB",
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
+    "/api/v1/monitor/devices": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getMonitorDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceTrafficStats"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get live per-device bandwidth and active flow statistics",
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
+    "/api/v1/monitor/devices/{id}/flows": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getMonitorDeviceFlows",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FlowRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get live conntrack flows for a specific device",
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
+    "/api/v1/monitor/host": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getMonitorHost",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostHealthSnapshot"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get router host CPU, memory, disk, uptime, and NIC statistics",
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
+    "/api/v1/monitor/overview": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getMonitorOverview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewSnapshot"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get unified bandwidth, WAN, host, DHCP, and DNS overview snapshot",
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
+    "/api/v1/monitor/wan": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getMonitorWAN",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WANHealthSnapshot"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get WAN connectivity, latency, jitter, packet loss, and IP health",
+        "tags": [
+          "Monitoring"
+        ]
+      }
+    },
+    "/api/v1/networks": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listNetworks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Network"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List configured networks and subnets",
+        "tags": [
+          "Networks"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createNetwork",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Network"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Network"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a network",
+        "tags": [
+          "Networks"
+        ]
+      }
+    },
+    "/api/v1/networks/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteNetwork",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete a network by ID",
+        "tags": [
+          "Networks"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateNetwork",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Network"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Network"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update a network by ID",
+        "tags": [
+          "Networks"
+        ]
+      }
+    },
+    "/api/v1/proposals": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listProposals",
+        "parameters": [
+          {
+            "description": "Filter by status (active, pending, validated, invalid, conflicted, applied, rejected, superseded)",
+            "explode": false,
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "description": "Filter by status (active, pending, validated, invalid, conflicted, applied, rejected, superseded)",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by proposal kind",
+            "explode": false,
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "description": "Filter by proposal kind",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum proposals to return",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum proposals to return",
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Proposal"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List pending, validated, conflicted, and resolved agent proposals",
+        "tags": [
+          "Proposals"
+        ]
+      },
+      "post": {
+        "description": "Required scope: propose (or admin).",
+        "operationId": "submitProposal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitProposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Submit a non-confirmed suggested edit or addition for reconciliation",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/v1/proposals/{id}": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getProposal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get a single proposal by ID",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/v1/proposals/{id}/approve": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "approveProposal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewNoteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Approve and atomically apply a proposal to live desired state",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/v1/proposals/{id}/reject": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "rejectProposal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewNoteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Reject a pending or conflicted proposal",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/v1/ra/status": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getRAStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/InterfaceStatus"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get IPv6 Router Advertisement status per interface",
+        "tags": [
+          "DHCP"
+        ]
+      }
+    },
+    "/api/v1/reconcile/config": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getReconcileConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get background reconciliation and auto-apply policy configuration",
+        "tags": [
+          "Proposals"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateReconcileConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update background reconciliation and auto-apply policy configuration",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/v1/reconcile/run": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "runReconcile",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileSummary"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Trigger an immediate background reconciliation pass over active proposals",
+        "tags": [
+          "Proposals"
+        ]
+      }
+    },
+    "/api/v1/revisions": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "listRevisions",
+        "parameters": [
+          {
+            "description": "Maximum revisions to return",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum revisions to return",
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ConfigRevision"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "List configuration revision history",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/revisions/{id}": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getRevision",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionDetailResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get a specific configuration revision snapshot",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/revisions/{id}/diff": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "diffRevision",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Baseline to diff against: empty (current state), 'prev', or a revision ID",
+            "explode": false,
+            "in": "query",
+            "name": "against",
+            "schema": {
+              "description": "Baseline to diff against: empty (current state), 'prev', or a revision ID",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionDiffResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Diff a revision against current state, previous revision, or another revision ID",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/revisions/{id}/rollback": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "rollbackRevision",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollbackResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Roll back desired state to a historical revision",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/state": {
+      "get": {
+        "description": "Required scope: readonly. Pass ?format=yaml or Accept: application/yaml for raw YAML output.",
+        "operationId": "getState",
+        "parameters": [
+          {
+            "description": "Optional output format: json or yaml",
+            "explode": false,
+            "in": "query",
+            "name": "format",
+            "schema": {
+              "description": "Optional output format: json or yaml",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StateResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "X-Shepherd-Revision": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Export the current declarative desired state",
+        "tags": [
+          "State"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin. Also accepts application/yaml or ?format=yaml.",
+        "operationId": "applyState",
+        "parameters": [
+          {
+            "description": "Optional revision summary",
+            "explode": false,
+            "in": "query",
+            "name": "summary",
+            "schema": {
+              "description": "Optional revision summary",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional input format: json or yaml",
+            "explode": false,
+            "in": "query",
+            "name": "format",
+            "schema": {
+              "description": "Optional input format: json or yaml",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesiredState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyStateResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Atomically validate and apply a full declarative desired state",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/state/plan": {
+      "post": {
+        "description": "Required scope: admin. Also accepts application/yaml or ?format=yaml.",
+        "operationId": "planState",
+        "parameters": [
+          {
+            "description": "Optional input format: json or yaml",
+            "explode": false,
+            "in": "query",
+            "name": "format",
+            "schema": {
+              "description": "Optional input format: json or yaml",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesiredState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanStateResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Validate a candidate desired state and compute its diff without applying",
+        "tags": [
+          "State"
+        ]
+      }
+    },
+    "/api/v1/system/compact": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "compactTelemetry",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompactResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Checkpoint WAL and VACUUM telemetry.db to reclaim disk space",
+        "tags": [
+          "System"
+        ]
+      }
+    },
+    "/api/v1/system/upgrade": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getUpgradeStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpgradeStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get zero-downtime upgrade manager status and inherited listeners",
+        "tags": [
+          "System"
+        ]
+      },
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "triggerUpgrade",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerUpgradeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpgradeTriggeredResponse"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Trigger a zero-downtime graceful binary upgrade with FD handoff",
+        "tags": [
+          "System"
+        ]
+      }
+    },
+    "/api/v1/topology/config": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getTopologyConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get LLDP, SNMP infra nodes, and manual link configuration",
+        "tags": [
+          "Topology"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateTopologyConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TopologyConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyConfig"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update topology discovery and manual link configuration",
+        "tags": [
+          "Topology"
+        ]
+      }
+    },
+    "/api/v1/topology/graph": {
+      "get": {
+        "description": "Required scope: readonly.",
+        "operationId": "getTopologyGraph",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Graph"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Get the live L2/L3 network topology graph",
+        "tags": [
+          "Topology"
+        ]
+      }
+    },
+    "/api/v1/topology/nodes": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "createInfraNode",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InfraNode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InfraNode"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Create or update an infrastructure node (switch/AP)",
+        "tags": [
+          "Topology"
+        ]
+      }
+    },
+    "/api/v1/topology/nodes/{id}": {
+      "delete": {
+        "description": "Required scope: admin.",
+        "operationId": "deleteInfraNode",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Delete an infrastructure node by ID",
+        "tags": [
+          "Topology"
+        ]
+      },
+      "put": {
+        "description": "Required scope: admin.",
+        "operationId": "updateInfraNode",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InfraNode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InfraNode"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Update an infrastructure node by ID",
+        "tags": [
+          "Topology"
+        ]
+      }
+    },
+    "/api/v1/topology/poll": {
+      "post": {
+        "description": "Required scope: admin.",
+        "operationId": "pollTopology",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Graph"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "summary": "Trigger an immediate SNMP/LLDP topology poll and return the updated graph",
+        "tags": [
+          "Topology"
+        ]
+      }
+    }
+  }
+}

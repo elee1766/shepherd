@@ -21,6 +21,7 @@ import (
 	"github.com/elee1766/shepherd/pkg/auth"
 	"github.com/elee1766/shepherd/pkg/bus"
 	"github.com/elee1766/shepherd/pkg/model"
+	"github.com/elee1766/shepherd/pkg/reconcile"
 	"github.com/elee1766/shepherd/pkg/registry"
 	"github.com/elee1766/shepherd/pkg/store"
 )
@@ -693,8 +694,8 @@ func (f *fakeReconcileProvider) RejectProposal(ctx context.Context, id, reviewer
 	return p, nil
 }
 
-func (f *fakeReconcileProvider) ReconcileOnce(_ context.Context) (any, error) {
-	return map[string]any{"checked": 1, "applied": 0}, nil
+func (f *fakeReconcileProvider) ReconcileOnce(_ context.Context) (reconcile.ReconcileSummary, error) {
+	return reconcile.ReconcileSummary{Checked: 1, Applied: 0}, nil
 }
 
 func (f *fakeReconcileProvider) FlagData(ctx context.Context, fl model.DataFlag, actor string) (*model.DataFlag, error) {
@@ -1007,5 +1008,107 @@ func TestProposeTokenScopeAndProposalsFlagsAPI(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("resolve nonexistent flag expected 404, got %d", resp.StatusCode)
+	}
+}
+
+func TestOpenAPISpecAndDocsEndpoints(t *testing.T) {
+	ts, _, _, _, _ := newTestAPI(t)
+
+	// 1. Live /openapi.json returns a valid OpenAPI 3.1.0 document with typed paths and component schemas.
+	resp := doReq(t, "GET", ts.URL+"/openapi.json", "", "", nil)
+	rawJSON, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /openapi.json: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /openapi.json status=%d body=%s", resp.StatusCode, string(rawJSON))
+	}
+
+	var doc struct {
+		OpenAPI    string                     `json:"openapi"`
+		Info       struct{ Title, Version string } `json:"info"`
+		Paths      map[string]map[string]any  `json:"paths"`
+		Components struct {
+			Schemas         map[string]map[string]any `json:"schemas"`
+			SecuritySchemes map[string]any            `json:"securitySchemes"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		t.Fatalf("unmarshal /openapi.json: %v", err)
+	}
+	if doc.OpenAPI != "3.1.0" {
+		t.Fatalf("openapi version = %q, want 3.1.0", doc.OpenAPI)
+	}
+	for _, scheme := range []string{"bearerAuth", "cookieAuth"} {
+		if _, ok := doc.Components.SecuritySchemes[scheme]; !ok {
+			t.Fatalf("missing security scheme %q", scheme)
+		}
+	}
+	for _, path := range []string{
+		"/api/v1/health",
+		"/api/v1/state",
+		"/api/v1/devices",
+		"/api/v1/dns/stats",
+		"/api/v1/monitor/overview",
+		"/api/v1/topology/graph",
+		"/api/v1/proposals",
+		"/api/v1/flags",
+	} {
+		if _, ok := doc.Paths[path]; !ok {
+			t.Fatalf("missing path %q in /openapi.json", path)
+		}
+	}
+	for _, schema := range []string{
+		"Device",
+		"DesiredState",
+		"Proposal",
+		"DataFlag",
+		"OverviewSnapshot",
+		"StatsSnapshot",
+		"Graph",
+		"ReconcileSummary",
+	} {
+		s, ok := doc.Components.Schemas[schema]
+		if !ok {
+			t.Fatalf("missing component schema %q", schema)
+		}
+		props, _ := s["properties"].(map[string]any)
+		if len(props) == 0 {
+			t.Fatalf("component schema %q has no properties (possible `any` regression): %+v", schema, s)
+		}
+	}
+
+	// 2. Live /openapi.yaml and /docs are served cleanly without auth.
+	resp = doReq(t, "GET", ts.URL+"/openapi.yaml", "", "", nil)
+	rawYAML, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(rawYAML), "openapi: 3.1.0") {
+		t.Fatalf("GET /openapi.yaml status=%d prefix=%q", resp.StatusCode, string(rawYAML[:min(len(rawYAML), 120)]))
+	}
+
+	resp = doReq(t, "GET", ts.URL+"/docs", "", "", nil)
+	docsBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(docsBody), "/openapi.yaml") {
+		t.Fatalf("GET /docs status=%d", resp.StatusCode)
+	}
+
+	// 3. Offline schema export (nil stores/registry/auth) works for `shepherd openapi` CLI.
+	offline := api.NewServer(api.Deps{Version: "test"})
+	defer offline.Close()
+	offlineJSON, err := json.Marshal(offline.OpenAPI())
+	if err != nil {
+		t.Fatalf("marshal offline OpenAPI: %v", err)
+	}
+	var offlineDoc struct {
+		OpenAPI string                    `json:"openapi"`
+		Paths   map[string]map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(offlineJSON, &offlineDoc); err != nil {
+		t.Fatalf("unmarshal offline OpenAPI: %v", err)
+	}
+	if offlineDoc.OpenAPI != "3.1.0" || len(offlineDoc.Paths) != len(doc.Paths) {
+		t.Fatalf("offline OpenAPI mismatch: version=%q paths=%d want=%d", offlineDoc.OpenAPI, len(offlineDoc.Paths), len(doc.Paths))
 	}
 }

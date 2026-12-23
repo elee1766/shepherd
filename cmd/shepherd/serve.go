@@ -47,8 +47,8 @@ func (c *dhcpCoordinator) RevokeLease(ctx context.Context, ip string) error {
 	return c.d4.RevokeLease(ctx, ip)
 }
 
-func (c *dhcpCoordinator) PoolUtilization() any { return c.d4.PoolUtilization() }
-func (c *dhcpCoordinator) RAStatus() any        { return c.rad.Status() }
+func (c *dhcpCoordinator) PoolUtilization() []dhcp4.PoolUtilization { return c.d4.PoolUtilization() }
+func (c *dhcpCoordinator) RAStatus() []ra.InterfaceStatus           { return c.rad.Status() }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
@@ -186,7 +186,7 @@ func cmdServe(args []string) error {
 		Logger:       logger,
 		DomainLookup: dnsSrv.LookupDomainForIP,
 		DNSSummaryFunc: func() monitor.DNSSummary {
-			snap, _ := dnsSrv.Stats().(sdns.StatsSnapshot)
+			snap := dnsSrv.Stats()
 			ups := make([]monitor.DNSUpstreamSummary, 0, len(snap.Upstreams))
 			for _, u := range snap.Upstreams {
 				ups = append(ups, monitor.DNSUpstreamSummary{
@@ -254,7 +254,7 @@ func cmdServe(args []string) error {
 	topoEng := topology.NewEngine(reg, stores, evBus,
 		topology.WithLogger(logger),
 		topology.WithBandwidthLookup(func(deviceID, mac, ip string) (float64, float64) {
-			stats, _ := monSvc.DeviceStats().([]monitor.DeviceTrafficStats)
+			stats := monSvc.DeviceStats()
 			for _, ds := range stats {
 				if (deviceID != "" && ds.DeviceID == deviceID) || (ip != "" && ds.IPv4 == ip) {
 					return ds.RxBps, ds.TxBps

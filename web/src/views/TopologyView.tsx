@@ -16,8 +16,9 @@ import {
   InfraNode,
   TopologyConfig,
   TopologyGraph,
-  apiFetch,
+  api,
   formatBps,
+  getErrorMessage,
 } from '../api'
 import { TopologyCanvas } from '../components/TopologyCanvas'
 
@@ -47,7 +48,7 @@ const emptyInfraForm = (): InfraNode => ({
 })
 
 export function TopologyView({ refreshTick }: TopologyViewProps) {
-  const [graph, setGraph] = useState<TopologyGraph>({ nodes: [], edges: [] })
+  const [graph, setGraph] = useState<TopologyGraph>({ generated_at: '', nodes: [], edges: [], warnings: [] })
   const [topoConfig, setTopoConfig] = useState<TopologyConfig | null>(null)
   const [search, setSearch] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -61,20 +62,17 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
 
   const loadTopology = useCallback(async () => {
     try {
-      const [g, cfg] = await Promise.all([
-        apiFetch<TopologyGraph>('/api/v1/topology/graph'),
-        apiFetch<TopologyConfig>('/api/v1/topology/config'),
-      ])
+      const [g, cfg] = await Promise.all([api.topology.graph(), api.topology.getConfig()])
       setGraph({
-        generated_at: g?.generated_at,
+        generated_at: g?.generated_at || '',
         nodes: Array.isArray(g?.nodes) ? g.nodes : [],
         edges: Array.isArray(g?.edges) ? g.edges : [],
         warnings: Array.isArray(g?.warnings) ? g.warnings : [],
       })
       setTopoConfig(cfg || null)
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load topology')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load topology'))
     } finally {
       setLoading(false)
     }
@@ -103,12 +101,11 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
   const matchingInfraNode: InfraNode | null = useMemo(() => {
     if (!selectedNode || !topoConfig?.infra_nodes) return null
     const rawId = selectedNode.id.replace(/^infra:/, '')
+    const metaInfraId =
+      typeof selectedNode.metadata?.infra_node_id === 'string' ? selectedNode.metadata.infra_node_id : undefined
     return (
       topoConfig.infra_nodes.find(
-        (n) =>
-          n.id === selectedNode.id ||
-          n.id === rawId ||
-          (selectedNode.metadata?.infra_node_id && n.id === selectedNode.metadata.infra_node_id),
+        (n) => n.id === selectedNode.id || n.id === rawId || (metaInfraId !== undefined && n.id === metaInfraId),
       ) || null
     )
   }, [selectedNode, topoConfig])
@@ -117,10 +114,10 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
     setPolling(true)
     setError(null)
     try {
-      const updated = await apiFetch<TopologyGraph>('/api/v1/topology/poll', { method: 'POST' })
+      const updated = await api.topology.poll()
       if (updated && Array.isArray(updated.nodes)) {
         setGraph({
-          generated_at: updated.generated_at,
+          generated_at: updated.generated_at || '',
           nodes: updated.nodes,
           edges: Array.isArray(updated.edges) ? updated.edges : [],
           warnings: Array.isArray(updated.warnings) ? updated.warnings : [],
@@ -128,8 +125,8 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
       } else {
         await loadTopology()
       }
-    } catch (e: any) {
-      setError(e?.message || 'Topology poll failed')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Topology poll failed'))
     } finally {
       setPolling(false)
     }
@@ -144,24 +141,19 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
       const payload: InfraNode = {
         ...form,
         name: form.name.trim(),
+        port_labels: form.port_labels || {},
         snmp_port: form.snmp_enabled ? Number(form.snmp_port) || 161 : 0,
       }
       if (form.id) {
-        await apiFetch(`/api/v1/topology/nodes/${encodeURIComponent(form.id)}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        })
+        await api.topology.updateNode(form.id, payload)
       } else {
-        await apiFetch('/api/v1/topology/nodes', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        })
+        await api.topology.createNode(payload)
       }
       setShowAddModal(false)
       setForm(emptyInfraForm())
       await loadTopology()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save infrastructure node')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save infrastructure node'))
     } finally {
       setSaving(false)
     }
@@ -171,11 +163,11 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
     setDeleting(true)
     setError(null)
     try {
-      await apiFetch(`/api/v1/topology/nodes/${encodeURIComponent(infraId)}`, { method: 'DELETE' })
+      await api.topology.deleteNode(infraId)
       setSelectedId(null)
       await loadTopology()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete infrastructure node')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete infrastructure node'))
     } finally {
       setDeleting(false)
     }
@@ -415,7 +407,7 @@ export function TopologyView({ refreshTick }: TopologyViewProps) {
               <div className="mt-4 flex items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
                 <button
                   onClick={() => {
-                    setForm({ ...emptyInfraForm(), ...matchingInfraNode })
+                    setForm({ ...emptyInfraForm(), ...matchingInfraNode, port_labels: matchingInfraNode.port_labels || {} })
                     setShowAddModal(true)
                   }}
                   className="btn-secondary flex-1 text-xs"

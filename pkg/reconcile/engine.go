@@ -342,7 +342,7 @@ func (e *Engine) RejectProposal(ctx context.Context, id, reviewer, note string) 
 // ReconcileOnce runs a single serialized pass over all active proposals:
 // validating against live DesiredState, computing diffs, detecting cross-proposal conflicts,
 // superseding no-ops, and auto-applying proposals permitted by policy.
-func (e *Engine) ReconcileOnce(ctx context.Context) (any, error) {
+func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 	e.reconcileMu.Lock()
 	defer e.reconcileMu.Unlock()
 

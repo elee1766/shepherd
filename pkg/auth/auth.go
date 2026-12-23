@@ -65,6 +65,10 @@ func FromContext(ctx context.Context) (Principal, bool) {
 	return p, ok
 }
 
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, ctxKey{}, p)
+}
+
 type Options struct {
 	SessionTTL         time.Duration
 	SecureCookies      bool
@@ -209,8 +213,8 @@ func (s *Service) CreateAPIToken(ctx context.Context, name, scope, createdBy str
 	return raw, &tok, nil
 }
 
-func (s *Service) SetSessionCookie(w http.ResponseWriter, rawToken string) {
-	http.SetCookie(w, &http.Cookie{
+func (s *Service) BuildSessionCookie(rawToken string) http.Cookie {
+	return http.Cookie{
 		Name:     SessionCookieName,
 		Value:    rawToken,
 		Path:     "/",
@@ -218,11 +222,11 @@ func (s *Service) SetSessionCookie(w http.ResponseWriter, rawToken string) {
 		Secure:   s.secureCookies,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(s.sessionTTL.Seconds()),
-	})
+	}
 }
 
-func (s *Service) ClearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
+func (s *Service) BuildClearSessionCookie() http.Cookie {
+	return http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
 		Path:     "/",
@@ -230,7 +234,17 @@ func (s *Service) ClearSessionCookie(w http.ResponseWriter) {
 		Secure:   s.secureCookies,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
-	})
+	}
+}
+
+func (s *Service) SetSessionCookie(w http.ResponseWriter, rawToken string) {
+	c := s.BuildSessionCookie(rawToken)
+	http.SetCookie(w, &c)
+}
+
+func (s *Service) ClearSessionCookie(w http.ResponseWriter) {
+	c := s.BuildClearSessionCookie()
+	http.SetCookie(w, &c)
 }
 
 // Authenticate inspects Authorization Bearer token, session cookie, or trusted proxy header.

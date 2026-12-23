@@ -14,15 +14,11 @@ import (
 
 	"github.com/gosnmp/gosnmp"
 
-	"github.com/elee1766/shepherd/pkg/api"
 	"github.com/elee1766/shepherd/pkg/bus"
 	"github.com/elee1766/shepherd/pkg/model"
 	"github.com/elee1766/shepherd/pkg/registry"
 	"github.com/elee1766/shepherd/pkg/store"
 )
-
-// Compile-time interface check against api.TopologyProvider.
-var _ api.TopologyProvider = (*Engine)(nil)
 
 // --- LLDP Wire-Frame Builder Helper ---
 
@@ -674,9 +670,9 @@ func TestTopologyEngine_ZyxelSwitchAPTrunkDisambiguationAndManualOverride(t *tes
 		t.Fatal("timed out waiting for EventTopologyUpdated")
 	}
 
-	g, ok := eng.Graph().(*Graph)
-	if !ok || g == nil {
-		t.Fatalf("Graph() did not return *Graph")
+	g := eng.Graph()
+	if g == nil {
+		t.Fatalf("Graph() returned nil")
 	}
 
 	// Verify graph is strictly acyclic and every non-root node has exactly 1 parent edge.

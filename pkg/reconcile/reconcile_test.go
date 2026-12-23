@@ -118,11 +118,10 @@ func TestProposalSubmitValidateUnderRequireApproval(t *testing.T) {
 	// Default policy is require_approval: ReconcileOnce validates & computes diff,
 	// stays validated, and does NOT mutate live state.
 	_, revBefore := h.reg.State()
-	rawSummary, err := h.eng.ReconcileOnce(ctx)
+	summary, err := h.eng.ReconcileOnce(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
-	summary := rawSummary.(reconcile.ReconcileSummary)
 	if summary.Checked != 1 || summary.Validated != 1 || summary.Applied != 0 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
@@ -220,11 +219,10 @@ func TestAutoApplyPolicyAndConfidenceThreshold(t *testing.T) {
 		t.Fatalf("submit lowConf: %v", err)
 	}
 
-	rawSummary, err := h.eng.ReconcileOnce(ctx)
+	summary, err := h.eng.ReconcileOnce(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
-	summary := rawSummary.(reconcile.ReconcileSummary)
 	if summary.Checked != 2 || summary.Applied != 1 || summary.Validated != 1 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
@@ -311,11 +309,10 @@ func TestCrossProposalConflictDetectionAndUnblock(t *testing.T) {
 		t.Fatalf("submit p2: %v", err)
 	}
 
-	rawSummary, err := h.eng.ReconcileOnce(ctx)
+	s1, err := h.eng.ReconcileOnce(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileOnce #1: %v", err)
 	}
-	s1 := rawSummary.(reconcile.ReconcileSummary)
 	if s1.Conflicted != 2 || s1.Applied != 0 {
 		t.Fatalf("expected both proposals conflicted and 0 applied, got %+v", s1)
 	}
@@ -339,11 +336,10 @@ func TestCrossProposalConflictDetectionAndUnblock(t *testing.T) {
 		t.Fatalf("RejectProposal: %v", err)
 	}
 
-	rawSummary, err = h.eng.ReconcileOnce(ctx)
+	s2, err := h.eng.ReconcileOnce(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileOnce #2: %v", err)
 	}
-	s2 := rawSummary.(reconcile.ReconcileSummary)
 	if s2.Checked != 1 || s2.Applied != 1 || s2.Conflicted != 0 {
 		t.Fatalf("expected p1 unblocked and auto-applied, got %+v", s2)
 	}
@@ -406,11 +402,10 @@ func TestNoOpAutoSupersede(t *testing.T) {
 		t.Fatalf("submit dns record proposal: %v", err)
 	}
 
-	rawSummary, err := h.eng.ReconcileOnce(ctx)
+	s, err := h.eng.ReconcileOnce(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
-	s := rawSummary.(reconcile.ReconcileSummary)
 	if s.Checked != 2 || s.Superseded != 2 {
 		t.Fatalf("expected 2 superseded proposals, got %+v", s)
 	}
@@ -624,11 +619,10 @@ func TestInvalidProposalMarkedInvalidWithValidationErrors(t *testing.T) {
 		t.Fatalf("SubmitProposal: %v", err)
 	}
 
-	rawSummary, err := h.eng.ReconcileOnce(ctx)
+	s, err := h.eng.ReconcileOnce(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileOnce: %v", err)
 	}
-	s := rawSummary.(reconcile.ReconcileSummary)
 	if s.Invalid != 1 {
 		t.Fatalf("expected 1 invalid proposal, got %+v", s)
 	}

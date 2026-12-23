@@ -21,12 +21,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/elee1766/shepherd/pkg/api"
 	"github.com/elee1766/shepherd/pkg/model"
 	"github.com/elee1766/shepherd/pkg/registry"
 )
-
-var _ api.UpgradeProvider = (*UpgradeManager)(nil)
 
 type helperInfoResp struct {
 	PID       int              `json:"pid"`

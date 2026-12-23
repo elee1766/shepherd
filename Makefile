@@ -4,9 +4,13 @@ MODULE := github.com/elee1766/shepherd
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build build-import build-alpine build-import-alpine web-build test test-short vet check clean
+.PHONY: all build build-import build-alpine build-import-alpine openapi web-build test test-short vet check clean
 
 all: web-build build build-import
+
+openapi:
+	go run ./cmd/shepherd openapi -o openapi.json
+	npx --prefix web openapi-typescript openapi.json -o web/src/schema.d.ts
 
 web-build:
 	@if [ -f web/package.json ]; then \

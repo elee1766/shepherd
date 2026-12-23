@@ -249,11 +249,11 @@ func TestDNSLocalZoneCustomWildcardsBlockingDoHDoTAndDNSCryptStamp(t *testing.T)
 
 	// Per-client allow rule: 192.168.0.67 (dog) allowed, 192.168.64.5 blocked.
 	testDog, err := srv.TestDomain(context.Background(), "events.appsflyer.com", "A", "192.168.0.67")
-	if err != nil || testDog.(sdns.TestResult).Action == "blocked" {
+	if err != nil || testDog.Action == "blocked" {
 		t.Fatalf("expected events.appsflyer.com allowed for 192.168.0.67, got %+v err=%v", testDog, err)
 	}
 	testOther, err := srv.TestDomain(context.Background(), "events.appsflyer.com", "A", "192.168.64.5")
-	if err != nil || testOther.(sdns.TestResult).Action != "blocked" {
+	if err != nil || testOther.Action != "blocked" {
 		t.Fatalf("expected events.appsflyer.com blocked for 192.168.64.5, got %+v err=%v", testOther, err)
 	}
 
@@ -634,7 +634,7 @@ func TestDNSStatsRestartHydrationAndDeviceStats(t *testing.T) {
 	// unknown client: 1 blocked => 1 total, 1 blocked (100%)
 	sendDoH(dohA, "192.168.0.99", "ads.example")
 
-	statsA := srvA.Stats().(sdns.StatsSnapshot)
+	statsA := srvA.Stats()
 	if statsA.TotalQueries != 7 || statsA.BlockedQueries != 3 || statsA.LocalQueries != 2 || statsA.CachedQueries != 1 {
 		t.Fatalf("server A unexpected stats: %+v", statsA)
 	}
@@ -669,7 +669,7 @@ func TestDNSStatsRestartHydrationAndDeviceStats(t *testing.T) {
 		_ = srvB.Stop(sc)
 	}()
 
-	statsB := srvB.Stats().(sdns.StatsSnapshot)
+	statsB := srvB.Stats()
 	if statsB.TotalQueries != 7 || statsB.BlockedQueries != 3 || statsB.LocalQueries != 2 || statsB.CachedQueries != 1 {
 		t.Fatalf("server B hydrated stats mismatch: got %+v", statsB)
 	}
@@ -678,7 +678,7 @@ func TestDNSStatsRestartHydrationAndDeviceStats(t *testing.T) {
 			statsB.TopDomains, statsB.TopBlocked, statsB.TopClients)
 	}
 
-	devStats := srvB.DeviceStats().([]sdns.DeviceDNSStats)
+	devStats := srvB.DeviceStats()
 	if len(devStats) != 3 {
 		t.Fatalf("expected 3 device stats entries, got %+v", devStats)
 	}
@@ -694,11 +694,11 @@ func TestDNSStatsRestartHydrationAndDeviceStats(t *testing.T) {
 
 	// Verify live queries on server B increment on top of hydrated stats.
 	sendDoH(srvB.DoHHandler(), "192.168.0.68", "ads.example")
-	statsB2 := srvB.Stats().(sdns.StatsSnapshot)
+	statsB2 := srvB.Stats()
 	if statsB2.TotalQueries != 8 || statsB2.BlockedQueries != 4 {
 		t.Fatalf("expected live increment on server B, got %+v", statsB2)
 	}
-	devStats2 := srvB.DeviceStats().([]sdns.DeviceDNSStats)
+	devStats2 := srvB.DeviceStats()
 	if devStats2[1].DeviceID != "dev-cat" || devStats2[1].TotalQueries != 3 || devStats2[1].BlockedQueries != 2 {
 		t.Fatalf("expected dev-cat live increment to 3/2, got %+v", devStats2[1])
 	}

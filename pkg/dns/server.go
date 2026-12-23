@@ -1326,7 +1326,7 @@ func (s *Server) updateDeviceStatLocked(deviceID, clientIP, hostname, action str
 
 // --- api.DNSProvider Implementation ---
 
-func (s *Server) DeviceStats() any {
+func (s *Server) DeviceStats() []DeviceDNSStats {
 	s.statsMu.Lock()
 	out := make([]DeviceDNSStats, 0, len(s.deviceStats))
 	for _, ds := range s.deviceStats {
@@ -1350,7 +1350,7 @@ func (s *Server) DeviceStats() any {
 	return out
 }
 
-func (s *Server) Stats() any {
+func (s *Server) Stats() StatsSnapshot {
 	tot := s.totalQueries.Load()
 	blk := s.blockedQueries.Load()
 	pct := 0.0
@@ -1386,7 +1386,7 @@ func (s *Server) Stats() any {
 	}
 }
 
-func (s *Server) BlocklistStatus() any {
+func (s *Server) BlocklistStatus() []BlocklistInfo {
 	st, _ := s.reg.State()
 	return s.blocklists.Status(st.DNS.Blocklists)
 }
@@ -1410,17 +1410,17 @@ func (s *Server) RefreshBlocklists(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) TestDomain(ctx context.Context, domain, qtype, clientIP string) (any, error) {
+func (s *Server) TestDomain(ctx context.Context, domain, qtype, clientIP string) (TestResult, error) {
 	domain = strings.TrimSpace(domain)
 	if domain == "" {
-		return nil, errors.New("domain is required")
+		return TestResult{}, errors.New("domain is required")
 	}
 	qt := mdns.TypeA
 	if qtype != "" {
 		if parsed, ok := mdns.StringToType[strings.ToUpper(qtype)]; ok {
 			qt = parsed
 		} else {
-			return nil, fmt.Errorf("unknown qtype %q", qtype)
+			return TestResult{}, fmt.Errorf("unknown qtype %q", qtype)
 		}
 	}
 	req := new(mdns.Msg)

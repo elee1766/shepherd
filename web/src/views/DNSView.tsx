@@ -18,7 +18,7 @@ import {
   UserCheck,
 } from 'lucide-react'
 import {
-  BlocklistStatus,
+  BlocklistInfo,
   DNSConfig,
   DNSQueryEntry,
   DNSRecord,
@@ -26,7 +26,8 @@ import {
   DNSTestResult,
   TLSMode,
   WSEvent,
-  apiFetch,
+  api,
+  getErrorMessage,
   timeAgo,
 } from '../api'
 
@@ -44,7 +45,7 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
 
   const [stats, setStats] = useState<DNSStatsSnapshot | null>(null)
   const [config, setConfig] = useState<DNSConfig | null>(null)
-  const [blocklists, setBlocklists] = useState<BlocklistStatus[]>([])
+  const [blocklists, setBlocklists] = useState<BlocklistInfo[]>([])
   const [records, setRecords] = useState<DNSRecord[]>([])
   const [queries, setQueries] = useState<DNSQueryEntry[]>([])
 
@@ -87,10 +88,10 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
   const loadMeta = useCallback(async () => {
     try {
       const [st, cfg, bl, recs] = await Promise.all([
-        apiFetch<DNSStatsSnapshot | { enabled: false }>('/api/v1/dns/stats'),
-        apiFetch<DNSConfig>('/api/v1/dns/config'),
-        apiFetch<BlocklistStatus[]>('/api/v1/dns/blocklists'),
-        apiFetch<DNSRecord[]>('/api/v1/dns/records'),
+        api.dns.stats(),
+        api.dns.getConfig(),
+        api.dns.listBlocklists(),
+        api.dns.listRecords(),
       ])
       setStats(st && 'total_queries' in st ? st : null)
       if (cfg) {
@@ -104,22 +105,23 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
       setBlocklists(Array.isArray(bl) ? bl : [])
       setRecords(Array.isArray(recs) ? recs : [])
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load DNS configuration')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load DNS configuration'))
     }
   }, [])
 
   const loadQueryLog = useCallback(async () => {
     setLoadingLogs(true)
     try {
-      const params = new URLSearchParams({ limit: '150' })
-      if (qDomain.trim()) params.set('domain', qDomain.trim())
-      if (qClient.trim()) params.set('client_ip', qClient.trim())
-      if (qAction) params.set('action', qAction)
-      const list = await apiFetch<DNSQueryEntry[]>(`/api/v1/dns/queries?${params.toString()}`)
+      const list = await api.dns.queries({
+        limit: 150,
+        domain: qDomain.trim() || undefined,
+        client_ip: qClient.trim() || undefined,
+        action: qAction || undefined,
+      })
       setQueries(Array.isArray(list) ? list : [])
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load DNS query log')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load DNS query log'))
     } finally {
       setLoadingLogs(false)
     }
@@ -135,7 +137,9 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
 
   // Stream live dns.query WebSocket events directly into the Query Log
   useEffect(() => {
-    if (!lastEvent || lastEvent.type !== 'dns.query' || !lastEvent.payload) return
+    if (!lastEvent || lastEvent.type !== 'dns.query' || !lastEvent.payload || typeof lastEvent.payload !== 'object') {
+      return
+    }
     const raw = lastEvent.payload as Partial<DNSQueryEntry>
     if (!raw.domain) return
 
@@ -205,32 +209,29 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
     }
     try {
       const updated: DNSConfig = { ...config, user_rules: [...existing, rule] }
-      await apiFetch('/api/v1/dns/config', { method: 'PUT', body: JSON.stringify(updated) })
+      await api.dns.updateConfig(updated)
       setConfig(updated)
       setUserRulesText(updated.user_rules.join('\n'))
       showToast(
         `Added ${safeClient ? `client-scoped (${safeClient}) ` : 'global '}${allow ? 'allow' : 'block'} rule: ${rule}`,
       )
-    } catch (e: any) {
-      setError(e?.message || 'Failed to update rule')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to update rule'))
     }
   }
 
-  const toggleBlocklist = async (bl: BlocklistStatus) => {
+  const toggleBlocklist = async (bl: BlocklistInfo) => {
     try {
-      await apiFetch(`/api/v1/dns/blocklists/${encodeURIComponent(bl.id)}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          id: bl.id,
-          name: bl.name,
-          url: bl.url,
-          enabled: !bl.enabled,
-          refresh_interval_hours: bl.refresh_interval_hours || 24,
-        }),
+      await api.dns.updateBlocklist(bl.id, {
+        id: bl.id,
+        name: bl.name,
+        url: bl.url,
+        enabled: !bl.enabled,
+        refresh_interval_hours: bl.refresh_interval_hours || 24,
       })
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to update blocklist')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to update blocklist'))
     }
   }
 
@@ -238,29 +239,27 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
     e.preventDefault()
     if (!newList.name.trim() || !newList.url.trim()) return
     try {
-      await apiFetch('/api/v1/dns/blocklists', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newList.name.trim(),
-          url: newList.url.trim(),
-          enabled: true,
-          refresh_interval_hours: Number(newList.refresh_interval_hours) || 24,
-        }),
+      await api.dns.createBlocklist({
+        id: '',
+        name: newList.name.trim(),
+        url: newList.url.trim(),
+        enabled: true,
+        refresh_interval_hours: Number(newList.refresh_interval_hours) || 24,
       })
       setNewList({ name: '', url: '', refresh_interval_hours: 24 })
       showToast('Blocklist added')
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to add blocklist')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to add blocklist'))
     }
   }
 
   const deleteBlocklist = async (id: string) => {
     try {
-      await apiFetch(`/api/v1/dns/blocklists/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await api.dns.deleteBlocklist(id)
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete blocklist')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete blocklist'))
     }
   }
 
@@ -268,12 +267,12 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
     setRefreshingLists(true)
     setError(null)
     try {
-      const updated = await apiFetch<BlocklistStatus[]>('/api/v1/dns/blocklists/refresh', { method: 'POST' })
+      const updated = await api.dns.refreshBlocklists()
       if (Array.isArray(updated)) setBlocklists(updated)
       showToast('Blocklists refreshed')
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to refresh blocklists')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to refresh blocklists'))
     } finally {
       setRefreshingLists(false)
     }
@@ -290,12 +289,12 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
           .map((l) => l.trim())
           .filter(Boolean),
       }
-      await apiFetch('/api/v1/dns/config', { method: 'PUT', body: JSON.stringify(updated) })
+      await api.dns.updateConfig(updated)
       setConfig(updated)
       showToast('User rules & blocking settings saved')
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save user rules')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save user rules'))
     } finally {
       setSavingConfig(false)
     }
@@ -305,31 +304,29 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
     e.preventDefault()
     if (!newRec.domain.trim() || !newRec.value.trim()) return
     try {
-      await apiFetch('/api/v1/dns/records', {
-        method: 'POST',
-        body: JSON.stringify({
-          domain: newRec.domain.trim(),
-          type: newRec.type,
-          value: newRec.value.trim(),
-          ttl: Number(newRec.ttl) || 300,
-          enabled: true,
-          comment: newRec.comment.trim(),
-        }),
+      await api.dns.createRecord({
+        id: '',
+        domain: newRec.domain.trim(),
+        type: newRec.type,
+        value: newRec.value.trim(),
+        ttl: Number(newRec.ttl) || 300,
+        enabled: true,
+        comment: newRec.comment.trim(),
       })
       setNewRec({ domain: '', type: 'A', value: '', ttl: 300, comment: '' })
       showToast('DNS record created')
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to create record')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to create record'))
     }
   }
 
   const deleteRecord = async (id: string) => {
     try {
-      await apiFetch(`/api/v1/dns/records/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await api.dns.deleteRecord(id)
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete record')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete record'))
     }
   }
 
@@ -361,12 +358,12 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
           .map((s) => s.trim())
           .filter(Boolean),
       }
-      await apiFetch('/api/v1/dns/config', { method: 'PUT', body: JSON.stringify(updated) })
+      await api.dns.updateConfig(updated)
       setConfig(updated)
       showToast('Upstreams & LAN TLS configuration saved')
       await loadMeta()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to save DNS upstreams')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to save DNS upstreams'))
     } finally {
       setSavingConfig(false)
     }
@@ -378,17 +375,14 @@ export function DNSView({ refreshTick, lastEvent }: DNSViewProps) {
     setTesting(true)
     setError(null)
     try {
-      const res = await apiFetch<DNSTestResult>('/api/v1/dns/test', {
-        method: 'POST',
-        body: JSON.stringify({
-          domain: testDomain.trim(),
-          qtype: testQType,
-          client_ip: testClientIP.trim(),
-        }),
+      const res = await api.dns.test({
+        domain: testDomain.trim(),
+        qtype: testQType,
+        client_ip: testClientIP.trim() || undefined,
       })
       setTestResult(res)
-    } catch (e: any) {
-      setError(e?.message || 'DNS test failed')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'DNS test failed'))
     } finally {
       setTesting(false)
     }

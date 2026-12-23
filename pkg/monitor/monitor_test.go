@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/elee1766/shepherd/pkg/api"
 	"github.com/elee1766/shepherd/pkg/bus"
 	"github.com/elee1766/shepherd/pkg/metrics"
 	"github.com/elee1766/shepherd/pkg/model"
@@ -22,9 +21,6 @@ import (
 	"github.com/elee1766/shepherd/pkg/registry"
 	"github.com/elee1766/shepherd/pkg/store"
 )
-
-// Compile-time verification that *monitor.Service satisfies api.MonitorProvider.
-var _ api.MonitorProvider = (*monitor.Service)(nil)
 
 type scriptedConntrack struct {
 	mu      sync.Mutex
@@ -295,7 +291,7 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 	}
 
 	// Verify DeviceStats attribution
-	statsSlice := svc.DeviceStats().([]monitor.DeviceTrafficStats)
+	statsSlice := svc.DeviceStats()
 	byID := make(map[string]monitor.DeviceTrafficStats)
 	for _, d := range statsSlice {
 		byID[d.DeviceID] = d
@@ -327,7 +323,7 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 	}
 
 	// Verify DeviceFlows DNS domain correlation & sorting (youtube flow has higher bps than example.com)
-	deskFlows := svc.DeviceFlows("dev-desktop").([]monitor.FlowRecord)
+	deskFlows := svc.DeviceFlows("dev-desktop")
 	if len(deskFlows) != 2 {
 		t.Fatalf("desktop flows = %d, want 2", len(deskFlows))
 	}
@@ -338,13 +334,13 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 		t.Errorf("desktop flow[1] = %+v, want example.com rx_bps=4000", deskFlows[1])
 	}
 
-	phoneFlows := svc.DeviceFlows("dev-phone").([]monitor.FlowRecord)
+	phoneFlows := svc.DeviceFlows("dev-phone")
 	if len(phoneFlows) != 1 || phoneFlows[0].DstDomain != "cloudflare.com" || phoneFlows[0].Proto != "udp" {
 		t.Errorf("phone flows = %+v, want 1 udp flow to cloudflare.com", phoneFlows)
 	}
 
 	// Verify Overview & HostHealth
-	ov := svc.Overview().(monitor.OverviewSnapshot)
+	ov := svc.Overview()
 	if math.Abs(ov.TotalRxBps-16000) > 1e-6 || math.Abs(ov.TotalTxBps-4000) > 1e-6 {
 		t.Errorf("overview bps = (rx=%v, tx=%v), want (16000, 4000)", ov.TotalRxBps, ov.TotalTxBps)
 	}
@@ -608,10 +604,10 @@ func TestInboundDNATAndLifecycleStartStop(t *testing.T) {
 
 	// Inbound: Orig delta (+2000B) = Rx (1600 bps), Reply delta (+10000B) = Tx (8000 bps)
 	// Lookup must use canonical device ID (hostname fallback is not supported).
-	if stale := svc.DeviceFlows("desktop").([]monitor.FlowRecord); len(stale) != 0 {
+	if stale := svc.DeviceFlows("desktop"); len(stale) != 0 {
 		t.Fatalf("expected hostname lookup to return empty, got %+v", stale)
 	}
-	flows := svc.DeviceFlows("dev-desktop").([]monitor.FlowRecord)
+	flows := svc.DeviceFlows("dev-desktop")
 	if len(flows) != 1 {
 		t.Fatalf("expected 1 DNAT inbound flow for desktop, got %+v", flows)
 	}
@@ -658,8 +654,8 @@ func TestConntrackAccountingDetection(t *testing.T) {
 	if err := svc.SampleTraffic(ctx, t0); err != nil {
 		t.Fatalf("SampleTraffic (absent): %v", err)
 	}
-	hostSnap := svc.HostHealth().(monitor.HostHealthSnapshot)
-	ovSnap := svc.Overview().(monitor.OverviewSnapshot)
+	hostSnap := svc.HostHealth()
+	ovSnap := svc.Overview()
 	if hostSnap.ConntrackAccountingEnabled != nil || len(hostSnap.Warnings) != 0 {
 		t.Fatalf("absent file: got host acct=%v warnings=%v, want nil / empty", hostSnap.ConntrackAccountingEnabled, hostSnap.Warnings)
 	}
@@ -676,8 +672,8 @@ func TestConntrackAccountingDetection(t *testing.T) {
 	}
 	const wantWarning = "net.netfilter.nf_conntrack_acct is 0 — per-device traffic byte counters require running 'sysctl -w net.netfilter.nf_conntrack_acct=1' (and persisting in /etc/sysctl.d/99-shepherd.conf)"
 
-	hostSnap = svc.HostHealth().(monitor.HostHealthSnapshot)
-	ovSnap = svc.Overview().(monitor.OverviewSnapshot)
+	hostSnap = svc.HostHealth()
+	ovSnap = svc.Overview()
 	if hostSnap.ConntrackAccountingEnabled == nil || *hostSnap.ConntrackAccountingEnabled {
 		t.Fatalf("acct=0: host ConntrackAccountingEnabled = %v, want false", hostSnap.ConntrackAccountingEnabled)
 	}
@@ -706,8 +702,8 @@ func TestConntrackAccountingDetection(t *testing.T) {
 	if err := svc.SampleTraffic(ctx, t0.Add(20*time.Second)); err != nil {
 		t.Fatalf("SampleTraffic (1): %v", err)
 	}
-	hostSnap = svc.HostHealth().(monitor.HostHealthSnapshot)
-	ovSnap = svc.Overview().(monitor.OverviewSnapshot)
+	hostSnap = svc.HostHealth()
+	ovSnap = svc.Overview()
 	if hostSnap.ConntrackAccountingEnabled == nil || !*hostSnap.ConntrackAccountingEnabled {
 		t.Fatalf("acct=1: host ConntrackAccountingEnabled = %v, want true", hostSnap.ConntrackAccountingEnabled)
 	}

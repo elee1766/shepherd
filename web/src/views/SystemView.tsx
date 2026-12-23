@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Columns2,
   Copy,
   Database,
   Download,
+  ExternalLink,
   FileCode2,
   GitCompareArrows,
   History,
@@ -24,18 +26,18 @@ import {
 } from 'lucide-react'
 import {
   APITokenRecord,
-  CompactResponse,
   ConfigRevision,
   HostHealthSnapshot,
-  OverviewSnapshot,
+  RevisionDetailResponse,
   RevisionDiffResponse,
   StateDiff,
   UpgradeStatus,
   UserRecord,
   ValidationErrorItem,
-  apiFetch,
+  api,
   formatBps,
   formatBytes,
+  getErrorMessage,
   timeAgo,
 } from '../api'
 import { ProgressBar } from '../components/Charts'
@@ -150,7 +152,7 @@ function toSideBySide(lines: DiffLine[]): SideBySideRow[] {
 
 type SystemTab = 'yaml' | 'revisions' | 'auth' | 'host'
 
-function toYAML(val: any, indent = 0): string {
+function toYAML(val: unknown, indent = 0): string {
   const pad = '  '.repeat(indent)
   if (val === null || val === undefined) return 'null'
   if (typeof val === 'boolean' || typeof val === 'number') return String(val)
@@ -165,7 +167,7 @@ function toYAML(val: any, indent = 0): string {
     return val
       .map((item) => {
         if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
-          const entries = Object.entries(item)
+          const entries = Object.entries(item as Record<string, unknown>)
           if (entries.length === 0) return `${pad}- {}`
           const [firstK, firstV] = entries[0]
           const firstLine = `${pad}- ${firstK}: ${isScalarOrEmpty(firstV) ? toYAML(firstV, indent + 2) : '\n' + toYAML(firstV, indent + 2)}`
@@ -178,7 +180,7 @@ function toYAML(val: any, indent = 0): string {
       })
       .join('\n')
   }
-  const entries = Object.entries(val)
+  const entries = Object.entries(val as Record<string, unknown>)
   if (entries.length === 0) return '{}'
   return entries
     .map(([k, v]) => {
@@ -188,10 +190,10 @@ function toYAML(val: any, indent = 0): string {
     .join('\n')
 }
 
-function isScalarOrEmpty(v: any): boolean {
+function isScalarOrEmpty(v: unknown): boolean {
   if (v === null || v === undefined || typeof v !== 'object') return true
   if (Array.isArray(v)) return v.length === 0
-  return Object.keys(v).length === 0
+  return Object.keys(v as Record<string, unknown>).length === 0
 }
 
 export function SystemView({ refreshTick }: SystemViewProps) {
@@ -208,7 +210,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
   // Revisions tab state
   const [revisions, setRevisions] = useState<ConfigRevision[]>([])
-  const [inspectRev, setInspectRev] = useState<{ revision: ConfigRevision; state: any } | null>(null)
+  const [inspectRev, setInspectRev] = useState<RevisionDetailResponse | null>(null)
   const [confirmRollbackId, setConfirmRollbackId] = useState<number | null>(null)
   const [diffModalOpen, setDiffModalOpen] = useState(false)
   const [diffRevId, setDiffRevId] = useState<number | null>(null)
@@ -243,12 +245,12 @@ export function SystemView({ refreshTick }: SystemViewProps) {
   const loadYAML = useCallback(async () => {
     setYamlLoading(true)
     try {
-      const txt = await apiFetch<string>('/api/v1/state?format=yaml')
+      const txt = await api.state.getYAML()
       setYamlText(txt)
       setPlanDiff(null)
       setValErrors([])
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load declarative YAML')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load declarative YAML'))
     } finally {
       setYamlLoading(false)
     }
@@ -256,32 +258,29 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
   const loadRevisions = useCallback(async () => {
     try {
-      const list = await apiFetch<ConfigRevision[]>('/api/v1/revisions?limit=50')
+      const list = await api.revisions.list({ limit: 50 })
       setRevisions(Array.isArray(list) ? list : [])
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load revisions')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load revisions'))
     }
   }, [])
 
   const loadAuth = useCallback(async () => {
     try {
-      const [u, t] = await Promise.all([
-        apiFetch<UserRecord[]>('/api/v1/auth/users'),
-        apiFetch<APITokenRecord[]>('/api/v1/auth/tokens'),
-      ])
+      const [u, t] = await Promise.all([api.auth.listUsers(), api.auth.listTokens()])
       setUsers(Array.isArray(u) ? u : [])
       setTokens(Array.isArray(t) ? t : [])
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load users and API tokens')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load users and API tokens'))
     }
   }, [])
 
   const loadHostAndUpgrade = useCallback(async () => {
     try {
       const [hRes, uRes, ovRes] = await Promise.allSettled([
-        apiFetch<HostHealthSnapshot | { enabled: false }>('/api/v1/monitor/host'),
-        apiFetch<UpgradeStatus>('/api/v1/system/upgrade'),
-        apiFetch<OverviewSnapshot | { enabled: false }>('/api/v1/monitor/overview'),
+        api.monitor.host(),
+        api.system.upgradeStatus(),
+        api.monitor.overview(),
       ])
       if (hRes.status === 'fulfilled') {
         setHost(hRes.value && 'cpu_pct' in hRes.value ? hRes.value : null)
@@ -292,8 +291,8 @@ export function SystemView({ refreshTick }: SystemViewProps) {
       } else {
         setTelemetryDbBytes(null)
       }
-    } catch (e: any) {
-      setError(e?.message || 'Failed to load host/upgrade info')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to load host/upgrade info'))
     }
   }, [])
 
@@ -311,23 +310,14 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setPlanDiff(null)
     setValErrors([])
     try {
-      const res = await fetch('/api/v1/state/plan?format=yaml', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/yaml' },
-        body: yamlText,
-      })
-      const body = await res.json().catch(() => ({}))
-      if (res.status === 422 && Array.isArray(body.errors)) {
-        setValErrors(body.errors)
+      const outcome = await api.state.planYAML(yamlText)
+      if (!outcome.valid) {
+        setValErrors(outcome.errors)
         return
       }
-      if (!res.ok) {
-        throw new Error(body.error || `HTTP ${res.status}`)
-      }
-      setPlanDiff(body.diff || { changed: false, summary: 'no changes', changes: [] })
-    } catch (e: any) {
-      setError(e?.message || 'Plan failed')
+      setPlanDiff(outcome.diff)
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Plan failed'))
     } finally {
       setYamlLoading(false)
     }
@@ -338,28 +328,22 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setError(null)
     setValErrors([])
     try {
-      const sum = yamlSummary.trim()
-      const q = sum ? `?format=yaml&summary=${encodeURIComponent(sum)}` : '?format=yaml'
-      const res = await fetch(`/api/v1/state${q}`, {
-        method: 'PUT',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/yaml' },
-        body: yamlText,
-      })
-      const body = await res.json().catch(() => ({}))
-      if (res.status === 422 && Array.isArray(body.errors)) {
-        setValErrors(body.errors)
+      const outcome = await api.state.applyYAML(yamlText, yamlSummary.trim() || undefined)
+      if (!outcome.ok) {
+        setValErrors(outcome.errors)
         return
       }
-      if (!res.ok) {
-        throw new Error(body.error || `HTTP ${res.status}`)
-      }
+      const body = outcome.result
       setPlanDiff(body.diff || null)
       setYamlSummary('')
-      showToast(body.changed ? `Applied revision #${body.revision_id} (${body.diff?.summary || 'updated'})` : 'State already up to date (no changes)')
+      showToast(
+        body.changed
+          ? `Applied revision #${body.revision_id} (${body.diff?.summary || 'updated'})`
+          : 'State already up to date (no changes)',
+      )
       await loadRevisions()
-    } catch (e: any) {
-      setError(e?.message || 'Apply failed')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Apply failed'))
     } finally {
       setYamlLoading(false)
     }
@@ -377,10 +361,10 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
   const handleInspectRevision = async (id: number) => {
     try {
-      const data = await apiFetch<{ revision: ConfigRevision; state: any }>(`/api/v1/revisions/${id}`)
+      const data = await api.revisions.get(id)
       setInspectRev(data)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to inspect revision')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to inspect revision'))
     }
   }
 
@@ -388,13 +372,11 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setDiffLoading(true)
     setDiffError(null)
     try {
-      const url =
-        against === 'prev' ? `/api/v1/revisions/${id}/diff?against=prev` : `/api/v1/revisions/${id}/diff`
-      const data = await apiFetch<RevisionDiffResponse>(url)
+      const data = await api.revisions.diff(id, against === 'prev' ? { against: 'prev' } : undefined)
       setDiffData(data || null)
-    } catch (e: any) {
+    } catch (e: unknown) {
       setDiffData(null)
-      setDiffError(e?.message || 'Failed to load revision diff')
+      setDiffError(getErrorMessage(e, 'Failed to load revision diff'))
     } finally {
       setDiffLoading(false)
     }
@@ -418,15 +400,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setDownloadingBackup(true)
     setError(null)
     try {
-      const res = await fetch('/api/v1/system/backup', { credentials: 'include' })
-      if (!res.ok) {
-        const text = await res.text().catch(() => '')
-        throw new Error(text || `Backup download failed (HTTP ${res.status})`)
-      }
-      const blob = await res.blob()
-      const cd = res.headers.get('Content-Disposition') || ''
-      const match = /filename="?([^";]+)"?/i.exec(cd)
-      const filename = match?.[1] || `shepherd-config-${new Date().toISOString().slice(0, 10)}.db`
+      const { blob, filename } = await api.system.downloadBackup()
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
@@ -436,8 +410,8 @@ export function SystemView({ refreshTick }: SystemViewProps) {
       a.remove()
       URL.revokeObjectURL(url)
       showToast(`Downloaded config backup (${filename}, ${formatBytes(blob.size)})`)
-    } catch (e: any) {
-      setError(e?.message || 'Failed to download config backup')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to download config backup'))
     } finally {
       setDownloadingBackup(false)
     }
@@ -447,7 +421,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setCompactingDb(true)
     setError(null)
     try {
-      const res = await apiFetch<CompactResponse>('/api/v1/system/compact', { method: 'POST' })
+      const res = await api.system.compact()
       setLastCompactInfo({ reclaimed: res.reclaimed_bytes, after: res.after_bytes })
       setTelemetryDbBytes(res.after_bytes)
       showToast(
@@ -456,8 +430,8 @@ export function SystemView({ refreshTick }: SystemViewProps) {
           : 'Telemetry DB compacted (already optimal, 0 B reclaimed)',
       )
       await loadHostAndUpgrade()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to compact telemetry DB')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to compact telemetry DB'))
     } finally {
       setCompactingDb(false)
     }
@@ -465,15 +439,13 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
   const handleRollback = async (id: number) => {
     try {
-      const res = await apiFetch<{ revision?: ConfigRevision; diff?: StateDiff }>(`/api/v1/revisions/${id}/rollback`, {
-        method: 'POST',
-      })
+      const res = await api.revisions.rollback(id)
       setConfirmRollbackId(null)
       showToast(`Rolled back to revision #${id} (${res.diff?.summary || 'restored'})`)
       await loadRevisions()
       await loadYAML()
-    } catch (e: any) {
-      setError(e?.message || 'Rollback failed')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Rollback failed'))
     }
   }
 
@@ -481,21 +453,21 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     e.preventDefault()
     if (!newUser.username.trim() || !newUser.password) return
     try {
-      await apiFetch('/api/v1/auth/users', { method: 'POST', body: JSON.stringify(newUser) })
+      await api.auth.createUser(newUser)
       setNewUser({ username: '', password: '', role: 'readonly' })
       showToast('User created')
       await loadAuth()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to create user')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to create user'))
     }
   }
 
   const deleteUser = async (id: string) => {
     try {
-      await apiFetch(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await api.auth.deleteUser(id)
       await loadAuth()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to delete user')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to delete user'))
     }
   }
 
@@ -503,28 +475,25 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     e.preventDefault()
     if (!newToken.name.trim()) return
     try {
-      const res = await apiFetch<{ token: string; meta: APITokenRecord }>('/api/v1/auth/tokens', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newToken.name.trim(),
-          scope: newToken.scope,
-          expires_in_days: Number(newToken.expires_in_days) || 0,
-        }),
+      const res = await api.auth.createToken({
+        name: newToken.name.trim(),
+        scope: newToken.scope,
+        expires_in_days: Number(newToken.expires_in_days) || 0,
       })
       setCreatedRawToken(res.token)
       setNewToken({ name: '', scope: 'readonly', expires_in_days: 90 })
       await loadAuth()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to create API token')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to create API token'))
     }
   }
 
   const deleteToken = async (id: string) => {
     try {
-      await apiFetch(`/api/v1/auth/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      await api.auth.deleteToken(id)
       await loadAuth()
-    } catch (e: any) {
-      setError(e?.message || 'Failed to revoke token')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Failed to revoke token'))
     }
   }
 
@@ -532,14 +501,11 @@ export function SystemView({ refreshTick }: SystemViewProps) {
     setUpgrading(true)
     setError(null)
     try {
-      await apiFetch('/api/v1/system/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({ binary_path: upgradeBinaryPath.trim() }),
-      })
+      await api.system.triggerUpgrade({ binary_path: upgradeBinaryPath.trim() || undefined })
       showToast('Zero-downtime upgrade initiated')
       await loadHostAndUpgrade()
-    } catch (e: any) {
-      setError(e?.message || 'Upgrade trigger failed')
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, 'Upgrade trigger failed'))
     } finally {
       setUpgrading(false)
     }
@@ -567,7 +533,7 @@ export function SystemView({ refreshTick }: SystemViewProps) {
       )}
 
       {/* Sub-tabs */}
-      <div className="card p-3.5">
+      <div className="card p-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
           {(
             [
@@ -591,6 +557,18 @@ export function SystemView({ refreshTick }: SystemViewProps) {
             </button>
           ))}
         </div>
+
+        <a
+          href="/docs"
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:border-blue-500/40 hover:text-blue-500 dark:border-slate-800 dark:text-slate-400 dark:hover:border-blue-500/40 dark:hover:text-blue-400"
+          title="Open interactive OpenAPI 3.1 API documentation"
+        >
+          <BookOpen className="h-3.5 w-3.5" />
+          API Docs
+          <ExternalLink className="h-3 w-3 opacity-70" />
+        </a>
       </div>
 
       {/* TAB 1: Declarative YAML */}

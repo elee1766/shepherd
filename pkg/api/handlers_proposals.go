@@ -1,238 +1,359 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
+	"github.com/danielgtaylor/huma/v2"
+
+	"github.com/elee1766/shepherd/pkg/auth"
 	"github.com/elee1766/shepherd/pkg/model"
+	"github.com/elee1766/shepherd/pkg/reconcile"
 	"github.com/elee1766/shepherd/pkg/registry"
 	"github.com/elee1766/shepherd/pkg/store"
 )
 
-// --- Proposals ---
-
-func (s *Server) handleListProposals(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	status := strings.TrimSpace(q.Get("status"))
-	kind := strings.TrimSpace(q.Get("kind"))
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	list, err := s.deps.Stores.Config.ListProposals(r.Context(), status, kind, limit)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, list)
+type SubmitProposalRequest struct {
+	ID         string          `json:"id,omitempty" doc:"Optional proposal ID; generated if omitted"`
+	Kind       string          `json:"kind" doc:"Mutation kind (upsert_device, delete_device, upsert_dns_record, delete_dns_record, add_user_rule, remove_user_rule, upsert_group, delete_group, upsert_network, delete_network, upsert_infra_node, delete_infra_node, upsert_device_link, delete_device_link)"`
+	TargetKey  string          `json:"target_key,omitempty" doc:"Optional target entity key for cross-proposal conflict detection"`
+	Payload    json.RawMessage `json:"payload" doc:"JSON payload matching the proposal kind"`
+	Summary    string          `json:"summary,omitempty" doc:"Short human-readable summary of the suggested edit"`
+	Rationale  string          `json:"rationale,omitempty" doc:"Explanation or evidence supporting the suggestion"`
+	Confidence float64         `json:"confidence,omitempty" doc:"Agent confidence score between 0.0 and 1.0"`
+	FlagID     string          `json:"flag_id,omitempty" doc:"Optional data quality flag ID addressed by this proposal"`
 }
 
-func (s *Server) handleGetProposal(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, err := s.deps.Stores.Config.GetProposal(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "proposal not found")
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, p)
+type ReviewNoteRequest struct {
+	Note string `json:"note,omitempty" doc:"Optional reviewer note"`
 }
 
-func (s *Server) handleSubmitProposal(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Reconcile == nil {
-		writeErr(w, http.StatusServiceUnavailable, "reconciliation engine not active")
-		return
-	}
-	var p model.Proposal
-	if err := decodeJSON(r, &p); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(p.Kind) == "" {
-		writeErr(w, http.StatusBadRequest, "kind is required")
-		return
-	}
-	created, err := s.deps.Reconcile.SubmitProposal(r.Context(), p, s.actor(r))
-	if err != nil {
-		writeReconcileErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, created)
+type CreateFlagRequest struct {
+	ID         string `json:"id,omitempty" doc:"Optional flag ID; generated if omitted"`
+	TargetKind string `json:"target_kind" doc:"Entity kind (device, network, dns_record, group, infra_node, device_link, dns_config)"`
+	TargetID   string `json:"target_id" doc:"Identifier of the flagged entity"`
+	Field      string `json:"field,omitempty" doc:"Optional specific field name"`
+	Reason     string `json:"reason,omitempty" doc:"Flag reason (outdated, possibly_incorrect, stale, duplicate, missing_metadata)"`
+	Note       string `json:"note,omitempty" doc:"Explanation of what appears outdated or incorrect"`
 }
 
-func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Reconcile == nil {
-		writeErr(w, http.StatusServiceUnavailable, "reconciliation engine not active")
-		return
-	}
-	var req struct {
-		Note string `json:"note"`
-	}
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	updated, err := s.deps.Reconcile.ApproveProposal(r.Context(), r.PathValue("id"), s.actor(r), req.Note)
-	if err != nil {
-		writeReconcileErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
+type ResolveFlagRequest struct {
+	Status string `json:"status,omitempty" doc:"Target status: resolved, dismissed, open, or in_review (default resolved)"`
+	Note   string `json:"note,omitempty" doc:"Optional resolution note"`
 }
 
-func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Reconcile == nil {
-		writeErr(w, http.StatusServiceUnavailable, "reconciliation engine not active")
-		return
-	}
-	var req struct {
-		Note string `json:"note"`
-	}
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	updated, err := s.deps.Reconcile.RejectProposal(r.Context(), r.PathValue("id"), s.actor(r), req.Note)
-	if err != nil {
-		writeReconcileErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
+func (s *Server) registerProposalRoutes() {
+	// --- Proposals ---
 
-// --- Reconciliation Trigger & Policy Config ---
-
-func (s *Server) handleRunReconcile(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Reconcile == nil {
-		writeErr(w, http.StatusServiceUnavailable, "reconciliation engine not active")
-		return
-	}
-	res, err := s.deps.Reconcile.ReconcileOnce(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleGetReconcileConfig(w http.ResponseWriter, r *http.Request) {
-	st, _ := s.deps.Registry.State()
-	writeJSON(w, http.StatusOK, st.Reconcile)
-}
-
-func (s *Server) handleUpdateReconcileConfig(w http.ResponseWriter, r *http.Request) {
-	var cfg model.ReconcileConfig
-	if err := decodeJSON(r, &cfg); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	_, err := s.deps.Registry.Mutate(r.Context(), s.actor(r), "update reconcile config", func(st *model.DesiredState) error {
-		st.Reconcile = cfg
-		return nil
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "listProposals",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/proposals",
+		Summary:     "List pending, validated, conflicted, and resolved agent proposals",
+		Description: "Required scope: readonly.",
+		Tags:        []string{"Proposals"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeReadOnly),
+	}, func(ctx context.Context, in *struct {
+		Status string `query:"status" doc:"Filter by status (active, pending, validated, invalid, conflicted, applied, rejected, superseded)"`
+		Kind   string `query:"kind" doc:"Filter by proposal kind"`
+		Limit  int    `query:"limit" doc:"Maximum proposals to return"`
+	}) (*struct{ Body []model.Proposal }, error) {
+		list, err := s.deps.Stores.Config.ListProposals(ctx, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Limit)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body []model.Proposal }{Body: nonNilSlice(list)}, nil
 	})
-	if err != nil {
-		writeMutationErr(w, err)
-		return
-	}
-	st, _ := s.deps.Registry.State()
-	writeJSON(w, http.StatusOK, st.Reconcile)
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "getProposal",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/proposals/{id}",
+		Summary:     "Get a single proposal by ID",
+		Description: "Required scope: readonly.",
+		Tags:        []string{"Proposals"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeReadOnly),
+	}, func(ctx context.Context, in *PathIDInput) (*struct{ Body *model.Proposal }, error) {
+		p, err := s.deps.Stores.Config.GetProposal(ctx, in.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, huma.Error404NotFound("proposal not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body *model.Proposal }{Body: p}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID:      "submitProposal",
+		Method:           http.MethodPost,
+		Path:             "/api/v1/proposals",
+		Summary:          "Submit a non-confirmed suggested edit or addition for reconciliation",
+		Description:      "Required scope: propose (or admin).",
+		Tags:             []string{"Proposals"},
+		Security:         authSecurity,
+		Middlewares:      s.requireScope(auth.ScopePropose),
+		DefaultStatus:    http.StatusCreated,
+		SkipValidateBody: true,
+	}, func(ctx context.Context, in *struct{ Body SubmitProposalRequest }) (*struct{ Body *model.Proposal }, error) {
+		if s.deps.Reconcile == nil {
+			return nil, huma.Error503ServiceUnavailable("reconciliation engine not active")
+		}
+		if strings.TrimSpace(in.Body.Kind) == "" {
+			return nil, huma.Error400BadRequest("kind is required")
+		}
+		p := model.Proposal{
+			ID:         in.Body.ID,
+			Kind:       in.Body.Kind,
+			TargetKey:  in.Body.TargetKey,
+			Payload:    in.Body.Payload,
+			Summary:    in.Body.Summary,
+			Rationale:  in.Body.Rationale,
+			Confidence: in.Body.Confidence,
+			FlagID:     in.Body.FlagID,
+		}
+		created, err := s.deps.Reconcile.SubmitProposal(ctx, p, actorFromCtx(ctx))
+		if err != nil {
+			return nil, reconcileErr(err)
+		}
+		return &struct{ Body *model.Proposal }{Body: created}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "approveProposal",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/proposals/{id}/approve",
+		Summary:     "Approve and atomically apply a proposal to live desired state",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Proposals"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, in *struct {
+		ID   string `path:"id"`
+		Body *ReviewNoteRequest
+	}) (*struct{ Body *model.Proposal }, error) {
+		if s.deps.Reconcile == nil {
+			return nil, huma.Error503ServiceUnavailable("reconciliation engine not active")
+		}
+		note := ""
+		if in.Body != nil {
+			note = in.Body.Note
+		}
+		updated, err := s.deps.Reconcile.ApproveProposal(ctx, in.ID, actorFromCtx(ctx), note)
+		if err != nil {
+			return nil, reconcileErr(err)
+		}
+		return &struct{ Body *model.Proposal }{Body: updated}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "rejectProposal",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/proposals/{id}/reject",
+		Summary:     "Reject a pending or conflicted proposal",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Proposals"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, in *struct {
+		ID   string `path:"id"`
+		Body *ReviewNoteRequest
+	}) (*struct{ Body *model.Proposal }, error) {
+		if s.deps.Reconcile == nil {
+			return nil, huma.Error503ServiceUnavailable("reconciliation engine not active")
+		}
+		note := ""
+		if in.Body != nil {
+			note = in.Body.Note
+		}
+		updated, err := s.deps.Reconcile.RejectProposal(ctx, in.ID, actorFromCtx(ctx), note)
+		if err != nil {
+			return nil, reconcileErr(err)
+		}
+		return &struct{ Body *model.Proposal }{Body: updated}, nil
+	})
+
+	// --- Reconciliation Trigger & Policy Config ---
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "runReconcile",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/reconcile/run",
+		Summary:     "Trigger an immediate background reconciliation pass over active proposals",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Proposals"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body reconcile.ReconcileSummary }, error) {
+		if s.deps.Reconcile == nil {
+			return nil, huma.Error503ServiceUnavailable("reconciliation engine not active")
+		}
+		res, err := s.deps.Reconcile.ReconcileOnce(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body reconcile.ReconcileSummary }{Body: res}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "getReconcileConfig",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/reconcile/config",
+		Summary:     "Get background reconciliation and auto-apply policy configuration",
+		Description: "Required scope: readonly.",
+		Tags:        []string{"Proposals"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeReadOnly),
+	}, func(ctx context.Context, _ *struct{}) (*struct{ Body model.ReconcileConfig }, error) {
+		st, _ := s.deps.Registry.State()
+		return &struct{ Body model.ReconcileConfig }{Body: st.Reconcile}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID:      "updateReconcileConfig",
+		Method:           http.MethodPut,
+		Path:             "/api/v1/reconcile/config",
+		Summary:          "Update background reconciliation and auto-apply policy configuration",
+		Description:      "Required scope: admin.",
+		Tags:             []string{"Proposals"},
+		Security:         authSecurity,
+		Middlewares:      s.requireScope(auth.ScopeAdmin),
+		SkipValidateBody: true,
+	}, func(ctx context.Context, in *struct{ Body model.ReconcileConfig }) (*struct{ Body model.ReconcileConfig }, error) {
+		_, err := s.deps.Registry.Mutate(ctx, actorFromCtx(ctx), "update reconcile config", func(st *model.DesiredState) error {
+			st.Reconcile = in.Body
+			return nil
+		})
+		if err != nil {
+			return nil, mutationErr(err)
+		}
+		st, _ := s.deps.Registry.State()
+		return &struct{ Body model.ReconcileConfig }{Body: st.Reconcile}, nil
+	})
+
+	// --- Data Quality Flags ---
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "listFlags",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/flags",
+		Summary:     "List data quality flags marking potentially outdated or incorrect registry records",
+		Description: "Required scope: readonly.",
+		Tags:        []string{"Flags"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeReadOnly),
+	}, func(ctx context.Context, in *struct {
+		Status     string `query:"status" doc:"Filter by status (active, open, in_review, resolved, dismissed)"`
+		TargetKind string `query:"target_kind" doc:"Filter by target entity kind"`
+		TargetID   string `query:"target_id" doc:"Filter by target entity ID"`
+		Limit      int    `query:"limit" doc:"Maximum flags to return"`
+	}) (*struct{ Body []model.DataFlag }, error) {
+		list, err := s.deps.Stores.Config.ListDataFlags(
+			ctx,
+			strings.TrimSpace(in.Status),
+			strings.TrimSpace(in.TargetKind),
+			strings.TrimSpace(in.TargetID),
+			in.Limit,
+		)
+		if err != nil {
+			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		return &struct{ Body []model.DataFlag }{Body: nonNilSlice(list)}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID:      "createFlag",
+		Method:           http.MethodPost,
+		Path:             "/api/v1/flags",
+		Summary:          "Flag an existing registry record as outdated or possibly incorrect",
+		Description:      "Required scope: propose (or admin).",
+		Tags:             []string{"Flags"},
+		Security:         authSecurity,
+		Middlewares:      s.requireScope(auth.ScopePropose),
+		DefaultStatus:    http.StatusCreated,
+		SkipValidateBody: true,
+	}, func(ctx context.Context, in *struct{ Body CreateFlagRequest }) (*struct{ Body *model.DataFlag }, error) {
+		if s.deps.Reconcile == nil {
+			return nil, huma.Error503ServiceUnavailable("reconciliation engine not active")
+		}
+		if strings.TrimSpace(in.Body.TargetKind) == "" {
+			return nil, huma.Error400BadRequest("target_kind is required")
+		}
+		if strings.TrimSpace(in.Body.TargetID) == "" {
+			return nil, huma.Error400BadRequest("target_id is required")
+		}
+		f := model.DataFlag{
+			ID:         in.Body.ID,
+			TargetKind: in.Body.TargetKind,
+			TargetID:   in.Body.TargetID,
+			Field:      in.Body.Field,
+			Reason:     in.Body.Reason,
+			Note:       in.Body.Note,
+		}
+		created, err := s.deps.Reconcile.FlagData(ctx, f, actorFromCtx(ctx))
+		if err != nil {
+			return nil, reconcileErr(err)
+		}
+		return &struct{ Body *model.DataFlag }{Body: created}, nil
+	})
+
+	huma.Register(s.humaAPI, huma.Operation{
+		OperationID: "resolveFlag",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/flags/{id}/resolve",
+		Summary:     "Update the resolution status of a data quality flag",
+		Description: "Required scope: admin.",
+		Tags:        []string{"Flags"},
+		Security:    authSecurity,
+		Middlewares: s.requireScope(auth.ScopeAdmin),
+	}, func(ctx context.Context, in *struct {
+		ID   string `path:"id"`
+		Body *ResolveFlagRequest
+	}) (*struct{ Body *model.DataFlag }, error) {
+		if s.deps.Reconcile == nil {
+			return nil, huma.Error503ServiceUnavailable("reconciliation engine not active")
+		}
+		status := ""
+		note := ""
+		if in.Body != nil {
+			status = strings.TrimSpace(in.Body.Status)
+			note = in.Body.Note
+		}
+		if status == "" {
+			status = model.FlagStatusResolved
+		}
+		switch status {
+		case model.FlagStatusResolved, model.FlagStatusDismissed, model.FlagStatusOpen, model.FlagStatusInReview:
+		default:
+			return nil, huma.Error400BadRequest("status must be resolved, dismissed, open, or in_review")
+		}
+		updated, err := s.deps.Reconcile.ResolveFlag(ctx, in.ID, status, actorFromCtx(ctx), note)
+		if err != nil {
+			return nil, reconcileErr(err)
+		}
+		return &struct{ Body *model.DataFlag }{Body: updated}, nil
+	})
 }
 
-// --- Data Quality Flags ---
-
-func (s *Server) handleListFlags(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	status := strings.TrimSpace(q.Get("status"))
-	targetKind := strings.TrimSpace(q.Get("target_kind"))
-	targetID := strings.TrimSpace(q.Get("target_id"))
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	list, err := s.deps.Stores.Config.ListDataFlags(r.Context(), status, targetKind, targetID, limit)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, list)
-}
-
-func (s *Server) handleCreateFlag(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Reconcile == nil {
-		writeErr(w, http.StatusServiceUnavailable, "reconciliation engine not active")
-		return
-	}
-	var f model.DataFlag
-	if err := decodeJSON(r, &f); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(f.TargetKind) == "" {
-		writeErr(w, http.StatusBadRequest, "target_kind is required")
-		return
-	}
-	if strings.TrimSpace(f.TargetID) == "" {
-		writeErr(w, http.StatusBadRequest, "target_id is required")
-		return
-	}
-	created, err := s.deps.Reconcile.FlagData(r.Context(), f, s.actor(r))
-	if err != nil {
-		writeReconcileErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, created)
-}
-
-func (s *Server) handleResolveFlag(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Reconcile == nil {
-		writeErr(w, http.StatusServiceUnavailable, "reconciliation engine not active")
-		return
-	}
-	var req struct {
-		Status string `json:"status"`
-		Note   string `json:"note"`
-	}
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	status := strings.TrimSpace(req.Status)
-	if status == "" {
-		status = model.FlagStatusResolved
-	}
-	switch status {
-	case model.FlagStatusResolved, model.FlagStatusDismissed, model.FlagStatusOpen, model.FlagStatusInReview:
-	default:
-		writeErr(w, http.StatusBadRequest, "status must be resolved, dismissed, open, or in_review")
-		return
-	}
-	updated, err := s.deps.Reconcile.ResolveFlag(r.Context(), r.PathValue("id"), status, s.actor(r), req.Note)
-	if err != nil {
-		writeReconcileErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
-
-func decodeOptionalJSON(r *http.Request, dst any) error {
-	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
-	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	return nil
-}
-
-func writeReconcileErr(w http.ResponseWriter, err error) {
+func reconcileErr(err error) error {
 	var valErrs registry.ValidationErrors
 	if errors.As(err, &valErrs) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation failed", "errors": valErrs})
-		return
+		details := make([]error, 0, len(valErrs))
+		for _, ve := range valErrs {
+			details = append(details, &huma.ErrorDetail{
+				Location: ve.Path,
+				Message:  ve.Message,
+			})
+		}
+		return huma.Error422UnprocessableEntity("validation failed", details...)
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err.Error())
-		return
+		return huma.Error404NotFound(err.Error())
 	}
-	writeErr(w, http.StatusBadRequest, err.Error())
+	return huma.Error400BadRequest(err.Error())
 }
