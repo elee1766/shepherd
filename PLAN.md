@@ -37,7 +37,7 @@ Update checkboxes as each milestone passes all its Definition of Done verificati
   - DoH / DoT / DNSCrypt (`sdns://`) / UDP upstreams (`parallel`/`fastest`/`round-robin` + `fallback` + `bootstrap`), LRU cache + singleflight, bounded query log
   - *Gate:* `go test -race ./internal/dns/...` passes; wire tests + filter rule tests + dead-upstream non-stalling stress test green.
 
-- [ ] **M3 — DHCPv4, DHCPv6, IPv6 Router Advertisements & Discovery**
+- [x] **M3 — DHCPv4, DHCPv6, IPv6 Router Advertisements & Discovery**
   - DHCPv4 server (known/unknown pools, reservations, authoritative NAKs, ARP probe, persistent leases)
   - DHCPv6 server (stateful IA_NA + stateless Info-Req, PD prefix tracking, DUID↔MAC correlation)
   - Native ICMPv6 RA daemon (`mdlayher/ndp`, M/O flags, RDNSS, DNSSL, dynamic PD prefix + graceful deprecation)
