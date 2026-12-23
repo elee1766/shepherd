@@ -75,7 +75,7 @@ EOF
 Run the Jelly importer against the live read-only config files (either via CLI or via the Web UI Importer tab in Phase 2):
 
 ```bash
-ssh root@jelly 'shepherd import \
+ssh root@jelly 'shepherd-import \
   --kea4 /root/shepherd-migration-backup/kea-dhcp4.conf \
   --kea6 /root/shepherd-migration-backup/kea-dhcp6.conf \
   --adguard /root/shepherd-migration-backup/AdGuardHome.yaml \

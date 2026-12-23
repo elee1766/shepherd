@@ -1,11 +1,12 @@
 BINARY := shepherd
+IMPORT_BINARY := shepherd-import
 MODULE := github.com/elee1766/shepherd
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build build-alpine web-build test test-short vet check clean
+.PHONY: all build build-import build-alpine build-import-alpine web-build test test-short vet check clean
 
-all: web-build build
+all: web-build build build-import
 
 web-build:
 	@if [ -f web/package.json ]; then \
@@ -15,8 +16,14 @@ web-build:
 build:
 	go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/shepherd
 
+build-import:
+	go build -ldflags "$(LDFLAGS)" -o bin/$(IMPORT_BINARY) ./cmd/shepherd-import
+
 build-alpine: web-build
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-amd64 ./cmd/shepherd
+
+build-import-alpine:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(IMPORT_BINARY)-linux-amd64 ./cmd/shepherd-import
 
 test:
 	go test -race -count=1 ./...
@@ -30,4 +37,5 @@ vet:
 check: vet test
 
 clean:
-	rm -rf bin/ dist/ web/dist/
+	rm -rf bin/ dist/ web/dist/*
+	@touch web/dist/.gitkeep
