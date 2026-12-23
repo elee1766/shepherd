@@ -52,7 +52,7 @@ Update checkboxes as each milestone passes all its Definition of Done verificati
   - In-UI alert rules engine (new unknown device, watched offline, upstream down, WAN drop/prefix change, pool threshold, blocklist fail, disk quota) + feed & acknowledge/mute APIs
   - *Gate:* `go test -race ./internal/monitor/... ./internal/metrics/... ./internal/alerts/...` passes; attribution, rollup, `/metrics`, and alert lifecycle tests green.
 
-- [ ] **M5 — Network Topology Engine (LLDP + Zyxel Switch/AP SNMP + Manual)**
+- [x] **M5 — Network Topology Engine (LLDP + Zyxel Switch/AP SNMP + Manual)**
   - Topology graph builder (WAN → router → interfaces → Zyxel switch/AP & manual infra → clients) with live status & bandwidth edge weights
   - Passive LLDP/CDP frame decoder + SNMP v2c/v3 poller (`IF-MIB`, `BRIDGE-MIB`, `Q-BRIDGE-MIB`, `LLDP-MIB`, Zyxel wireless client MIBs)
   - Trunk vs. access port disambiguation + manual/annotated nodes & links
