@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,21 +64,123 @@ type Server struct {
 	errorQueries   atomic.Uint64
 	latencySumUs   atomic.Uint64
 
-	statsMu    sync.Mutex
-	topDomains map[string]uint64
-	topBlocked map[string]uint64
-	topClients map[string]uint64
+	statsMu     sync.Mutex
+	topDomains  map[string]uint64
+	topBlocked  map[string]uint64
+	topClients  map[string]uint64
+	deviceStats map[string]*DeviceDNSStats
 
 	// Running listeners
-	srvMu      sync.Mutex
-	dnsServers []*mdns.Server
-	udpConns   []net.PacketConn
-	tcpListens []net.Listener
-	dotListens []net.Listener
+	rebindMu  sync.Mutex
+	srvMu     sync.Mutex
+	selfBound bool
+	boundSpec listenerSpec
+	listeners []*managedListener
+	stopped   bool
 
 	stopCh chan struct{}
 	bgOnce sync.Once
 	wg     sync.WaitGroup
+}
+
+type listenerSpec struct {
+	Enabled         bool
+	ListenAddresses []string
+	Port            int
+	DoTEnabled      bool
+	DoTPort         int
+}
+
+func specFromDNSConfig(cfg model.DNSConfig) listenerSpec {
+	addrs := make([]string, 0, len(cfg.ListenAddresses))
+	for _, a := range cfg.ListenAddresses {
+		a = strings.TrimSpace(a)
+		if a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	if len(addrs) == 0 {
+		addrs = []string{"0.0.0.0"}
+	}
+	sort.Strings(addrs)
+	addrs = slices.Compact(addrs)
+	return listenerSpec{
+		Enabled:         cfg.Enabled,
+		ListenAddresses: addrs,
+		Port:            cfg.Port,
+		DoTEnabled:      cfg.DoTEnabled,
+		DoTPort:         cfg.DoTPort,
+	}
+}
+
+func (a listenerSpec) equal(b listenerSpec) bool {
+	return a.Enabled == b.Enabled &&
+		a.Port == b.Port &&
+		a.DoTEnabled == b.DoTEnabled &&
+		a.DoTPort == b.DoTPort &&
+		slices.Equal(a.ListenAddresses, b.ListenAddresses)
+}
+
+type listenerTarget struct {
+	key   string
+	proto string // "udp", "tcp", "dot"
+	addr  string
+	port  int
+}
+
+func desiredTargetsForSpec(spec listenerSpec) []listenerTarget {
+	if !spec.Enabled {
+		return nil
+	}
+	var out []listenerTarget
+	for _, host := range spec.ListenAddresses {
+		addr := net.JoinHostPort(host, strconv.Itoa(spec.Port))
+		out = append(out,
+			listenerTarget{key: "udp|" + addr, proto: "udp", addr: addr, port: spec.Port},
+			listenerTarget{key: "tcp|" + addr, proto: "tcp", addr: addr, port: spec.Port},
+		)
+		if spec.DoTEnabled {
+			dotAddr := net.JoinHostPort(host, strconv.Itoa(spec.DoTPort))
+			out = append(out, listenerTarget{key: "dot|" + dotAddr, proto: "dot", addr: dotAddr, port: spec.DoTPort})
+		}
+	}
+	return out
+}
+
+type managedListener struct {
+	key   string
+	proto string // "udp", "tcp", "dot"
+	addr  string
+	port  int
+	srv   *mdns.Server
+	udpPC net.PacketConn
+	tcpLN net.Listener
+}
+
+func (m *managedListener) closeRaw() {
+	if m.udpPC != nil {
+		_ = m.udpPC.Close()
+	}
+	if m.tcpLN != nil {
+		_ = m.tcpLN.Close()
+	}
+}
+
+func (m *managedListener) transportFamily() string {
+	if m.proto == "udp" {
+		return "udp"
+	}
+	return "tcp"
+}
+
+type DeviceDNSStats struct {
+	DeviceID       string    `json:"device_id"`
+	ClientIP       string    `json:"client_ip"`
+	Hostname       string    `json:"hostname"`
+	TotalQueries   uint64    `json:"total_queries"`
+	BlockedQueries uint64    `json:"blocked_queries"`
+	BlockedPct     float64   `json:"blocked_pct"`
+	LastQueryAt    time.Time `json:"last_query_at,omitempty"`
 }
 
 type clientBucket struct {
@@ -153,6 +256,7 @@ func NewServer(ctx context.Context, dataDir string, reg *registry.Manager, store
 		topDomains:     make(map[string]uint64),
 		topBlocked:     make(map[string]uint64),
 		topClients:     make(map[string]uint64),
+		deviceStats:    make(map[string]*DeviceDNSStats),
 		stopCh:         make(chan struct{}),
 	}
 
@@ -160,6 +264,7 @@ func NewServer(ctx context.Context, dataDir string, reg *registry.Manager, store
 		tlsMgr.Close()
 		return nil, err
 	}
+	s.hydrateStats(ctx)
 	return s, nil
 }
 
@@ -191,135 +296,327 @@ func (s *Server) UpdateObservedIPv6(ctx context.Context, deviceID string, addrs 
 // Start binds configured UDP/TCP/DoT listeners and starts background loops.
 func (s *Server) Start(ctx context.Context) error {
 	st, _ := s.reg.State()
-	if !st.DNS.Enabled {
-		s.startBackgroundLoops(ctx)
-		return nil
-	}
+	spec := specFromDNSConfig(st.DNS)
 
-	var l Listeners
-	addrs := st.DNS.ListenAddresses
-	if len(addrs) == 0 {
-		addrs = []string{"0.0.0.0"}
-	}
-	for _, host := range addrs {
-		addr := net.JoinHostPort(host, strconv.Itoa(st.DNS.Port))
-		pc, err := net.ListenPacket("udp", addr)
-		if err != nil {
-			s.closeListeners(l)
-			return fmt.Errorf("listen udp %s: %w", addr, err)
-		}
-		l.UDP = append(l.UDP, pc)
+	s.rebindMu.Lock()
+	defer s.rebindMu.Unlock()
 
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			s.closeListeners(l)
-			return fmt.Errorf("listen tcp %s: %w", addr, err)
-		}
-		l.TCP = append(l.TCP, ln)
-
-		if st.DNS.DoTEnabled {
-			dotAddr := net.JoinHostPort(host, strconv.Itoa(st.DNS.DoTPort))
-			dln, err := net.Listen("tcp", dotAddr)
-			if err != nil {
-				s.closeListeners(l)
-				return fmt.Errorf("listen dot %s: %w", dotAddr, err)
-			}
-			l.DoT = append(l.DoT, dln)
-		}
-	}
-	return s.StartWithListeners(ctx, l)
-}
-
-// StartWithListeners runs UDP/TCP/DoT DNS servers on pre-bound sockets.
-func (s *Server) StartWithListeners(ctx context.Context, l Listeners) error {
 	s.srvMu.Lock()
-	s.udpConns = l.UDP
-	s.tcpListens = l.TCP
-	s.dotListens = l.DoT
+	if s.stopped {
+		s.srvMu.Unlock()
+		return errors.New("dns server already stopped")
+	}
+	s.selfBound = true
+	s.srvMu.Unlock()
 
-	for _, pc := range l.UDP {
-		ds := &mdns.Server{
-			PacketConn:   pc,
-			Handler:      mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) { s.serveDNS(w, r, "udp") }),
-			ReadTimeout:  5 * time.Second,
-			WriteTimeout: 5 * time.Second,
+	if spec.Enabled {
+		added, err := s.bindTargets(desiredTargetsForSpec(spec))
+		if err != nil {
+			return err
 		}
-		s.dnsServers = append(s.dnsServers, ds)
-		s.wg.Add(1)
-		go func(srv *mdns.Server) {
-			defer s.wg.Done()
-			if err := srv.ActivateAndServe(); err != nil {
-				s.logger.Debug("udp dns server stopped", "err", err)
-			}
-		}(ds)
+		if err := s.activateManagedListeners(added); err != nil {
+			return err
+		}
 	}
 
-	for _, ln := range l.TCP {
-		ds := &mdns.Server{
-			Listener:     ln,
-			Handler:      mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) { s.serveDNS(w, r, "tcp") }),
-			ReadTimeout:  5 * time.Second,
-			WriteTimeout: 5 * time.Second,
-			IdleTimeout:  func() time.Duration { return 10 * time.Second },
-		}
-		s.dnsServers = append(s.dnsServers, ds)
-		s.wg.Add(1)
-		go func(srv *mdns.Server) {
-			defer s.wg.Done()
-			if err := srv.ActivateAndServe(); err != nil {
-				s.logger.Debug("tcp dns server stopped", "err", err)
-			}
-		}(ds)
-	}
-
-	for _, ln := range l.DoT {
-		tlsLn := tls.NewListener(ln, s.tlsMgr.TLSConfig())
-		ds := &mdns.Server{
-			Listener:     tlsLn,
-			Net:          "tcp-tls",
-			Handler:      mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) { s.serveDNS(w, r, "dot") }),
-			ReadTimeout:  5 * time.Second,
-			WriteTimeout: 5 * time.Second,
-			IdleTimeout:  func() time.Duration { return 15 * time.Second },
-		}
-		s.dnsServers = append(s.dnsServers, ds)
-		s.wg.Add(1)
-		go func(srv *mdns.Server) {
-			defer s.wg.Done()
-			if err := srv.ActivateAndServe(); err != nil {
-				s.logger.Debug("dot dns server stopped", "err", err)
-			}
-		}(ds)
-	}
+	s.srvMu.Lock()
+	s.boundSpec = spec
 	s.srvMu.Unlock()
 
 	s.startBackgroundLoops(ctx)
 	return nil
 }
 
-func (s *Server) closeListeners(l Listeners) {
-	for _, c := range l.UDP {
-		_ = c.Close()
+// StartWithListeners runs UDP/TCP/DoT DNS servers on pre-bound sockets.
+func (s *Server) StartWithListeners(ctx context.Context, l Listeners) error {
+	var added []*managedListener
+	for _, pc := range l.UDP {
+		added = append(added, &managedListener{
+			key:   "udp|" + pc.LocalAddr().String(),
+			proto: "udp",
+			addr:  pc.LocalAddr().String(),
+			udpPC: pc,
+		})
 	}
 	for _, ln := range l.TCP {
-		_ = ln.Close()
+		added = append(added, &managedListener{
+			key:   "tcp|" + ln.Addr().String(),
+			proto: "tcp",
+			addr:  ln.Addr().String(),
+			tcpLN: ln,
+		})
 	}
 	for _, ln := range l.DoT {
-		_ = ln.Close()
+		added = append(added, &managedListener{
+			key:   "dot|" + ln.Addr().String(),
+			proto: "dot",
+			addr:  ln.Addr().String(),
+			tcpLN: ln,
+		})
 	}
+
+	s.rebindMu.Lock()
+	s.srvMu.Lock()
+	s.selfBound = false
+	s.srvMu.Unlock()
+	err := s.activateManagedListeners(added)
+	s.rebindMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	s.startBackgroundLoops(ctx)
+	return nil
+}
+
+func (s *Server) bindTargets(targets []listenerTarget) ([]*managedListener, error) {
+	bound := make([]*managedListener, 0, len(targets))
+	closeAll := func() {
+		for _, ml := range bound {
+			ml.closeRaw()
+		}
+	}
+	for _, t := range targets {
+		switch t.proto {
+		case "udp":
+			pc, err := net.ListenPacket("udp", t.addr)
+			if err != nil {
+				closeAll()
+				return nil, fmt.Errorf("listen udp %s: %w", t.addr, err)
+			}
+			bound = append(bound, &managedListener{
+				key:   t.key,
+				proto: "udp",
+				addr:  t.addr,
+				port:  t.port,
+				udpPC: pc,
+			})
+		case "tcp":
+			ln, err := net.Listen("tcp", t.addr)
+			if err != nil {
+				closeAll()
+				return nil, fmt.Errorf("listen tcp %s: %w", t.addr, err)
+			}
+			bound = append(bound, &managedListener{
+				key:   t.key,
+				proto: "tcp",
+				addr:  t.addr,
+				port:  t.port,
+				tcpLN: ln,
+			})
+		case "dot":
+			dln, err := net.Listen("tcp", t.addr)
+			if err != nil {
+				closeAll()
+				return nil, fmt.Errorf("listen dot %s: %w", t.addr, err)
+			}
+			bound = append(bound, &managedListener{
+				key:   t.key,
+				proto: "dot",
+				addr:  t.addr,
+				port:  t.port,
+				tcpLN: dln,
+			})
+		}
+	}
+	return bound, nil
+}
+
+func (s *Server) activateManagedListeners(added []*managedListener) error {
+	for i, ml := range added {
+		started := make(chan struct{})
+		var ds *mdns.Server
+		switch ml.proto {
+		case "udp":
+			ds = &mdns.Server{
+				PacketConn:        ml.udpPC,
+				Handler:           mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) { s.serveDNS(w, r, "udp") }),
+				ReadTimeout:       5 * time.Second,
+				WriteTimeout:      5 * time.Second,
+				NotifyStartedFunc: func() { close(started) },
+			}
+		case "tcp":
+			ds = &mdns.Server{
+				Listener:          ml.tcpLN,
+				Handler:           mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) { s.serveDNS(w, r, "tcp") }),
+				ReadTimeout:       5 * time.Second,
+				WriteTimeout:      5 * time.Second,
+				IdleTimeout:       func() time.Duration { return 10 * time.Second },
+				NotifyStartedFunc: func() { close(started) },
+			}
+		case "dot":
+			tlsLn := tls.NewListener(ml.tcpLN, s.tlsMgr.TLSConfig())
+			ds = &mdns.Server{
+				Listener:          tlsLn,
+				Net:               "tcp-tls",
+				Handler:           mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) { s.serveDNS(w, r, "dot") }),
+				ReadTimeout:       5 * time.Second,
+				WriteTimeout:      5 * time.Second,
+				IdleTimeout:       func() time.Duration { return 15 * time.Second },
+				NotifyStartedFunc: func() { close(started) },
+			}
+		}
+		ml.srv = ds
+
+		s.srvMu.Lock()
+		if s.stopped {
+			s.srvMu.Unlock()
+			for _, rem := range added[i:] {
+				rem.closeRaw()
+			}
+			return errors.New("dns server stopped")
+		}
+		s.listeners = append(s.listeners, ml)
+		s.wg.Add(1)
+		s.srvMu.Unlock()
+
+		go func(srv *mdns.Server, proto string) {
+			defer s.wg.Done()
+			if err := srv.ActivateAndServe(); err != nil {
+				s.logger.Debug(proto+" dns server stopped", "err", err)
+			}
+		}(ds, ml.proto)
+
+		select {
+		case <-started:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func (s *Server) reconcileListeners(ctx context.Context, cfg model.DNSConfig) error {
+	s.rebindMu.Lock()
+	defer s.rebindMu.Unlock()
+
+	newSpec := specFromDNSConfig(cfg)
+
+	s.srvMu.Lock()
+	if !s.selfBound || s.stopped {
+		s.srvMu.Unlock()
+		return nil
+	}
+	if s.boundSpec.equal(newSpec) {
+		s.srvMu.Unlock()
+		return nil
+	}
+	current := append([]*managedListener(nil), s.listeners...)
+	s.srvMu.Unlock()
+
+	desiredList := desiredTargetsForSpec(newSpec)
+	desiredMap := make(map[string]listenerTarget, len(desiredList))
+	for _, t := range desiredList {
+		desiredMap[t.key] = t
+	}
+
+	existingKeys := make(map[string]struct{}, len(current))
+	var remove []*managedListener
+	for _, ml := range current {
+		if _, ok := desiredMap[ml.key]; ok {
+			existingKeys[ml.key] = struct{}{}
+		} else {
+			remove = append(remove, ml)
+		}
+	}
+
+	var toAdd []listenerTarget
+	addPorts := make(map[string]struct{})
+	for _, t := range desiredList {
+		if _, ok := existingKeys[t.key]; !ok {
+			toAdd = append(toAdd, t)
+			if t.port > 0 {
+				fam := "tcp"
+				if t.proto == "udp" {
+					fam = "udp"
+				}
+				addPorts[fam+":"+strconv.Itoa(t.port)] = struct{}{}
+			}
+		}
+	}
+
+	var removeBefore, removeAfter []*managedListener
+	for _, ml := range remove {
+		if ml.port > 0 {
+			if _, conflict := addPorts[ml.transportFamily()+":"+strconv.Itoa(ml.port)]; conflict {
+				removeBefore = append(removeBefore, ml)
+				continue
+			}
+		}
+		removeAfter = append(removeAfter, ml)
+	}
+
+	shutdownListeners := func(list []*managedListener) {
+		if len(list) == 0 {
+			return
+		}
+		dropSet := make(map[*managedListener]struct{}, len(list))
+		for _, ml := range list {
+			dropSet[ml] = struct{}{}
+		}
+		s.srvMu.Lock()
+		kept := s.listeners[:0]
+		for _, ml := range s.listeners {
+			if _, drop := dropSet[ml]; !drop {
+				kept = append(kept, ml)
+			}
+		}
+		s.listeners = kept
+		s.srvMu.Unlock()
+
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		for _, ml := range list {
+			if ml.srv != nil {
+				_ = ml.srv.ShutdownContext(shutCtx)
+			} else {
+				ml.closeRaw()
+			}
+		}
+	}
+
+	// Shut down listeners on conflicting ports first (e.g. 127.0.0.1:53 -> 0.0.0.0:53)
+	shutdownListeners(removeBefore)
+
+	// Bind and start new listeners before shutting down non-conflicting old listeners
+	if len(toAdd) > 0 {
+		added, err := s.bindTargets(toAdd)
+		if err != nil {
+			s.logger.Warn("failed to rebind dns listeners", "err", err)
+			return err
+		}
+		if err := s.activateManagedListeners(added); err != nil {
+			return err
+		}
+	}
+
+	shutdownListeners(removeAfter)
+
+	s.srvMu.Lock()
+	s.boundSpec = newSpec
+	s.srvMu.Unlock()
+	s.logger.Info("reconciled DNS listeners", "enabled", newSpec.Enabled, "addrs", newSpec.ListenAddresses, "port", newSpec.Port, "dot", newSpec.DoTEnabled, "dot_port", newSpec.DoTPort)
+	return nil
 }
 
 func (s *Server) Stop(ctx context.Context) error {
+	s.srvMu.Lock()
+	s.stopped = true
+	listeners := append([]*managedListener(nil), s.listeners...)
+	s.listeners = nil
+	s.srvMu.Unlock()
+
+	for _, ml := range listeners {
+		if ml.srv != nil {
+			_ = ml.srv.ShutdownContext(ctx)
+		} else {
+			ml.closeRaw()
+		}
+	}
+
 	select {
 	case <-s.stopCh:
 	default:
 		close(s.stopCh)
-	}
-	s.srvMu.Lock()
-	servers := append([]*mdns.Server(nil), s.dnsServers...)
-	s.srvMu.Unlock()
-	for _, ds := range servers {
-		_ = ds.ShutdownContext(ctx)
 	}
 	s.wg.Wait()
 	s.tlsMgr.Close()
@@ -330,14 +627,21 @@ func (s *Server) Stop(ctx context.Context) error {
 func (s *Server) BoundAddresses() (udpAddrs, tcpAddrs, dotAddrs []string) {
 	s.srvMu.Lock()
 	defer s.srvMu.Unlock()
-	for _, c := range s.udpConns {
-		udpAddrs = append(udpAddrs, c.LocalAddr().String())
-	}
-	for _, l := range s.tcpListens {
-		tcpAddrs = append(tcpAddrs, l.Addr().String())
-	}
-	for _, l := range s.dotListens {
-		dotAddrs = append(dotAddrs, l.Addr().String())
+	for _, ml := range s.listeners {
+		switch ml.proto {
+		case "udp":
+			if ml.udpPC != nil {
+				udpAddrs = append(udpAddrs, ml.udpPC.LocalAddr().String())
+			}
+		case "tcp":
+			if ml.tcpLN != nil {
+				tcpAddrs = append(tcpAddrs, ml.tcpLN.Addr().String())
+			}
+		case "dot":
+			if ml.tcpLN != nil {
+				dotAddrs = append(dotAddrs, ml.tcpLN.Addr().String())
+			}
+		}
 	}
 	return
 }
@@ -377,6 +681,8 @@ func (s *Server) startBackgroundLoops(ctx context.Context) {
 						switch ev.Type {
 						case bus.EventConfigApplied:
 							_ = s.reloadAll(ctx, false)
+							st, _ := s.reg.State()
+							_ = s.reconcileListeners(ctx, st.DNS)
 						default:
 							s.rebuildLocalZone(ctx)
 						}
@@ -405,8 +711,18 @@ func (s *Server) startBackgroundLoops(ctx context.Context) {
 			for {
 				select {
 				case <-s.stopCh:
-					flush()
-					return
+					for {
+						select {
+						case entry := <-s.logCh:
+							batch = append(batch, entry)
+							if len(batch) >= 128 {
+								flush()
+							}
+						default:
+							flush()
+							return
+						}
+					}
 				case entry := <-s.logCh:
 					batch = append(batch, entry)
 					if len(batch) >= 128 {
@@ -620,12 +936,16 @@ func (s *Server) handleQuery(ctx context.Context, req *mdns.Msg, clientIP, proto
 	}
 
 	// 1. Authoritative local zone + custom/wildcard records (always fast, never touches upstream!)
-	if answers, handled := z.Resolve(q); handled {
+	if answers, authority, rcode, handled := z.Resolve(q); handled {
 		resp.Authoritative = true
 		resp.Answer = answers
-		resp.Rcode = mdns.RcodeSuccess
+		resp.Ns = authority
+		resp.Rcode = rcode
 		res.Action = "local"
-		res.RCode = "NOERROR"
+		res.RCode = mdns.RcodeToString[rcode]
+		if res.RCode == "" {
+			res.RCode = "NOERROR"
+		}
 		res.Answers = formatRRs(answers)
 		res.LatencyMs = elapsedMs(start)
 		if recordStats {
@@ -862,6 +1182,7 @@ func (s *Server) recordQuery(st *model.DesiredState, client ClientContext, q mdn
 		s.topBlocked[res.Domain]++
 	}
 	s.topClients[clientKey]++
+	s.updateDeviceStatLocked(client.DeviceID, client.IP, client.Hostname, res.Action, start.UTC())
 	s.statsMu.Unlock()
 
 	if !st.DNS.QueryLogEnabled {
@@ -892,7 +1213,140 @@ func (s *Server) recordQuery(st *model.DesiredState, client ClientContext, q mdn
 	}
 }
 
+func (s *Server) hydrateStats(ctx context.Context) {
+	if s.stores == nil || s.stores.Telemetry == nil {
+		return
+	}
+	z := s.zone.Load()
+	const pageSize = 1000
+	const maxRows = 10000
+
+	for offset := 0; offset < maxRows; offset += pageSize {
+		rows, err := s.stores.Telemetry.QueryDNSLog(ctx, store.DNSQueryFilter{
+			Limit:  pageSize,
+			Offset: offset,
+		})
+		if err != nil || len(rows) == 0 {
+			break
+		}
+		s.statsMu.Lock()
+		for _, e := range rows {
+			s.totalQueries.Add(1)
+			if e.DurationMs > 0 {
+				s.latencySumUs.Add(uint64(e.DurationMs * 1000.0))
+			}
+			switch e.Action {
+			case "blocked":
+				s.blockedQueries.Add(1)
+			case "cached":
+				s.cachedQueries.Add(1)
+			case "local":
+				s.localQueries.Add(1)
+			case "error":
+				s.errorQueries.Add(1)
+			}
+			if e.Domain != "" {
+				s.topDomains[e.Domain]++
+				if e.Action == "blocked" {
+					s.topBlocked[e.Domain]++
+				}
+			}
+			deviceID := e.DeviceID
+			hostname := e.DeviceName
+			if (deviceID == "" || hostname == "") && e.ClientIP != "" && z != nil {
+				c := z.ClientForIP(e.ClientIP)
+				if deviceID == "" {
+					deviceID = c.DeviceID
+				}
+				if hostname == "" {
+					hostname = c.Hostname
+				}
+			}
+			clientKey := hostname
+			if clientKey == "" {
+				clientKey = e.ClientIP
+			}
+			if clientKey != "" {
+				s.topClients[clientKey]++
+			}
+			s.updateDeviceStatLocked(deviceID, e.ClientIP, hostname, e.Action, e.Timestamp)
+		}
+		s.statsMu.Unlock()
+		if len(rows) < pageSize {
+			break
+		}
+	}
+}
+
+func (s *Server) updateDeviceStatLocked(deviceID, clientIP, hostname, action string, ts time.Time) {
+	var key string
+	switch {
+	case deviceID != "":
+		key = "dev:" + deviceID
+	case clientIP != "":
+		key = "ip:" + clientIP
+	case hostname != "":
+		key = "host:" + hostname
+	default:
+		return
+	}
+	ds, ok := s.deviceStats[key]
+	if !ok {
+		ds = &DeviceDNSStats{
+			DeviceID: deviceID,
+			ClientIP: clientIP,
+			Hostname: hostname,
+		}
+		s.deviceStats[key] = ds
+	}
+	ds.TotalQueries++
+	if action == "blocked" {
+		ds.BlockedQueries++
+	}
+	if ds.TotalQueries > 0 {
+		ds.BlockedPct = float64(ds.BlockedQueries) * 100.0 / float64(ds.TotalQueries)
+	}
+	if ts.After(ds.LastQueryAt) {
+		ds.LastQueryAt = ts
+		if clientIP != "" {
+			ds.ClientIP = clientIP
+		}
+	} else if ds.ClientIP == "" && clientIP != "" {
+		ds.ClientIP = clientIP
+	}
+	if ds.DeviceID == "" && deviceID != "" {
+		ds.DeviceID = deviceID
+	}
+	if ds.Hostname == "" && hostname != "" {
+		ds.Hostname = hostname
+	}
+}
+
 // --- api.DNSProvider Implementation ---
+
+func (s *Server) DeviceStats() any {
+	s.statsMu.Lock()
+	out := make([]DeviceDNSStats, 0, len(s.deviceStats))
+	for _, ds := range s.deviceStats {
+		cp := *ds
+		if cp.TotalQueries > 0 {
+			cp.BlockedPct = float64(cp.BlockedQueries) * 100.0 / float64(cp.TotalQueries)
+		}
+		out = append(out, cp)
+	}
+	s.statsMu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TotalQueries != out[j].TotalQueries {
+			return out[i].TotalQueries > out[j].TotalQueries
+		}
+		if out[i].Hostname != out[j].Hostname {
+			return out[i].Hostname < out[j].Hostname
+		}
+		return out[i].ClientIP < out[j].ClientIP
+	})
+	return out
+}
 
 func (s *Server) Stats() any {
 	tot := s.totalQueries.Load()

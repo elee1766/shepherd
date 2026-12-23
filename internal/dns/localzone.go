@@ -248,10 +248,13 @@ func (z *LocalZone) ClientForIP(ip string) ClientContext {
 }
 
 // Resolve answers authoritative local & custom DNS queries.
-// Returns (answers, handled). handled=true with empty answers means NODATA for a known local name.
-func (z *LocalZone) Resolve(q mdns.Question) ([]mdns.RR, bool) {
+// Returns (answers, authority, rcode, handled).
+// - handled=true with RcodeSuccess and empty answers means NODATA for a known local name.
+// - handled=true with RcodeNameError (NXDOMAIN) and synthetic SOA in authority means an
+//   unmatched query within z.localDomain, preventing local-domain leakage to public upstreams.
+func (z *LocalZone) Resolve(q mdns.Question) (answers []mdns.RR, authority []mdns.RR, rcode int, handled bool) {
 	if z == nil {
-		return nil, false
+		return nil, nil, 0, false
 	}
 	qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 	hdrName := q.Name
@@ -264,14 +267,22 @@ func (z *LocalZone) Resolve(q mdns.Question) ([]mdns.RR, bool) {
 					Hdr: mdns.RR_Header{Name: hdrName, Rrtype: mdns.TypePTR, Class: mdns.ClassINET, Ttl: 60},
 					Ptr: target,
 				},
-			}, true
+			}, nil, mdns.RcodeSuccess, true
 		}
-		return nil, false
+		if z.isLocalDomain(qname) {
+			return nil, []mdns.RR{z.syntheticSOA()}, mdns.RcodeNameError, true
+		}
+		return nil, nil, 0, false
 	}
 
 	// 2. Exact custom records take precedence (lets user explicitly override anything)
 	if recs, ok := z.customExact[qname]; ok {
-		return buildCustomRRs(hdrName, q.Qtype, recs), true
+		rrs := buildCustomRRs(hdrName, q.Qtype, recs)
+		var ns []mdns.RR
+		if len(rrs) == 0 && z.isLocalDomain(qname) {
+			ns = []mdns.RR{z.syntheticSOA()}
+		}
+		return rrs, ns, mdns.RcodeSuccess, true
 	}
 
 	// 3. Device / lease / router local records
@@ -295,7 +306,11 @@ func (z *LocalZone) Resolve(q mdns.Question) ([]mdns.RR, bool) {
 				})
 			}
 		}
-		return rrs, true
+		var ns []mdns.RR
+		if len(rrs) == 0 && z.isLocalDomain(qname) {
+			ns = []mdns.RR{z.syntheticSOA()}
+		}
+		return rrs, ns, mdns.RcodeSuccess, true
 	}
 
 	// 4. Wildcard custom records (longest suffix match, e.g. app.dev.gfx -> *.dev.gfx)
@@ -307,11 +322,47 @@ func (z *LocalZone) Resolve(q mdns.Question) ([]mdns.RR, bool) {
 		}
 		cur = cur[dot+1:]
 		if recs, ok := z.customWild[cur]; ok {
-			return buildCustomRRs(hdrName, q.Qtype, recs), true
+			rrs := buildCustomRRs(hdrName, q.Qtype, recs)
+			var ns []mdns.RR
+			if len(rrs) == 0 && z.isLocalDomain(qname) {
+				ns = []mdns.RR{z.syntheticSOA()}
+			}
+			return rrs, ns, mdns.RcodeSuccess, true
 		}
 	}
 
-	return nil, false
+	// 5. Authoritative local domain NXDOMAIN (never leak <anything>.<localDomain> or <localDomain> upstream)
+	if z.isLocalDomain(qname) {
+		return nil, []mdns.RR{z.syntheticSOA()}, mdns.RcodeNameError, true
+	}
+
+	return nil, nil, 0, false
+}
+
+func (z *LocalZone) isLocalDomain(qname string) bool {
+	if z == nil || z.localDomain == "" {
+		return false
+	}
+	return qname == z.localDomain || strings.HasSuffix(qname, "."+z.localDomain)
+}
+
+func (z *LocalZone) syntheticSOA() *mdns.SOA {
+	zone := mdns.Fqdn(z.localDomain)
+	return &mdns.SOA{
+		Hdr: mdns.RR_Header{
+			Name:   zone,
+			Rrtype: mdns.TypeSOA,
+			Class:  mdns.ClassINET,
+			Ttl:    60,
+		},
+		Ns:      "ns." + zone,
+		Mbox:    "hostmaster." + zone,
+		Serial:  1,
+		Refresh: 3600,
+		Retry:   600,
+		Expire:  86400,
+		Minttl:  60,
+	}
 }
 
 func buildCustomRRs(hdrName string, qtype uint16, recs []model.DNSRecord) []mdns.RR {
