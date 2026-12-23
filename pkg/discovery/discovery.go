@@ -71,11 +71,10 @@ func (s *Service) SetIPv6Observer(fn func(ctx context.Context, deviceID string, 
 	s.mu.Unlock()
 }
 
-// Start begins netlink neighbor watching (best-effort) and presence hysteresis sweeping.
+// Start loads persisted sightings, starts the netlink neighbor watcher, and runs the offline sweeper.
 func (s *Service) Start(ctx context.Context) {
 	s.loadInitialFromStore(ctx)
 
-	// Best-effort Linux Netlink ARP/NDP initial scan & live subscription
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -329,26 +328,14 @@ func (s *Service) sweepOffline(ctx context.Context) {
 }
 
 func (s *Service) runNetlinkWatcher(ctx context.Context) {
-	ifaceNames := s.configuredInterfaces()
-	// Initial dump of ARP/NDP tables
-	s.pollNeighbors(ctx, ifaceNames)
+	// Initial snapshot of kernel ARP/NDP neighbor tables
+	s.pollNeighbors(ctx, s.configuredInterfaces())
 
 	updates := make(chan netlink.NeighUpdate, 128)
 	done := make(chan struct{})
 	if err := netlink.NeighSubscribe(updates, done); err != nil {
-		s.logger.Debug("netlink neighbor subscribe unavailable, falling back to periodic poll", "err", err)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.stopCh:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.pollNeighbors(ctx, s.configuredInterfaces())
-			}
-		}
+		s.logger.Warn("netlink neighbor subscription unavailable; continuing with DHCP and API observations", "err", err)
+		return
 	}
 
 	defer close(done)

@@ -312,42 +312,124 @@ func TestDHCPv4DynamicConfigAppliedReconciliation(t *testing.T) {
 	}
 }
 
-type failingUnicastConn struct {
+type recordingPacketConn struct {
 	net.PacketConn
-	mu          sync.Mutex
-	failUnicast bool
-	writes      []net.Addr
+	mu       sync.Mutex
+	writeErr error
+	writes   []net.Addr
 }
 
-func (f *failingUnicastConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.writes = append(f.writes, addr)
-	if ua, ok := addr.(*net.UDPAddr); ok && f.failUnicast && !ua.IP.Equal(net.IPv4bcast) {
-		return 0, errors.New("network unreachable: no arp entry")
+func (r *recordingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.writes = append(r.writes, addr)
+	if r.writeErr != nil {
+		return 0, r.writeErr
 	}
 	return len(p), nil
 }
 
-func TestDHCPv4BroadcastAndUnicastFallback(t *testing.T) {
+func TestDHCPv4ReplyAddressing(t *testing.T) {
 	srv := NewServer(nil, nil, nil, nil, nil)
 	mac, _ := net.ParseMAC("02:00:00:00:00:99")
 
-	// 1. Broadcast flag set with ciaddr == 0.0.0.0 -> goes directly to 255.255.255.255:68
-	bcastReq, _ := dhcpv4.NewDiscovery(mac, dhcpv4.WithBroadcast(true))
-	resp, _ := dhcpv4.NewReplyFromRequest(bcastReq, dhcpv4.WithMessageType(dhcpv4.MessageTypeOffer))
-	fc1 := &failingUnicastConn{}
-	srv.writeReply(fc1, "eth3", &net.UDPAddr{IP: net.ParseIP("192.168.2.99"), Port: 68}, bcastReq, resp)
-	if len(fc1.writes) != 1 || fc1.writes[0].String() != "255.255.255.255:68" {
-		t.Fatalf("expected single direct broadcast write, got %+v", fc1.writes)
+	cases := []struct {
+		name     string
+		req      func() *dhcpv4.DHCPv4
+		peer     net.Addr
+		writeErr error
+		wantDest string
+	}{
+		{
+			name: "relayed request replies to giaddr:67",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.NewDiscovery(mac)
+				r.GatewayIPAddr = net.ParseIP("10.0.0.1")
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("10.0.0.1"), Port: 67},
+			wantDest: "10.0.0.1:67",
+		},
+		{
+			name: "unconfigured client with broadcast flag replies to 255.255.255.255:68",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.NewDiscovery(mac, dhcpv4.WithBroadcast(true))
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("192.168.2.99"), Port: 68},
+			wantDest: "255.255.255.255:68",
+		},
+		{
+			name: "unconfigured client without broadcast flag replies directly to 255.255.255.255:68",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.NewDiscovery(mac)
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("192.168.2.99"), Port: 68},
+			wantDest: "255.255.255.255:68",
+		},
+		{
+			name: "configured client unicasts directly to ciaddr:68 without broadcast retry on error",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.New(
+					dhcpv4.WithHwAddr(mac),
+					dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+					dhcpv4.WithClientIP(net.ParseIP("192.168.2.50")),
+				)
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("192.168.2.50"), Port: 68},
+			writeErr: errors.New("network unreachable"),
+			wantDest: "192.168.2.50:68",
+		},
+		{
+			name: "configured client with broadcast flag replies to 255.255.255.255:68",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.New(
+					dhcpv4.WithHwAddr(mac),
+					dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+					dhcpv4.WithClientIP(net.ParseIP("192.168.2.50")),
+					dhcpv4.WithBroadcast(true),
+				)
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("192.168.2.50"), Port: 68},
+			wantDest: "255.255.255.255:68",
+		},
+		{
+			name: "loopback test peer receives direct reply",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.NewDiscovery(mac)
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321},
+			wantDest: "127.0.0.1:54321",
+		},
+		{
+			name: "non-68 test port receives direct reply for configured client",
+			req: func() *dhcpv4.DHCPv4 {
+				r, _ := dhcpv4.New(
+					dhcpv4.WithHwAddr(mac),
+					dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+					dhcpv4.WithClientIP(net.ParseIP("192.168.2.50")),
+				)
+				return r
+			},
+			peer:     &net.UDPAddr{IP: net.ParseIP("192.168.2.50"), Port: 54321},
+			wantDest: "192.168.2.50:54321",
+		},
 	}
 
-	// 2. ciaddr == 0.0.0.0, Broadcast=false, unicast WriteTo fails -> falls back to 255.255.255.255:68
-	uniReq, _ := dhcpv4.NewDiscovery(mac)
-	fc2 := &failingUnicastConn{failUnicast: true}
-	srv.writeReply(fc2, "eth3", &net.UDPAddr{IP: net.ParseIP("192.168.2.99"), Port: 68}, uniReq, resp)
-	if len(fc2.writes) != 2 || fc2.writes[0].String() != "192.168.2.99:68" || fc2.writes[1].String() != "255.255.255.255:68" {
-		t.Fatalf("expected unicast attempt then broadcast fallback, got %+v", fc2.writes)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.req()
+			resp, _ := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(dhcpv4.MessageTypeOffer))
+			rc := &recordingPacketConn{writeErr: tc.writeErr}
+			srv.writeReply(rc, "eth3", tc.peer, req, resp)
+			if len(rc.writes) != 1 || rc.writes[0].String() != tc.wantDest {
+				t.Fatalf("writes = %v, want single write to %s", rc.writes, tc.wantDest)
+			}
+		})
 	}
 }
 

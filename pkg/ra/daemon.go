@@ -37,7 +37,6 @@ type InterfaceStatus struct {
 type raConn interface {
 	WriteTo(m ndp.Message, cm *ipv6.ControlMessage, dst netip.Addr) error
 	ReadFrom() (ndp.Message, *ipv6.ControlMessage, netip.Addr, error)
-	SetReadDeadline(t time.Time) error
 	Close() error
 }
 
@@ -143,6 +142,9 @@ func defaultListenNDP(iface string) (raConn, net.HardwareAddr, error) {
 
 // UpdatePrefix updates the advertised /64 prefix for networkID, deprecating the previous prefix gracefully.
 func (d *Daemon) UpdatePrefix(networkID string, newPfx netip.Prefix) {
+	if !newPfx.IsValid() {
+		return
+	}
 	newPfx = newPfx.Masked()
 	d.mu.Lock()
 	if old, ok := d.activePrefixes[networkID]; ok && old.IsValid() && old != newPfx {
@@ -151,6 +153,21 @@ func (d *Daemon) UpdatePrefix(networkID string, newPfx netip.Prefix) {
 	}
 	d.activePrefixes[networkID] = newPfx
 	d.mu.Unlock()
+}
+
+// resolvePrefixesLocked returns the active prefix and any still-deprecating old prefix for netCfg.
+// Caller must hold d.mu (read or write).
+func (d *Daemon) resolvePrefixesLocked(netCfg model.Network, now time.Time) (active, deprecated netip.Prefix) {
+	active = d.activePrefixes[netCfg.ID]
+	if !active.IsValid() && netCfg.IPv6Prefix != "" {
+		if parsed, err := netip.ParsePrefix(netCfg.IPv6Prefix); err == nil && parsed.Addr().Is6() {
+			active = parsed.Masked()
+		}
+	}
+	if dep := d.deprecatedPrefix[netCfg.ID]; dep.IsValid() && now.Before(d.deprecatedUntil[netCfg.ID]) {
+		deprecated = dep
+	}
+	return active, deprecated
 }
 
 // BuildAdvertisement constructs the exact ICMPv6 RouterAdvertisement for netCfg.
@@ -175,16 +192,8 @@ func (d *Daemon) BuildAdvertisement(st *model.DesiredState, netCfg model.Network
 	ra.Options = append(ra.Options, ndp.NewMTU(uint32(mtu)))
 
 	d.mu.RLock()
-	active := d.activePrefixes[netCfg.ID]
-	dep := d.deprecatedPrefix[netCfg.ID]
-	depUntil := d.deprecatedUntil[netCfg.ID]
+	active, dep := d.resolvePrefixesLocked(netCfg, time.Now().UTC())
 	d.mu.RUnlock()
-
-	if !active.IsValid() && netCfg.IPv6Prefix != "" {
-		if parsed, err := netip.ParsePrefix(netCfg.IPv6Prefix); err == nil && parsed.Addr().Is6() {
-			active = parsed.Masked()
-		}
-	}
 
 	if active.IsValid() {
 		ra.Options = append(ra.Options, &ndp.PrefixInformation{
@@ -198,7 +207,7 @@ func (d *Daemon) BuildAdvertisement(st *model.DesiredState, netCfg model.Network
 	}
 
 	// Graceful deprecation of old ISP PD prefix so clients stop using stale addresses immediately
-	if dep.IsValid() && time.Now().UTC().Before(depUntil) {
+	if dep.IsValid() {
 		ra.Options = append(ra.Options, &ndp.PrefixInformation{
 			PrefixLength:                   uint8(dep.Bits()),
 			OnLink:                         true,
@@ -217,7 +226,7 @@ func (d *Daemon) BuildAdvertisement(st *model.DesiredState, netCfg model.Network
 			}
 		}
 		if !dnsAddr.IsValid() && active.IsValid() {
-			b := active.Masked().Addr().As16()
+			b := active.Addr().As16()
 			binary.BigEndian.PutUint64(b[8:16], 1)
 			dnsAddr = netip.AddrFrom16(b)
 		}
@@ -242,13 +251,14 @@ func (d *Daemon) BuildAdvertisement(st *model.DesiredState, netCfg model.Network
 // reconciles dynamically on EventConfigApplied and EventPrefixChanged.
 func (d *Daemon) Start(ctx context.Context) {
 	if d.bus != nil {
-		// Subscribe to prefix rotation events from DHCPv6/Netlink
 		pfxCh, unsubPfx := d.bus.Subscribe(bus.EventPrefixChanged)
+		cfgCh, unsubCfg := d.bus.Subscribe(bus.EventConfigApplied)
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
 			defer unsubPfx()
-			for {
+			defer unsubCfg()
+			for pfxCh != nil || cfgCh != nil {
 				select {
 				case <-d.stopCh:
 					return
@@ -256,31 +266,17 @@ func (d *Daemon) Start(ctx context.Context) {
 					return
 				case ev, ok := <-pfxCh:
 					if !ok {
-						return
+						pfxCh = nil
+						continue
 					}
 					if pe, ok := ev.Payload.(dhcp6.PrefixEvent); ok && pe.NewPrefix.IsValid() {
 						d.UpdatePrefix(pe.NetworkID, pe.NewPrefix)
 						d.triggerNetworkRA(pe.NetworkID)
 					}
-				}
-			}
-		}()
-
-		// Subscribe to declarative config changes for dynamic interface/flag/MTU/interval reconciliation
-		cfgCh, unsubCfg := d.bus.Subscribe(bus.EventConfigApplied)
-		d.wg.Add(1)
-		go func() {
-			defer d.wg.Done()
-			defer unsubCfg()
-			for {
-				select {
-				case <-d.stopCh:
-					return
-				case <-ctx.Done():
-					return
 				case _, ok := <-cfgCh:
 					if !ok {
-						return
+						cfgCh = nil
+						continue
 					}
 					d.reconcile(ctx)
 				}
@@ -330,23 +326,16 @@ func (d *Daemon) stopAllWorkers() {
 
 func (d *Daemon) triggerNetworkRA(networkID string) {
 	st, _ := d.reg.State()
-	var netCfg model.Network
-	found := false
 	for _, n := range st.Networks {
 		if n.ID == networkID {
-			netCfg = n
-			found = true
-			break
+			d.reconcileMu.Lock()
+			w := d.workers[n.Interface]
+			d.reconcileMu.Unlock()
+			if w != nil && !w.exited.Load() {
+				w.notifyReload(n)
+			}
+			return
 		}
-	}
-	if !found {
-		return
-	}
-	d.reconcileMu.Lock()
-	w := d.workers[netCfg.Interface]
-	d.reconcileMu.Unlock()
-	if w != nil && !w.exited.Load() {
-		w.notifyReload(netCfg)
 	}
 }
 
@@ -426,6 +415,7 @@ func (d *Daemon) reconcile(ctx context.Context) {
 
 func (d *Daemon) Status() []InterfaceStatus {
 	st, _ := d.reg.State()
+	now := time.Now().UTC()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	out := make([]InterfaceStatus, 0, len(st.Networks))
@@ -442,12 +432,11 @@ func (d *Daemon) Status() []InterfaceStatus {
 			MTU:             n.RAMTU,
 			RDNSS:           n.DHCPv6DNSServer,
 		}
-		if p, ok := d.activePrefixes[n.ID]; ok && p.IsValid() {
-			item.ActivePrefix = p.String()
-		} else if n.IPv6Prefix != "" {
-			item.ActivePrefix = n.IPv6Prefix
+		active, dep := d.resolvePrefixesLocked(n, now)
+		if active.IsValid() {
+			item.ActivePrefix = active.String()
 		}
-		if dep, ok := d.deprecatedPrefix[n.ID]; ok && dep.IsValid() && time.Now().UTC().Before(d.deprecatedUntil[n.ID]) {
+		if dep.IsValid() {
 			item.DeprecatedPrefix = dep.String()
 		}
 		if stRec, ok := d.stats[n.ID]; ok {
@@ -472,29 +461,6 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network, reloa
 		d.logger.Warn("ra ndp listen failed (needs CAP_NET_RAW or valid interface)", "iface", netCfg.Interface, "err", err)
 		return
 	}
-
-	var closeOnce sync.Once
-	closeConn := func() {
-		closeOnce.Do(func() {
-			_ = conn.Close()
-		})
-	}
-	defer closeConn()
-
-	// Unblock conn.ReadFrom immediately when this interface worker is canceled or Daemon stops.
-	closeDone := make(chan struct{})
-	var auxWg sync.WaitGroup
-	auxWg.Add(1)
-	go func() {
-		defer auxWg.Done()
-		select {
-		case <-ctx.Done():
-			closeConn()
-		case <-d.stopCh:
-			closeConn()
-		case <-closeDone:
-		}
-	}()
 
 	curNet := netCfg
 	curInterval := raInterval(curNet)
@@ -527,26 +493,15 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network, reloa
 	allNodes := netip.MustParseAddr("ff02::1")
 	sendRA(allNodes)
 
-	// Reader goroutine for Router Solicitations
+	// Reader goroutine for Router Solicitations; unblocks immediately when conn is closed on exit.
 	rsCh := make(chan netip.Addr, 16)
-	auxWg.Add(1)
+	readerDone := make(chan struct{})
 	go func() {
-		defer auxWg.Done()
+		defer close(readerDone)
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			msg, _, from, err := conn.ReadFrom()
 			if err != nil {
-				select {
-				case <-d.stopCh:
-					return
-				case <-ctx.Done():
-					return
-				default:
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						continue
-					}
-					return
-				}
+				return
 			}
 			if _, ok := msg.(*ndp.RouterSolicitation); ok {
 				dst := allNodes
@@ -564,15 +519,12 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network, reloa
 	ticker := time.NewTicker(curInterval)
 	defer func() {
 		ticker.Stop()
-		closeConn()
-		close(closeDone)
-		auxWg.Wait()
+		_ = conn.Close()
+		<-readerDone
 	}()
 
 	for {
 		select {
-		case <-d.stopCh:
-			return
 		case <-ctx.Done():
 			return
 		case updated := <-reloadCh:

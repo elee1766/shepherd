@@ -274,8 +274,15 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 		if err != nil {
 			return nil, err
 		}
-		enableBroadcastBestEffort(pc)
+		enableBroadcast(pc)
 		return pc, nil
+	}
+
+	var bindDevice string
+	if iface != "" {
+		if ifi, err := net.InterfaceByName(iface); err == nil && ifi.Flags&net.FlagLoopback == 0 {
+			bindDevice = ifi.Name
+		}
 	}
 
 	lc := net.ListenConfig{
@@ -294,9 +301,10 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 					sockErr = fmt.Errorf("setsockopt SO_BROADCAST: %w", e)
 					return
 				}
-				if iface != "" {
-					if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); e != nil {
-						s.logger.Debug("dhcp4 SO_BINDTODEVICE unavailable; using wildcard bind", "iface", iface, "err", e)
+				if bindDevice != "" {
+					if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, bindDevice); e != nil {
+						sockErr = fmt.Errorf("setsockopt SO_BINDTODEVICE %s: %w", bindDevice, e)
+						return
 					}
 				}
 			})
@@ -309,7 +317,7 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 	return lc.ListenPacket(ctx, "udp4", addr)
 }
 
-func enableBroadcastBestEffort(pc net.PacketConn) {
+func enableBroadcast(pc net.PacketConn) {
 	sc, ok := pc.(syscall.Conn)
 	if !ok {
 		return
@@ -354,48 +362,31 @@ func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketCon
 	}
 }
 
-func (s *Server) writeReply(conn net.PacketConn, iface string, peer net.Addr, req, resp *dhcpv4.DHCPv4) {
-	raw := resp.ToBytes()
-	bcast := &net.UDPAddr{IP: net.IPv4bcast, Port: dhcpv4.ClientPort}
-
-	// Relayed requests always return to the relay agent on UDP port 67.
+func replyDestination(peer net.Addr, req *dhcpv4.DHCPv4) net.Addr {
+	// RFC 2131 §4.1: relayed requests always return to giaddr:67.
 	if req.GatewayIPAddr != nil && !req.GatewayIPAddr.IsUnspecified() {
-		dest := &net.UDPAddr{IP: req.GatewayIPAddr, Port: dhcpv4.ServerPort}
-		if _, err := conn.WriteTo(raw, dest); err != nil {
-			s.logger.Debug("dhcp4 relay write failed", "iface", iface, "dest", dest, "err", err)
-		}
-		return
+		return &net.UDPAddr{IP: req.GatewayIPAddr, Port: dhcpv4.ServerPort}
 	}
 
-	ciaddrZero := req.ClientIPAddr == nil || req.ClientIPAddr.IsUnspecified()
-
-	// Unconfigured client with Broadcast flag set -> broadcast directly to 255.255.255.255:68.
-	if ciaddrZero && req.IsBroadcast() {
-		if _, err := conn.WriteTo(raw, bcast); err != nil {
-			s.logger.Debug("dhcp4 broadcast write failed", "iface", iface, "err", err)
-		}
-		return
+	// Loopback or non-standard-port test clients receive replies directly at peer.
+	if upeer, ok := peer.(*net.UDPAddr); ok && upeer.IP != nil &&
+		(upeer.IP.IsLoopback() || (upeer.Port != 0 && upeer.Port != dhcpv4.ClientPort)) {
+		return upeer
 	}
 
-	// Pick unicast destination when available; otherwise broadcast for unconfigured LAN clients.
-	var dest net.Addr
-	if upeer, ok := peer.(*net.UDPAddr); ok && upeer.IP != nil && !upeer.IP.IsUnspecified() && !upeer.IP.Equal(net.IPv4bcast) {
-		dest = upeer
-	} else if !ciaddrZero {
-		dest = &net.UDPAddr{IP: req.ClientIPAddr, Port: dhcpv4.ClientPort}
-	} else {
-		if _, err := conn.WriteTo(raw, bcast); err != nil {
-			s.logger.Debug("dhcp4 unconfigured broadcast write failed", "iface", iface, "err", err)
-		}
-		return
+	// Unconfigured client (ciaddr == 0.0.0.0) or explicit Broadcast flag -> 255.255.255.255:68.
+	if req.IsBroadcast() || req.ClientIPAddr == nil || req.ClientIPAddr.IsUnspecified() {
+		return &net.UDPAddr{IP: net.IPv4bcast, Port: dhcpv4.ClientPort}
 	}
 
-	if _, err := conn.WriteTo(raw, dest); err != nil {
-		// Unicast WriteTo failed (common on Linux when no ARP entry exists for a new client);
-		// fall back cleanly to 255.255.255.255:68.
-		if _, berr := conn.WriteTo(raw, bcast); berr != nil {
-			s.logger.Debug("dhcp4 write response failed", "iface", iface, "dest", dest, "err", err, "bcast_err", berr)
-		}
+	// Configured client with real ciaddr -> unicast directly to ciaddr:68.
+	return &net.UDPAddr{IP: req.ClientIPAddr, Port: dhcpv4.ClientPort}
+}
+
+func (s *Server) writeReply(conn net.PacketConn, iface string, peer net.Addr, req, resp *dhcpv4.DHCPv4) {
+	dest := replyDestination(peer, req)
+	if _, err := conn.WriteTo(resp.ToBytes(), dest); err != nil {
+		s.logger.Debug("dhcp4 write response failed", "iface", iface, "dest", dest, "err", err)
 	}
 }
 
@@ -425,7 +416,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 
 	switch req.MessageType() {
 	case dhcpv4.MessageTypeDiscover:
-		ip, poolName, isStatic, ok := s.selectIP(netCfg, pfx, mac, dev, known, req.RequestedIPAddress())
+		ip, _, _, ok := s.selectIP(netCfg, pfx, mac, dev, known, req.RequestedIPAddress())
 		if !ok {
 			s.logger.Warn("dhcp4 pool exhausted", "network", netCfg.ID, "mac", mac, "known", known)
 			return nil
@@ -439,8 +430,6 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 			return nil
 		}
 		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known)
-		_ = poolName
-		_ = isStatic
 		return resp
 
 	case dhcpv4.MessageTypeRequest:

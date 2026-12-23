@@ -334,6 +334,13 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 	custom := s.packetListener
 	s.mu.Unlock()
 
+	var targetIface *net.Interface
+	if iface != "" {
+		if ifi, ifErr := net.InterfaceByName(iface); ifErr == nil && ifi.Flags&net.FlagLoopback == 0 {
+			targetIface = ifi
+		}
+	}
+
 	var (
 		pc  net.PacketConn
 		err error
@@ -358,9 +365,10 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 						sockErr = fmt.Errorf("setsockopt SO_REUSEPORT: %w", e)
 						return
 					}
-					if iface != "" {
-						if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); e != nil {
-							s.logger.Debug("dhcp6 SO_BINDTODEVICE unavailable; using wildcard bind", "iface", iface, "err", e)
+					if targetIface != nil {
+						if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, targetIface.Name); e != nil {
+							sockErr = fmt.Errorf("setsockopt SO_BINDTODEVICE %s: %w", targetIface.Name, e)
+							return
 						}
 					}
 				})
@@ -376,12 +384,12 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 		return nil, err
 	}
 
-	// Join All_DHCP_Relay_Agents_and_Servers multicast group (ff02::1:2) so SO_REUSEPORT
-	// and FD-handed-off sockets receive real link-local multicast DHCPv6 Solicits.
-	if ifi, ifErr := net.InterfaceByName(iface); ifErr == nil {
+	// Join All_DHCP_Relay_Agents_and_Servers multicast group (ff02::1:2) on the target interface
+	// so SO_REUSEPORT and FD-handed-off sockets receive link-local multicast DHCPv6 Solicits.
+	if targetIface != nil {
 		p6 := ipv6.NewPacketConn(pc)
-		if jErr := p6.JoinGroup(ifi, &net.UDPAddr{IP: net.ParseIP("ff02::1:2")}); jErr != nil {
-			s.logger.Debug("dhcp6 multicast join ff02::1:2 failed", "iface", iface, "err", jErr)
+		if jErr := p6.JoinGroup(targetIface, &net.UDPAddr{IP: net.ParseIP("ff02::1:2")}); jErr != nil {
+			s.logger.Debug("dhcp6 multicast join ff02::1:2 failed", "iface", targetIface.Name, "err", jErr)
 		}
 	}
 
@@ -542,7 +550,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		if ia == nil {
 			return nil
 		}
-		addr, isStatic, ok := s.selectIPv6(netCfg, pfx, duidHex, mac, dev, known)
+		addr, _, ok := s.selectIPv6(netCfg, pfx, duidHex, mac, dev, known)
 		if !ok {
 			adv, err := dhcpv6.NewAdvertiseFromSolicit(msg, dhcpv6.WithServerID(s.serverDUID))
 			if err != nil {
@@ -551,7 +559,6 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 			adv.AddOption(&dhcpv6.OptStatusCode{StatusCode: 2, StatusMessage: "NoAddrsAvail"})
 			return adv
 		}
-		_ = isStatic
 		leaseDur := leaseDuration(netCfg)
 		adv, err := dhcpv6.NewAdvertiseFromSolicit(msg,
 			dhcpv6.WithServerID(s.serverDUID),
@@ -560,23 +567,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		if err != nil {
 			return nil
 		}
-		adv.AddOption(&dhcpv6.OptIANA{
-			IaId: ia.IaId,
-			T1:   leaseDur / 2,
-			T2:   leaseDur * 4 / 5,
-			Options: dhcpv6.IdentityOptions{
-				Options: []dhcpv6.Option{
-					&dhcpv6.OptIAAddress{
-						IPv6Addr:          net.IP(addr.AsSlice()),
-						PreferredLifetime: leaseDur / 2,
-						ValidLifetime:     leaseDur,
-					},
-				},
-			},
-		})
-		if st.System.LocalDomain != "" {
-			adv.AddOption(dhcpv6.OptDomainSearchList(&rfc1035label.Labels{Labels: []string{st.System.LocalDomain}}))
-		}
+		addIANAAndSearchList(adv, ia.IaId, addr, leaseDur, st.System.LocalDomain)
 		return adv
 
 	case dhcpv6.MessageTypeRequest, dhcpv6.MessageTypeRenew, dhcpv6.MessageTypeRebind:
@@ -644,23 +635,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		if err != nil {
 			return nil
 		}
-		reply.AddOption(&dhcpv6.OptIANA{
-			IaId: ia.IaId,
-			T1:   leaseDur / 2,
-			T2:   leaseDur * 4 / 5,
-			Options: dhcpv6.IdentityOptions{
-				Options: []dhcpv6.Option{
-					&dhcpv6.OptIAAddress{
-						IPv6Addr:          net.IP(addr.AsSlice()),
-						PreferredLifetime: leaseDur / 2,
-						ValidLifetime:     leaseDur,
-					},
-				},
-			},
-		})
-		if st.System.LocalDomain != "" {
-			reply.AddOption(dhcpv6.OptDomainSearchList(&rfc1035label.Labels{Labels: []string{st.System.LocalDomain}}))
-		}
+		addIANAAndSearchList(reply, ia.IaId, addr, leaseDur, st.System.LocalDomain)
 		return reply
 
 	case dhcpv6.MessageTypeRelease:
@@ -792,6 +767,26 @@ func detectInterfaceGlobalPrefix(iface string) (netip.Prefix, bool) {
 		}
 	}
 	return netip.Prefix{}, false
+}
+
+func addIANAAndSearchList(msg *dhcpv6.Message, iaID [4]byte, addr netip.Addr, leaseDur time.Duration, localDomain string) {
+	msg.AddOption(&dhcpv6.OptIANA{
+		IaId: iaID,
+		T1:   leaseDur / 2,
+		T2:   leaseDur * 4 / 5,
+		Options: dhcpv6.IdentityOptions{
+			Options: []dhcpv6.Option{
+				&dhcpv6.OptIAAddress{
+					IPv6Addr:          net.IP(addr.AsSlice()),
+					PreferredLifetime: leaseDur / 2,
+					ValidLifetime:     leaseDur,
+				},
+			},
+		},
+	})
+	if localDomain != "" {
+		msg.AddOption(dhcpv6.OptDomainSearchList(&rfc1035label.Labels{Labels: []string{localDomain}}))
+	}
 }
 
 func leaseDuration(n model.Network) time.Duration {

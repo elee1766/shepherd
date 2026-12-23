@@ -46,8 +46,6 @@ func (f *fakeRAConn) ReadFrom() (ndp.Message, *ipv6.ControlMessage, netip.Addr, 
 	return nil, nil, netip.Addr{}, net.ErrClosed
 }
 
-func (f *fakeRAConn) SetReadDeadline(time.Time) error { return nil }
-
 func (f *fakeRAConn) Close() error {
 	f.once.Do(func() { close(f.closed) })
 	return nil
