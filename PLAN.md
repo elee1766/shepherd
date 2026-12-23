@@ -29,7 +29,7 @@ Update checkboxes as each milestone passes all its Definition of Done verificati
   - REST CRUD API, declarative `plan`/`apply`/`export`, WebSocket hub, CLI commands
   - *Gate:* `go test -race ./...` passes; idempotent apply, validation rejection, rollback, and auth tests green.
 
-- [ ] **M2 — Unified DNS Server, Blocker, Encrypted Upstreams & LAN DoH/DoT**
+- [x] **M2 — Unified DNS Server, Blocker, Encrypted Upstreams & LAN DoH/DoT**
   - UDP/TCP 53 + LAN DoH (`/dns-query`) + LAN DoT (853) with bounded concurrency & strict timeouts
   - Dual TLS cert manager: cert-file hot-reload + built-in ACME + self-signed fallback
   - Auto local zone (`A`/`AAAA`/`PTR`, bare hostnames + `.a` + aliases) synced from Event Bus + custom/wildcard records

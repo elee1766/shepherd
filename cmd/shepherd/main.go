@@ -21,6 +21,7 @@ import (
 	"github.com/elee1766/shepherd/internal/api"
 	"github.com/elee1766/shepherd/internal/auth"
 	"github.com/elee1766/shepherd/internal/bus"
+	sdns "github.com/elee1766/shepherd/internal/dns"
 	"github.com/elee1766/shepherd/internal/model"
 	"github.com/elee1766/shepherd/internal/registry"
 	"github.com/elee1766/shepherd/internal/store"
@@ -80,6 +81,7 @@ func cmdServe(args []string) error {
 	dataDir := fs.String("data-dir", envOr("SHEPHERD_DATA_DIR", "./data"), "Directory for SQLite databases")
 	listenAddr := fs.String("listen", envOr("SHEPHERD_LISTEN", "127.0.0.1:8080"), "HTTP API & Web UI listen address")
 	secureCookies := fs.Bool("secure-cookies", false, "Set Secure flag on session cookies")
+	disableDataplane := fs.Bool("no-dataplane", false, "Disable binding low-level DNS/DHCP/RA network sockets (for UI/API-only mode)")
 	trustedProxyCIDR := fs.String("trusted-proxy", envOr("SHEPHERD_TRUSTED_PROXY", ""), "Comma-separated trusted proxy CIDRs (e.g. 127.0.0.1/8)")
 	trustedProxyHeader := fs.String("trusted-proxy-header", envOr("SHEPHERD_TRUSTED_PROXY_HEADER", ""), "Header for trusted proxy auth (e.g. X-Forwarded-User)")
 	_ = fs.Parse(args)
@@ -100,6 +102,21 @@ func cmdServe(args []string) error {
 		return err
 	}
 
+	dnsSrv, err := sdns.NewServer(ctx, *dataDir, reg, stores, evBus, logger)
+	if err != nil {
+		return fmt.Errorf("init dns: %w", err)
+	}
+	if !*disableDataplane {
+		if err := dnsSrv.Start(ctx); err != nil {
+			logger.Warn("dns listeners failed to bind (continuing with API/DoH)", "err", err)
+		}
+	}
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = dnsSrv.Stop(shutCtx)
+	}()
+
 	var proxyCIDRs []string
 	if *trustedProxyCIDR != "" {
 		proxyCIDRs = strings.Split(*trustedProxyCIDR, ",")
@@ -117,6 +134,7 @@ func cmdServe(args []string) error {
 		Auth:     authSvc,
 		Bus:      evBus,
 		Logger:   logger,
+		DNS:      dnsSrv,
 	})
 	defer apiSrv.Close()
 
