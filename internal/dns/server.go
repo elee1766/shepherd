@@ -76,6 +76,7 @@ type Server struct {
 	dotListens []net.Listener
 
 	stopCh chan struct{}
+	bgOnce sync.Once
 	wg     sync.WaitGroup
 }
 
@@ -341,96 +342,104 @@ func (s *Server) BoundAddresses() (udpAddrs, tcpAddrs, dotAddrs []string) {
 	return
 }
 
+// StartBackground starts the Event Bus watcher, query log writer, and blocklist refresh loops
+// without binding UDP/TCP/DoT sockets (safe to call even before Start/StartWithListeners).
+func (s *Server) StartBackground(ctx context.Context) {
+	s.startBackgroundLoops(ctx)
+}
+
 func (s *Server) startBackgroundLoops(ctx context.Context) {
-	// Event bus watcher for config & lease changes
-	if s.bus != nil {
-		ch, unsub := s.bus.Subscribe(
-			bus.EventConfigApplied,
-			bus.EventLeaseAcquired,
-			bus.EventLeaseRenewed,
-			bus.EventLeaseReleased,
-			bus.EventLeaseExpired,
-			bus.EventPrefixChanged,
-		)
+	s.bgOnce.Do(func() {
+		// Event bus watcher for config & lease changes
+		if s.bus != nil {
+			ch, unsub := s.bus.Subscribe(
+				bus.EventConfigApplied,
+				bus.EventLeaseAcquired,
+				bus.EventLeaseRenewed,
+				bus.EventLeaseReleased,
+				bus.EventLeaseExpired,
+				bus.EventPrefixChanged,
+			)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				defer unsub()
+				for {
+					select {
+					case <-s.stopCh:
+						return
+					case <-ctx.Done():
+						return
+					case ev, ok := <-ch:
+						if !ok {
+							return
+						}
+						switch ev.Type {
+						case bus.EventConfigApplied:
+							_ = s.reloadAll(ctx, false)
+						default:
+							s.rebuildLocalZone(ctx)
+						}
+					}
+				}
+			}()
+		}
+
+		// Non-blocking batched query log writer & retention pruner
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			defer unsub()
+			flushTicker := time.NewTicker(1 * time.Second)
+			pruneTicker := time.NewTicker(15 * time.Minute)
+			defer flushTicker.Stop()
+			defer pruneTicker.Stop()
+
+			batch := make([]model.DNSQueryEntry, 0, 128)
+			flush := func() {
+				if len(batch) == 0 || s.stores == nil {
+					return
+				}
+				_ = s.stores.Telemetry.InsertDNSQueries(context.Background(), batch)
+				batch = batch[:0]
+			}
+			for {
+				select {
+				case <-s.stopCh:
+					flush()
+					return
+				case entry := <-s.logCh:
+					batch = append(batch, entry)
+					if len(batch) >= 128 {
+						flush()
+					}
+				case <-flushTicker.C:
+					flush()
+				case <-pruneTicker.C:
+					st, _ := s.reg.State()
+					age := time.Duration(st.System.QueryLogRetentionDays) * 24 * time.Hour
+					_ = s.stores.Telemetry.PruneDNSLog(context.Background(), age, st.System.QueryLogMaxRows)
+				}
+			}
+		}()
+
+		// Periodic blocklist refresh
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			ticker := time.NewTicker(6 * time.Hour)
+			defer ticker.Stop()
 			for {
 				select {
 				case <-s.stopCh:
 					return
 				case <-ctx.Done():
 					return
-				case ev, ok := <-ch:
-					if !ok {
-						return
-					}
-					switch ev.Type {
-					case bus.EventConfigApplied:
-						_ = s.reloadAll(ctx, false)
-					default:
-						s.rebuildLocalZone(ctx)
-					}
+				case <-ticker.C:
+					_ = s.RefreshBlocklists(ctx)
 				}
 			}
 		}()
-	}
-
-	// Non-blocking batched query log writer & retention pruner
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		flushTicker := time.NewTicker(1 * time.Second)
-		pruneTicker := time.NewTicker(15 * time.Minute)
-		defer flushTicker.Stop()
-		defer pruneTicker.Stop()
-
-		batch := make([]model.DNSQueryEntry, 0, 128)
-		flush := func() {
-			if len(batch) == 0 || s.stores == nil {
-				return
-			}
-			_ = s.stores.Telemetry.InsertDNSQueries(context.Background(), batch)
-			batch = batch[:0]
-		}
-		for {
-			select {
-			case <-s.stopCh:
-				flush()
-				return
-			case entry := <-s.logCh:
-				batch = append(batch, entry)
-				if len(batch) >= 128 {
-					flush()
-				}
-			case <-flushTicker.C:
-				flush()
-			case <-pruneTicker.C:
-				st, _ := s.reg.State()
-				age := time.Duration(st.System.QueryLogRetentionDays) * 24 * time.Hour
-				_ = s.stores.Telemetry.PruneDNSLog(context.Background(), age, st.System.QueryLogMaxRows)
-			}
-		}
-	}()
-
-	// Periodic blocklist refresh
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.stopCh:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_ = s.RefreshBlocklists(ctx)
-			}
-		}
-	}()
+	})
 }
 
 func (s *Server) reloadAll(ctx context.Context, fetchBlocklists bool) error {

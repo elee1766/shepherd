@@ -1,0 +1,151 @@
+#!/sbin/openrc-run
+# Alpine Linux OpenRC init script for Shepherd (/etc/init.d/shepherd)
+# Install:
+#   install -m 0755 deploy/openrc/shepherd.initd /etc/init.d/shepherd
+#   install -m 0644 deploy/openrc/shepherd.confd /etc/conf.d/shepherd
+
+name="shepherd"
+description="Shepherd Unified Router Control Plane (DNS, DHCPv4/v6, RA, Monitoring, Topology)"
+
+: ${SHEPHERD_BIN:="/usr/local/bin/shepherd"}
+: ${SHEPHERD_DATA_DIR:="/var/lib/shepherd"}
+: ${SHEPHERD_LISTEN:="127.0.0.1:8080"}
+: ${SHEPHERD_USER:="shepherd"}
+: ${SHEPHERD_GROUP:="shepherd"}
+: ${SHEPHERD_SECURE_COOKIES:="true"}
+: ${SHEPHERD_TRUSTED_PROXY:="127.0.0.1/8,::1/128"}
+: ${SHEPHERD_TRUSTED_PROXY_HEADER:=""}
+: ${SHEPHERD_LOG_FILE:="/var/log/shepherd/shepherd.log"}
+: ${SHEPHERD_ERR_FILE:="/var/log/shepherd/shepherd.err"}
+: ${SHEPHERD_PIDFILE:="/run/shepherd/shepherd.pid"}
+: ${SHEPHERD_UPGRADE_TIMEOUT:="15"}
+: ${SHEPHERD_EXTRA_ARGS:=""}
+
+command="${SHEPHERD_BIN}"
+command_user="${SHEPHERD_USER}:${SHEPHERD_GROUP}"
+command_background="yes"
+pidfile="${SHEPHERD_PIDFILE}"
+output_log="${SHEPHERD_LOG_FILE}"
+error_log="${SHEPHERD_ERR_FILE}"
+
+# Grant minimal ambient capabilities so Shepherd runs unprivileged while binding
+# DNS (53/853), DHCPv4/v6 (67/547), ICMPv6 RA raw sockets, and reading netlink/conntrack.
+# Also set file caps on the binary after upgrades so child re-exec preserves them:
+#   setcap cap_net_bind_service,cap_net_raw,cap_net_admin+ep /usr/local/bin/shepherd
+capabilities="^cap_net_bind_service,^cap_net_raw,^cap_net_admin"
+
+extra_commands="checkconfig"
+extra_started_commands="reload upgrade"
+
+description_checkconfig="Verify binary, data directory, and file capabilities"
+description_reload="Reopen log files or trigger graceful reload without dropping connections"
+description_upgrade="Zero-downtime binary upgrade via SIGUSR2 + SO_REUSEPORT FD handoff"
+
+command_args="serve --data-dir=${SHEPHERD_DATA_DIR} --listen=${SHEPHERD_LISTEN}"
+if yesno "${SHEPHERD_SECURE_COOKIES}"; then
+	command_args="${command_args} --secure-cookies"
+fi
+if [ -n "${SHEPHERD_TRUSTED_PROXY}" ]; then
+	command_args="${command_args} --trusted-proxy=${SHEPHERD_TRUSTED_PROXY}"
+fi
+if [ -n "${SHEPHERD_TRUSTED_PROXY_HEADER}" ]; then
+	command_args="${command_args} --trusted-proxy-header=${SHEPHERD_TRUSTED_PROXY_HEADER}"
+fi
+if [ -n "${SHEPHERD_EXTRA_ARGS}" ]; then
+	command_args="${command_args} ${SHEPHERD_EXTRA_ARGS}"
+fi
+
+depend() {
+	need net localmount
+	use logger
+	after firewall firewalld
+	before caddy
+	provide dns
+}
+
+start_pre() {
+	if [ ! -x "${SHEPHERD_BIN}" ]; then
+		eerror "Shepherd binary not found or not executable: ${SHEPHERD_BIN}"
+		return 1
+	fi
+	checkpath -d -m 0755 -o "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "$(dirname "${pidfile}")"
+	checkpath -d -m 0750 -o "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${SHEPHERD_DATA_DIR}"
+	checkpath -d -m 0750 -o "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "$(dirname "${output_log}")"
+	checkpath -f -m 0640 -o "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${output_log}"
+	checkpath -f -m 0640 -o "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${error_log}"
+}
+
+checkconfig() {
+	ebegin "Checking ${name} installation"
+	if [ ! -x "${SHEPHERD_BIN}" ]; then
+		eerror "Binary missing or not executable: ${SHEPHERD_BIN}"
+		eend 1
+		return 1
+	fi
+	"${SHEPHERD_BIN}" version >/dev/null 2>&1
+	eend $?
+}
+
+reload() {
+	# Friendly to logrotate (copytruncate or postrotate reload):
+	# performs a zero-downtime re-exec so logs and listeners reopen cleanly.
+	upgrade
+}
+
+upgrade() {
+	ebegin "Performing zero-downtime upgrade of ${name}"
+	if [ ! -f "${pidfile}" ]; then
+		eerror "PID file not found: ${pidfile}"
+		eend 1
+		return 1
+	fi
+	old_pid="$(cat "${pidfile}")"
+	if [ -z "${old_pid}" ] || ! kill -0 "${old_pid}" 2>/dev/null; then
+		eerror "Shepherd process ${old_pid} is not running"
+		eend 1
+		return 1
+	fi
+	if [ ! -x "${SHEPHERD_BIN}" ]; then
+		eerror "Replacement binary not executable: ${SHEPHERD_BIN}"
+		eend 1
+		return 1
+	fi
+
+	kill -USR2 "${old_pid}" || {
+		eend 1 "Failed to send SIGUSR2 to PID ${old_pid}"
+		return 1
+	}
+
+	# Wait for child to take over and parent to exit, then update pidfile atomically.
+	elapsed=0
+	new_pid=""
+	while [ "${elapsed}" -lt "${SHEPHERD_UPGRADE_TIMEOUT}" ]; do
+		# Find any live shepherd process with a different PID than old_pid
+		for cand in $(pidof "$(basename "${SHEPHERD_BIN}")" 2>/dev/null); do
+			if [ "${cand}" != "${old_pid}" ] && kill -0 "${cand}" 2>/dev/null; then
+				new_pid="${cand}"
+				break
+			fi
+		done
+		if [ -n "${new_pid}" ] && ! kill -0 "${old_pid}" 2>/dev/null; then
+			printf '%s\n' "${new_pid}" > "${pidfile}.tmp" && mv -f "${pidfile}.tmp" "${pidfile}"
+			chown "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${pidfile}" 2>/dev/null || true
+			einfo "Upgraded ${name}: PID ${old_pid} -> ${new_pid}"
+			eend 0
+			return 0
+		fi
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+
+	if [ -n "${new_pid}" ]; then
+		printf '%s\n' "${new_pid}" > "${pidfile}.tmp" && mv -f "${pidfile}.tmp" "${pidfile}"
+		ewarn "Child PID ${new_pid} is running; parent PID ${old_pid} still draining"
+		eend 0
+		return 0
+	fi
+
+	eerror "Zero-downtime upgrade timed out; check ${error_log} (parent PID ${old_pid} may still be serving)"
+	eend 1
+	return 1
+}

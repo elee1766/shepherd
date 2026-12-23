@@ -58,12 +58,12 @@ Update checkboxes as each milestone passes all its Definition of Done verificati
   - Trunk vs. access port disambiguation + manual/annotated nodes & links
   - *Gate:* `go test -race ./internal/topology/...` passes using realistic Zyxel switch/AP SNMP & LLDP fixtures.
 
-- [ ] **M6 — Polished UniFi-Inspired Web UI (Embedded React + TypeScript + Tailwind)**
+- [x] **M6 — Polished UniFi-Inspired Web UI (Embedded React + TypeScript + Tailwind)**
   - React + TypeScript + Vite + Tailwind SPA embedded in Go binary (`embed.FS`), dark-first + light theme, responsive layout, WebSocket live updates
   - All 7 views wired to real APIs: Overview Dashboard, Interactive Topology Map, Clients & Devices (with slide-over inspector & promote), DNS (live query log, blocklists, rules, records, upstreams, LAN DoH/DoT), Networks & DHCP, Alerts & Activity, System & Settings (revisions/diff/rollback, declarative YAML editor, Jelly Importer UI, users/tokens, upgrade status)
   - *Gate:* `tsc --noEmit` and `vite build` pass cleanly; embedded binary serves UI; live seeded server verification confirms all 7 views & interactive flows work with zero runtime errors.
 
-- [ ] **M7 — Zero-Downtime Upgrades, Jelly Importer, Packaging & Cutover Runbook**
+- [x] **M7 — Zero-Downtime Upgrades, Jelly Importer, Packaging & Cutover Runbook**
   - `SO_REUSEPORT` + Unix-socket FD passing & ephemeral TTL override handoff (`shepherd upgrade` / `SIGUSR2`)
   - `shepherd import` for `jelly` (`kea-dhcp4.conf`, `kea-dhcp6.conf`, `AdGuardHome.yaml`, `radvd.conf`) with conflict/drift report (catching `nanami` IP mismatch)
   - `make build-alpine` static `CGO_ENABLED=0` `linux/amd64` binary + OpenRC scripts (`deploy/openrc/`) + `deploy/CUTOVER.md` shadow-mode & rollback runbook

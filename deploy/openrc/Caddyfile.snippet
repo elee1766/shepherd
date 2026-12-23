@@ -1,0 +1,47 @@
+# Caddyfile snippet for serving Shepherd Web UI, API, WebSocket, and DoH on jelly
+# Include this site block in /etc/caddy/Caddyfile (adjust hostnames/TLS as needed).
+#
+# Prerequisites for sharing Caddy's TLS certificates with Shepherd's native DoT (:853):
+#   1. Add the `shepherd` user to the `caddy` group:
+#        addgroup shepherd caddy
+#   2. Ensure Caddy's certificate directory is group-readable (0750 dirs, 0640 keys):
+#        chmod g+rx /var/lib/caddy /var/lib/caddy/.local /var/lib/caddy/.local/share \
+#          /var/lib/caddy/.local/share/caddy /var/lib/caddy/.local/share/caddy/certificates
+#   3. Configure Shepherd's `dns.tls` section (via UI or declarative YAML):
+#        dns:
+#          dot_enabled: true
+#          dot_port: 853
+#          doh_enabled: true
+#          doh_path: /dns-query
+#          tls:
+#            mode: file
+#            server_name: jelly.example.com
+#            cert_file: /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/jelly.example.com/jelly.example.com.crt
+#            key_file:  /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/jelly.example.com/jelly.example.com.key
+#      Shepherd watches cert_file & key_file via fsnotify and hot-reloads on Caddy renewal.
+
+shepherd.a, jelly.a {
+	# For LAN-only .a names, use Caddy's internal CA (or replace with a public FQDN
+	# using your existing ACME DNS-01 provider for trusted DoH/DoT certificates).
+	tls internal
+
+	# RFC 8484 DNS-over-HTTPS endpoint (GET/POST application/dns-message)
+	handle /dns-query* {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Shepherd Web UI, REST API, Prometheus /metrics, and live WebSocket (/api/v1/ws)
+	# Caddy v2 transparently upgrades WebSocket connections.
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}

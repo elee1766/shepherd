@@ -1,0 +1,40 @@
+# Configuration for /etc/init.d/shepherd on Alpine Linux (jelly)
+# Copy to /etc/conf.d/shepherd
+
+# Path to the static Shepherd binary
+SHEPHERD_BIN="/usr/local/bin/shepherd"
+
+# Persistent directory holding config.db and telemetry.db (SQLite WAL)
+SHEPHERD_DATA_DIR="/var/lib/shepherd"
+
+# HTTP API, Web UI, and reverse-proxied DoH listen address.
+# Bind to loopback when fronting with Caddy (see Caddyfile.snippet).
+SHEPHERD_LISTEN="127.0.0.1:8080"
+
+# Unprivileged service account (must have cap_net_bind_service,cap_net_raw,cap_net_admin
+# via setcap on SHEPHERD_BIN and/or OpenRC ambient capabilities).
+# Add `shepherd` to the `caddy` group if sharing Caddy's TLS certs for LAN DoT (:853).
+SHEPHERD_USER="shepherd"
+SHEPHERD_GROUP="shepherd"
+
+# Mark session cookies Secure (recommended when accessed over HTTPS via Caddy)
+SHEPHERD_SECURE_COOKIES="true"
+
+# Trusted reverse-proxy CIDRs (Caddy on loopback)
+SHEPHERD_TRUSTED_PROXY="127.0.0.1/8,::1/128"
+
+# Optional trusted-proxy auth header (leave empty to use Shepherd's built-in login)
+SHEPHERD_TRUSTED_PROXY_HEADER=""
+
+# Log files (friendly to logrotate with copytruncate or postrotate `rc-service shepherd reload`)
+SHEPHERD_LOG_FILE="/var/log/shepherd/shepherd.log"
+SHEPHERD_ERR_FILE="/var/log/shepherd/shepherd.err"
+SHEPHERD_PIDFILE="/run/shepherd/shepherd.pid"
+
+# Seconds to wait for child process READY handshake during `rc-service shepherd upgrade`
+SHEPHERD_UPGRADE_TIMEOUT="15"
+
+# Additional CLI flags passed to `shepherd serve`
+# During shadow-mode validation before cutover, you can set:
+#   SHEPHERD_EXTRA_ARGS="--no-dataplane"
+SHEPHERD_EXTRA_ARGS=""
