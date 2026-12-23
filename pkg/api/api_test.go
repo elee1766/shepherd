@@ -572,3 +572,65 @@ func TestSystemBackupCompactRevisionDiffMakeStaticAndDNSDevices(t *testing.T) {
 		t.Fatalf("expected 3 total devices without duplicates, got %d: %+v", len(finalState.Devices), finalState.Devices)
 	}
 }
+
+func TestStateBodyStrictFormatDispatch(t *testing.T) {
+	ts, _, reg, authSvc, _ := newTestAPI(t)
+	ctx := context.Background()
+
+	if _, err := authSvc.BootstrapAdmin(ctx, "admin", "supersecretpassword"); err != nil {
+		t.Fatalf("bootstrap admin: %v", err)
+	}
+	adminTok, _, err := authSvc.CreateAPIToken(ctx, "admin-tok", auth.ScopeAdmin, "admin", nil)
+	if err != nil {
+		t.Fatalf("admin token: %v", err)
+	}
+
+	cur, _ := reg.State()
+	yamlBytes, err := yaml.Marshal(cur)
+	if err != nil {
+		t.Fatalf("marshal yaml: %v", err)
+	}
+	jsonDirect, err := json.Marshal(cur)
+	if err != nil {
+		t.Fatalf("marshal json: %v", err)
+	}
+	jsonEnvelope, err := json.Marshal(map[string]any{"state": cur})
+	if err != nil {
+		t.Fatalf("marshal json envelope: %v", err)
+	}
+
+	// YAML payload sent as application/json must fail with 400 (no silent YAML fallback).
+	resp := doReq(t, "POST", ts.URL+"/api/v1/state/plan", adminTok, "application/json", yamlBytes)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("yaml payload with application/json expected 400, got %d", resp.StatusCode)
+	}
+
+	// YAML payload with text/yaml succeeds.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/state/plan", adminTok, "text/yaml; charset=utf-8", yamlBytes)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("yaml payload with text/yaml expected 200, got %d", resp.StatusCode)
+	}
+
+	// YAML payload with ?format=yaml succeeds even with generic content type.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/state/plan?format=yaml", adminTok, "text/plain", yamlBytes)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("yaml payload with ?format=yaml expected 200, got %d", resp.StatusCode)
+	}
+
+	// Direct JSON DesiredState succeeds.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/state/plan", adminTok, "application/json", jsonDirect)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("direct json payload expected 200, got %d", resp.StatusCode)
+	}
+
+	// Enveloped {"state": ...} JSON succeeds.
+	resp = doReq(t, "POST", ts.URL+"/api/v1/state/plan", adminTok, "application/json", jsonEnvelope)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("envelope json payload expected 200, got %d", resp.StatusCode)
+	}
+}

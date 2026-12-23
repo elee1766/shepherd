@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -456,12 +457,25 @@ func (bm *BlocklistManager) Build(ctx context.Context, lists []model.Blocklist, 
 }
 
 func (bm *BlocklistManager) loadList(ctx context.Context, bl model.Blocklist, forceFetch bool) ([]byte, error) {
-	// Support local file paths or file:// URLs directly (also great for tests & airgapped setups)
-	if strings.HasPrefix(bl.URL, "file://") {
-		return os.ReadFile(strings.TrimPrefix(bl.URL, "file://"))
+	rawURL := strings.TrimSpace(bl.URL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid blocklist url %q: %w", rawURL, err)
 	}
-	if strings.HasPrefix(bl.URL, "/") {
-		return os.ReadFile(bl.URL)
+
+	switch strings.ToLower(parsed.Scheme) {
+	case "file":
+		if parsed.Host != "" && parsed.Host != "localhost" {
+			return nil, fmt.Errorf("unsupported file url host %q", parsed.Host)
+		}
+		if parsed.Path == "" {
+			return nil, fmt.Errorf("empty file url path %q", rawURL)
+		}
+		return os.ReadFile(parsed.Path)
+	case "http", "https":
+		// Fetched below with on-disk last-known-good cache.
+	default:
+		return nil, fmt.Errorf("unsupported blocklist url scheme %q (expected http, https, or file)", parsed.Scheme)
 	}
 
 	cachePath := ""
@@ -479,21 +493,14 @@ func (bm *BlocklistManager) loadList(ctx context.Context, bl model.Blocklist, fo
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bl.URL, nil)
+	data, err := bm.fetchHTTP(ctx, rawURL)
 	if err != nil {
-		return bm.fallbackCache(cachePath, err)
-	}
-	resp, err := bm.httpClient.Do(req)
-	if err != nil {
-		return bm.fallbackCache(cachePath, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return bm.fallbackCache(cachePath, fmt.Errorf("HTTP %d", resp.StatusCode))
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return bm.fallbackCache(cachePath, err)
+		if cachePath != "" {
+			if cached, readErr := os.ReadFile(cachePath); readErr == nil && len(cached) > 0 {
+				return cached, err
+			}
+		}
+		return nil, err
 	}
 	if cachePath != "" {
 		_ = os.WriteFile(cachePath, data, 0o640)
@@ -501,11 +508,18 @@ func (bm *BlocklistManager) loadList(ctx context.Context, bl model.Blocklist, fo
 	return data, nil
 }
 
-func (bm *BlocklistManager) fallbackCache(cachePath string, origErr error) ([]byte, error) {
-	if cachePath != "" {
-		if data, err := os.ReadFile(cachePath); err == nil && len(data) > 0 {
-			return data, origErr
-		}
+func (bm *BlocklistManager) fetchHTTP(ctx context.Context, targetURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
 	}
-	return nil, origErr
+	resp, err := bm.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 }

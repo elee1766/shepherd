@@ -376,9 +376,9 @@ func validateDNS(d *model.DNSConfig, addErr func(path, msg string)) {
 		d.TLS.Mode = "self-signed"
 	}
 	switch d.TLS.Mode {
-	case "self-signed", "file", "acme", "auto":
+	case "self-signed", "file", "acme":
 	default:
-		addErr("dns.tls.mode", "must be self-signed, file, acme, or auto")
+		addErr("dns.tls.mode", "must be self-signed, file, or acme")
 	}
 	if d.TLS.Mode == "file" && (strings.TrimSpace(d.TLS.CertFile) == "" || strings.TrimSpace(d.TLS.KeyFile) == "") {
 		addErr("dns.tls", "file mode requires both cert_file and key_file")

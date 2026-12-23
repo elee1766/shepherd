@@ -156,6 +156,20 @@ func TestValidationRejectsConflictsAndPreservesState(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "legacy auto tls mode rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.TLS.Mode = "auto"
+			},
+		},
+		{
+			name: "file tls mode without cert and key rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.TLS.Mode = "file"
+				s.DNS.TLS.CertFile = ""
+				s.DNS.TLS.KeyFile = ""
+			},
+		},
 	}
 
 	_, revBefore := mgr.State()

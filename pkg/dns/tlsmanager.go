@@ -29,10 +29,10 @@ import (
 	"github.com/elee1766/shepherd/pkg/model"
 )
 
-// TLSManager provides hot-reloading TLS certificates supporting:
-// 1. File mode (e.g., Caddy certs on jelly) with fsnotify + stat polling hot-reload
-// 2. Built-in ACME mode (HTTP-01 / TLS-ALPN-01 via autocert, and real ACME v2 DNS-01)
-// 3. Auto / Self-signed fallback (persisted ECDSA P-256 cert)
+// TLSManager manages TLS certificates across three explicit modes:
+// 1. "self-signed" (default when empty): persisted ECDSA P-256 self-signed cert
+// 2. "file": external cert/key files on disk with fsnotify hot-reload
+// 3. "acme": built-in ACME (HTTP-01 / TLS-ALPN-01 via autocert, or ACME v2 DNS-01)
 type TLSManager struct {
 	dataDir string
 	logger  *slog.Logger
@@ -137,6 +137,11 @@ func (m *TLSManager) SetACMEHTTPClient(c *http.Client) {
 
 // ApplyConfig reconfigures the certificate source atomically.
 func (m *TLSManager) ApplyConfig(cfg model.TLSConfig) error {
+	cfg.Mode = strings.TrimSpace(cfg.Mode)
+	if cfg.Mode == "" {
+		cfg.Mode = "self-signed"
+	}
+
 	m.mu.Lock()
 	if m.stopped {
 		m.mu.Unlock()
@@ -146,13 +151,6 @@ func (m *TLSManager) ApplyConfig(cfg model.TLSConfig) error {
 		m.mu.Unlock()
 		return nil
 	}
-	prevCancel := m.modeCancel
-	modeCtx, modeCancel := context.WithCancel(context.Background())
-	m.modeCancel = modeCancel
-	m.cfg = cfg
-	m.initialized = true
-	m.acmeMgr = nil
-	m.dns01Mgr = nil
 	customProv := m.customDNS01Provider
 	customHTTP := m.customACMEHTTPClient
 	propDelaySet := m.dns01PropDelaySet
@@ -161,70 +159,130 @@ func (m *TLSManager) ApplyConfig(cfg model.TLSConfig) error {
 	renewBefore := m.dns01RenewBefore
 	m.mu.Unlock()
 
+	switch cfg.Mode {
+	case "self-signed":
+		return m.applySelfSigned(cfg)
+	case "file":
+		return m.applyFile(cfg)
+	case "acme":
+		return m.applyACME(cfg, customProv, customHTTP, propDelaySet, propDelay, renewInterval, renewBefore)
+	default:
+		return fmt.Errorf("unsupported tls mode %q (must be self-signed, file, or acme)", cfg.Mode)
+	}
+}
+
+func (m *TLSManager) commitMode(cfg model.TLSConfig) (context.Context, context.CancelFunc) {
+	modeCtx, modeCancel := context.WithCancel(context.Background())
+	m.mu.Lock()
+	prevCancel := m.modeCancel
+	m.modeCancel = modeCancel
+	m.cfg = cfg
+	m.initialized = true
+	m.acmeMgr = nil
+	m.dns01Mgr = nil
+	m.mu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
 	}
+	return modeCtx, modeCancel
+}
 
-	mode := cfg.Mode
-	if mode == "" {
-		mode = "auto"
-	}
-
-	// File mode or auto with existing files
-	if mode == "file" || (mode == "auto" && cfg.CertFile != "" && cfg.KeyFile != "") {
-		if err := m.loadFromFiles(cfg.CertFile, cfg.KeyFile); err == nil {
-			m.startFileWatcher(modeCtx, cfg.CertFile, cfg.KeyFile)
-			return nil
-		} else if mode == "file" {
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-			// Fall back to self-signed so listener still boots while waiting for cert files to appear
-			_ = m.ensureSelfSigned(cfg.ServerName)
-			m.startFileWatcher(modeCtx, cfg.CertFile, cfg.KeyFile)
-			return nil
-		}
-	}
-
-	// Built-in ACME mode
-	if mode == "acme" || (mode == "auto" && len(cfg.ACMEDomains) > 0) {
-		if strings.EqualFold(cfg.ACMEChallenge, "dns-01") {
-			return m.applyACMEDNS01(modeCtx, cfg, customProv, customHTTP, propDelaySet, propDelay, renewInterval, renewBefore)
-		}
-
-		cacheDir := filepath.Join(m.dataDir, "certs", "acme")
-		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-			return fmt.Errorf("create acme cache dir: %w", err)
-		}
-		am := &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			Cache:      autocert.DirCache(cacheDir),
-			HostPolicy: autocert.HostWhitelist(cfg.ACMEDomains...),
-			Email:      cfg.ACMEEmail,
-		}
-		if cfg.ACMEDirectoryURL != "" || customHTTP != nil {
-			am.Client = &acme.Client{
-				DirectoryURL: cfg.ACMEDirectoryURL,
-				HTTPClient:   customHTTP,
-			}
-		}
+func (m *TLSManager) applySelfSigned(cfg model.TLSConfig) error {
+	cert, err := m.loadOrCreateSelfSigned(cfg.ServerName)
+	if err != nil {
 		m.mu.Lock()
-		m.acmeMgr = am
-		m.source = "acme"
-		m.loadedAt = time.Now().UTC()
-		m.lastErr = ""
+		m.lastErr = err.Error()
 		m.mu.Unlock()
-		// Also prepare a self-signed fallback for LAN IPs not covered by ACME hostnames
-		_ = m.ensureSelfSignedFallbackOnly(cfg.ServerName)
-		return nil
+		return err
+	}
+	_, cancel := m.commitMode(cfg)
+	cancel()
+
+	m.cert.Store(cert)
+	m.mu.Lock()
+	m.source = "self-signed"
+	m.loadedAt = time.Now().UTC()
+	m.lastErr = ""
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *TLSManager) applyFile(cfg model.TLSConfig) error {
+	if strings.TrimSpace(cfg.CertFile) == "" || strings.TrimSpace(cfg.KeyFile) == "" {
+		return fmt.Errorf("tls file mode requires both cert_file and key_file")
+	}
+	c, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		m.mu.Lock()
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+		return fmt.Errorf("load tls cert/key pair: %w", err)
 	}
 
-	// Self-signed default
-	return m.ensureSelfSigned(cfg.ServerName)
+	modeCtx, _ := m.commitMode(cfg)
+	m.cert.Store(&c)
+	m.mu.Lock()
+	m.source = "file"
+	m.loadedAt = time.Now().UTC()
+	m.lastErr = ""
+	m.mu.Unlock()
+
+	if err := m.startFileWatcher(modeCtx, cfg.CertFile, cfg.KeyFile); err != nil {
+		m.logger.Warn("tls file watcher failed to initialize; hot-reload disabled", "cert", cfg.CertFile, "err", err)
+		m.mu.Lock()
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+	}
+	return nil
+}
+
+func (m *TLSManager) applyACME(
+	cfg model.TLSConfig,
+	customProv DNS01Provider,
+	customHTTP *http.Client,
+	propDelaySet bool,
+	propDelay time.Duration,
+	renewInterval time.Duration,
+	renewBefore time.Duration,
+) error {
+	if strings.EqualFold(cfg.ACMEChallenge, "dns-01") {
+		return m.applyACMEDNS01(cfg, customProv, customHTTP, propDelaySet, propDelay, renewInterval, renewBefore)
+	}
+
+	cacheDir := filepath.Join(m.dataDir, "certs", "acme")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		m.mu.Lock()
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+		return fmt.Errorf("create acme cache dir: %w", err)
+	}
+	am := &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		Cache:      autocert.DirCache(cacheDir),
+		HostPolicy: autocert.HostWhitelist(cfg.ACMEDomains...),
+		Email:      cfg.ACMEEmail,
+	}
+	if cfg.ACMEDirectoryURL != "" || customHTTP != nil {
+		am.Client = &acme.Client{
+			DirectoryURL: cfg.ACMEDirectoryURL,
+			HTTPClient:   customHTTP,
+		}
+	}
+
+	_, cancel := m.commitMode(cfg)
+	cancel()
+
+	m.cert.Store(nil)
+	m.mu.Lock()
+	m.acmeMgr = am
+	m.source = "acme"
+	m.loadedAt = time.Now().UTC()
+	m.lastErr = ""
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *TLSManager) applyACMEDNS01(
-	modeCtx context.Context,
 	cfg model.TLSConfig,
 	customProv DNS01Provider,
 	customHTTP *http.Client,
@@ -241,8 +299,7 @@ func (m *TLSManager) applyACMEDNS01(
 			m.mu.Lock()
 			m.lastErr = err.Error()
 			m.mu.Unlock()
-			_ = m.ensureSelfSigned(cfg.ServerName)
-			return nil
+			return err
 		}
 	}
 
@@ -275,12 +332,14 @@ func (m *TLSManager) applyACMEDNS01(
 		m.mu.Lock()
 		m.lastErr = err.Error()
 		m.mu.Unlock()
-		_ = m.ensureSelfSigned(cfg.ServerName)
-		return nil
+		return err
 	}
 
+	modeCtx, _ := m.commitMode(cfg)
+	m.cert.Store(nil)
 	m.mu.Lock()
 	m.dns01Mgr = mgr
+	m.source = "acme-dns01"
 	m.mu.Unlock()
 
 	// 1. Load existing valid certificate from disk immediately if available.
@@ -289,7 +348,6 @@ func (m *TLSManager) applyACMEDNS01(
 		m.cert.Store(cachedCert)
 		activeLeaf = leaf
 		m.mu.Lock()
-		m.source = "acme-dns01"
 		m.loadedAt = time.Now().UTC()
 		m.lastErr = ""
 		m.mu.Unlock()
@@ -305,14 +363,10 @@ func (m *TLSManager) applyACMEDNS01(
 			m.mu.Lock()
 			m.lastErr = err.Error()
 			m.mu.Unlock()
-			if activeLeaf == nil {
-				_ = m.ensureSelfSignedFallbackOnly(cfg.ServerName)
-			}
 		} else {
 			m.cert.Store(issuedCert)
 			activeLeaf = leaf
 			m.mu.Lock()
-			m.source = "acme-dns01"
 			m.loadedAt = time.Now().UTC()
 			m.lastErr = ""
 			m.mu.Unlock()
@@ -421,10 +475,8 @@ func (m *TLSManager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificat
 	src := m.source
 	m.mu.RUnlock()
 
-	if src == "acme" && am != nil && hello != nil && hello.ServerName != "" {
-		if cert, err := am.GetCertificate(hello); err == nil {
-			return cert, nil
-		}
+	if src == "acme" && am != nil {
+		return am.GetCertificate(hello)
 	}
 	if c := m.cert.Load(); c != nil {
 		return c, nil
@@ -464,105 +516,81 @@ func (m *TLSManager) loadFromFiles(certFile, keyFile string) error {
 	return nil
 }
 
-func (m *TLSManager) startFileWatcher(modeCtx context.Context, certFile, keyFile string) {
+func (m *TLSManager) startFileWatcher(modeCtx context.Context, certFile, keyFile string) error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		m.logger.Warn("tls fsnotify unavailable, using stat polling", "err", err)
-	} else {
-		_ = watcher.Add(filepath.Dir(certFile))
-		if filepath.Dir(keyFile) != filepath.Dir(certFile) {
-			_ = watcher.Add(filepath.Dir(keyFile))
+		return fmt.Errorf("init tls fsnotify watcher: %w", err)
+	}
+	certDir := filepath.Dir(certFile)
+	if err := watcher.Add(certDir); err != nil {
+		_ = watcher.Close()
+		return fmt.Errorf("watch cert directory %s: %w", certDir, err)
+	}
+	keyDir := filepath.Dir(keyFile)
+	if keyDir != certDir {
+		if err := watcher.Add(keyDir); err != nil {
+			_ = watcher.Close()
+			return fmt.Errorf("watch key directory %s: %w", keyDir, err)
 		}
 	}
 
 	m.mu.Lock()
 	if m.stopped {
 		m.mu.Unlock()
-		if watcher != nil {
-			_ = watcher.Close()
-		}
-		return
+		_ = watcher.Close()
+		return nil
 	}
 	m.wg.Add(1)
 	m.mu.Unlock()
 
+	cleanCert := filepath.Clean(certFile)
+	cleanKey := filepath.Clean(keyFile)
+
 	go func() {
 		defer m.wg.Done()
-		if watcher != nil {
-			defer watcher.Close()
-		}
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-
-		var lastMod time.Time
-		if fi, err := os.Stat(certFile); err == nil {
-			lastMod = fi.ModTime()
-		}
-
-		reload := func() {
-			if err := m.loadFromFiles(certFile, keyFile); err != nil {
-				m.mu.Lock()
-				m.lastErr = err.Error()
-				m.mu.Unlock()
-				return
-			}
-			if fi, err := os.Stat(certFile); err == nil {
-				lastMod = fi.ModTime()
-			}
-			m.logger.Info("hot-reloaded TLS certificate from disk", "cert", certFile)
-		}
+		defer watcher.Close()
 
 		for {
-			if watcher != nil {
-				select {
-				case <-m.stopCh:
+			select {
+			case <-m.stopCh:
+				return
+			case <-modeCtx.Done():
+				return
+			case ev, ok := <-watcher.Events:
+				if !ok {
 					return
-				case <-modeCtx.Done():
-					return
-				case ev, ok := <-watcher.Events:
-					if !ok {
-						return
-					}
-					if ev.Has(fsnotify.Write) || ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename) {
-						if filepath.Clean(ev.Name) == filepath.Clean(certFile) || filepath.Clean(ev.Name) == filepath.Clean(keyFile) {
-							time.Sleep(50 * time.Millisecond)
-							reload()
-						}
-					}
-				case <-ticker.C:
-					if fi, err := os.Stat(certFile); err == nil && !fi.ModTime().Equal(lastMod) {
-						reload()
-					}
 				}
-			} else {
-				select {
-				case <-m.stopCh:
-					return
-				case <-modeCtx.Done():
-					return
-				case <-ticker.C:
-					if fi, err := os.Stat(certFile); err == nil && !fi.ModTime().Equal(lastMod) {
-						reload()
-					}
+				if !ev.Has(fsnotify.Write) && !ev.Has(fsnotify.Create) && !ev.Has(fsnotify.Rename) {
+					continue
 				}
+				name := filepath.Clean(ev.Name)
+				if name != cleanCert && name != cleanKey {
+					continue
+				}
+				time.Sleep(50 * time.Millisecond)
+				if err := m.loadFromFiles(certFile, keyFile); err != nil {
+					m.logger.Warn("failed to hot-reload TLS certificate from disk", "cert", certFile, "err", err)
+					m.mu.Lock()
+					m.lastErr = err.Error()
+					m.mu.Unlock()
+					continue
+				}
+				m.logger.Info("hot-reloaded TLS certificate from disk", "cert", certFile)
+			case watchErr, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				m.logger.Warn("tls file watcher error", "err", watchErr)
+				m.mu.Lock()
+				m.lastErr = watchErr.Error()
+				m.mu.Unlock()
 			}
 		}
 	}()
-}
-
-func (m *TLSManager) ensureSelfSigned(serverName string) error {
-	if err := m.ensureSelfSignedFallbackOnly(serverName); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	m.source = "self-signed"
-	m.loadedAt = time.Now().UTC()
-	m.lastErr = ""
-	m.mu.Unlock()
 	return nil
 }
 
-func (m *TLSManager) ensureSelfSignedFallbackOnly(serverName string) error {
+func (m *TLSManager) loadOrCreateSelfSigned(serverName string) (*tls.Certificate, error) {
 	if serverName == "" {
 		serverName = "shepherd.local"
 	}
@@ -572,14 +600,13 @@ func (m *TLSManager) ensureSelfSignedFallbackOnly(serverName string) error {
 
 	if m.dataDir != "" {
 		if c, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
-			m.cert.Store(&c)
-			return nil
+			return &c, nil
 		}
 	}
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	tmpl := &x509.Certificate{
@@ -594,11 +621,11 @@ func (m *TLSManager) ensureSelfSignedFallbackOnly(serverName string) error {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	keyDER, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
@@ -611,10 +638,9 @@ func (m *TLSManager) ensureSelfSignedFallbackOnly(serverName string) error {
 	}
 	c, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	m.cert.Store(&c)
-	return nil
+	return &c, nil
 }
 
 // ReloadFromDisk forces an immediate reload in file mode (useful for tests & SIGHUP).

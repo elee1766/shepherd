@@ -760,7 +760,9 @@ func (s *Server) startBackgroundLoops(ctx context.Context) {
 
 func (s *Server) reloadAll(ctx context.Context, fetchBlocklists bool) error {
 	st, _ := s.reg.State()
-	_ = s.tlsMgr.ApplyConfig(st.DNS.TLS)
+	if err := s.tlsMgr.ApplyConfig(st.DNS.TLS); err != nil {
+		s.logger.Warn("failed to apply TLS config", "mode", st.DNS.TLS.Mode, "err", err)
+	}
 
 	fwd, err := NewForwarder(st.DNS, func(h UpstreamHealth) {
 		if s.bus != nil {

@@ -1461,3 +1461,133 @@ func TestDynamicDNSListenerReconciliation(t *testing.T) {
 		t.Fatalf("expected old port %s to be closed after rebind", want1)
 	}
 }
+
+func TestTLSManagerExplicitModesAndErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Legacy "auto" mode must be rejected.
+	if _, err := sdns.NewTLSManager(dir, model.TLSConfig{Mode: "auto"}, nil); err == nil {
+		t.Fatal("expected error for unsupported auto mode")
+	}
+
+	// 2. Empty mode defaults to "self-signed".
+	ssMgr, err := sdns.NewTLSManager(dir, model.TLSConfig{ServerName: "router.a"}, nil)
+	if err != nil {
+		t.Fatalf("default self-signed tls manager: %v", err)
+	}
+	if st := ssMgr.Status(); st.Mode != "self-signed" || st.Source != "self-signed" || st.Subject != "router.a" {
+		t.Fatalf("unexpected default self-signed status: %+v", st)
+	}
+	ssMgr.Close()
+
+	// 3. File mode with missing files must fail rather than minting a fake self-signed cert.
+	if _, err := sdns.NewTLSManager(dir, model.TLSConfig{
+		Mode:     "file",
+		CertFile: filepath.Join(dir, "missing.crt"),
+		KeyFile:  filepath.Join(dir, "missing.key"),
+	}, nil); err == nil {
+		t.Fatal("expected error in file mode when cert/key files are missing")
+	}
+
+	// 4. File mode preserves last known-good cert when hot-reload sees corrupt data, then recovers.
+	certFile := filepath.Join(dir, "live.crt")
+	keyFile := filepath.Join(dir, "live.key")
+	writeSelfSigned(t, certFile, keyFile, "good-v1.a")
+
+	fileMgr, err := sdns.NewTLSManager(dir, model.TLSConfig{
+		Mode:     "file",
+		CertFile: certFile,
+		KeyFile:  keyFile,
+	}, nil)
+	if err != nil {
+		t.Fatalf("file tls manager: %v", err)
+	}
+	defer fileMgr.Close()
+
+	// Overwrite cert with garbage and wait for LastError to be recorded while subject stays good-v1.a.
+	if err := os.WriteFile(certFile, []byte("not a pem cert"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := fileMgr.Status()
+		if st.LastError != "" {
+			if st.Subject != "good-v1.a" {
+				t.Fatalf("expected last known-good cert good-v1.a preserved, got %q", st.Subject)
+			}
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if st := fileMgr.Status(); st.LastError == "" || st.Subject != "good-v1.a" {
+		t.Fatalf("expected LastError set and subject preserved on bad reload, got %+v", st)
+	}
+
+	// Write valid v2 cert and verify hot-reload recovers and clears LastError.
+	writeSelfSigned(t, certFile, keyFile, "good-v2.a")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := fileMgr.Status()
+		if st.Subject == "good-v2.a" && st.LastError == "" {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("file tls manager did not recover to good-v2.a, status=%+v", fileMgr.Status())
+}
+
+func TestBlocklistManagerSchemesAndHTTPCache(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	var failHTTP atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failHTTP.Load() {
+			http.Error(w, "upstream down", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("||ads.example.net^\n"))
+	}))
+	defer srv.Close()
+
+	localFile := filepath.Join(dir, "local.txt")
+	if err := os.WriteFile(localFile, []byte("0.0.0.0 local-bad.example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bm := sdns.NewBlocklistManager(dir)
+	lists := []model.Blocklist{
+		{ID: "remote", Name: "remote", URL: srv.URL + "/list.txt", Enabled: true},
+		{ID: "local", Name: "local", URL: "file://" + localFile, Enabled: true},
+	}
+
+	// Initial HTTP + file:// load succeeds and populates cache.
+	eng, errs := bm.Build(ctx, lists, nil, true)
+	if len(errs) != 0 {
+		t.Fatalf("expected no initial build errors, got %v", errs)
+	}
+	if !eng.Evaluate("ads.example.net", "A", sdns.ClientContext{}).Blocked {
+		t.Fatal("expected ads.example.net blocked from http list")
+	}
+	if !eng.Evaluate("local-bad.example", "A", sdns.ClientContext{}).Blocked {
+		t.Fatal("expected local-bad.example blocked from file:// list")
+	}
+
+	// When HTTP fails on refresh, last-known-good cache is reused AND error is reported.
+	failHTTP.Store(true)
+	eng2, errs2 := bm.Build(ctx, lists, nil, true)
+	if len(errs2) != 1 {
+		t.Fatalf("expected 1 fetch error on HTTP 500, got %v", errs2)
+	}
+	if !eng2.Evaluate("ads.example.net", "A", sdns.ClientContext{}).Blocked {
+		t.Fatal("expected cached ads.example.net rule preserved when HTTP refresh failed")
+	}
+
+	// Bare filesystem path without file:// scheme must be rejected.
+	_, bareErrs := bm.Build(ctx, []model.Blocklist{
+		{ID: "bare", Name: "bare", URL: localFile, Enabled: true},
+	}, nil, true)
+	if len(bareErrs) != 1 {
+		t.Fatalf("expected error for bare filesystem path without file://, got %v", bareErrs)
+	}
+}
