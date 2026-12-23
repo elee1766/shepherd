@@ -3,17 +3,22 @@ package dhcp4
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/insomniacslk/dhcp/dhcpv4"
-	"github.com/insomniacslk/dhcp/dhcpv4/server4"
+	"github.com/insomniacslk/dhcp/rfc1035label"
+	"golang.org/x/sys/unix"
 
 	"github.com/elee1766/shepherd/internal/bus"
 	"github.com/elee1766/shepherd/internal/discovery"
@@ -22,8 +27,13 @@ import (
 	"github.com/elee1766/shepherd/internal/store"
 )
 
-// ConflictChecker optionally checks (e.g. via ARP) if an IP is already active on the LAN.
-type ConflictChecker func(iface string, ip net.IP) bool
+// ConflictChecker optionally checks (e.g. via ARP) if an IP is already active on the LAN
+// for a MAC address other than clientMAC.
+type ConflictChecker func(iface string, ip net.IP, clientMAC string) bool
+
+// PacketListener opens a UDP PacketConn for the given interface and listen address (e.g. "0.0.0.0:67").
+// Wire this to lifecycle.UpgradeManager (or a loopback listener in tests) for zero-downtime socket handoff.
+type PacketListener = func(ctx context.Context, iface string, addr string) (net.PacketConn, error)
 
 // PoolUtilization summarizes allocation capacity for a single DHCPv4 pool.
 type PoolUtilization struct {
@@ -38,19 +48,29 @@ type PoolUtilization struct {
 	Percent     float64 `json:"percent"`
 }
 
+type ifaceListener struct {
+	iface string
+	conn  net.PacketConn
+	done  chan struct{}
+}
+
 // Server is Shepherd's authoritative DHCPv4 server replacing kea-dhcp4.
 type Server struct {
-	reg      *registry.Manager
-	stores   *store.Stores
-	bus      *bus.Bus
-	disc     *discovery.Service
-	logger   *slog.Logger
-	conflict ConflictChecker
+	reg            *registry.Manager
+	stores         *store.Stores
+	bus            *bus.Bus
+	disc           *discovery.Service
+	logger         *slog.Logger
+	conflict       ConflictChecker
+	packetListener PacketListener
 
 	mu       sync.Mutex
 	leases   map[string]model.Lease // ip -> lease
 	declined map[string]time.Time   // ip -> declined until
-	servers  []*server4.Server
+
+	reconcileMu sync.Mutex
+	stopped     bool
+	listeners   map[string]*ifaceListener // iface -> active listener
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -61,20 +81,28 @@ func NewServer(reg *registry.Manager, stores *store.Stores, evBus *bus.Bus, disc
 		logger = slog.Default()
 	}
 	return &Server{
-		reg:      reg,
-		stores:   stores,
-		bus:      evBus,
-		disc:     disc,
-		logger:   logger,
-		leases:   make(map[string]model.Lease),
-		declined: make(map[string]time.Time),
-		stopCh:   make(chan struct{}),
+		reg:       reg,
+		stores:    stores,
+		bus:       evBus,
+		disc:      disc,
+		logger:    logger,
+		leases:    make(map[string]model.Lease),
+		declined:  make(map[string]time.Time),
+		listeners: make(map[string]*ifaceListener),
+		stopCh:    make(chan struct{}),
 	}
 }
 
 func (s *Server) SetConflictChecker(fn ConflictChecker) {
 	s.mu.Lock()
 	s.conflict = fn
+	s.mu.Unlock()
+}
+
+// SetPacketListener configures a custom UDP PacketConn binder (e.g. UpgradeManager SO_REUSEPORT/FD handoff).
+func (s *Server) SetPacketListener(fn PacketListener) {
+	s.mu.Lock()
+	s.packetListener = fn
 	s.mu.Unlock()
 }
 
@@ -95,48 +123,48 @@ func (s *Server) LoadLeases(ctx context.Context) error {
 	return nil
 }
 
-// Start binds UDP port 67 on every enabled DHCPv4 network interface and runs the lease reaper.
+// Start binds UDP port 67 on every enabled DHCPv4 network interface, reconciles listeners
+// dynamically on EventConfigApplied, and runs the lease expiration reaper.
 func (s *Server) Start(ctx context.Context) error {
 	if err := s.LoadLeases(ctx); err != nil {
 		return err
 	}
-	st, _ := s.reg.State()
-	for _, n := range st.Networks {
-		if !n.Enabled || !n.DHCPv4Enabled || n.Interface == "" {
-			continue
-		}
-		netCfg := n
-		srv, err := server4.NewServer(netCfg.Interface, &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ServerPort},
-			func(conn net.PacketConn, peer net.Addr, req *dhcpv4.DHCPv4) {
-				resp := s.HandlePacket(ctx, netCfg.Interface, req)
-				if resp == nil {
-					return
-				}
-				dest := peer
-				if req.IsBroadcast() || req.GatewayIPAddr.Equal(net.IPv4zero) {
-					dest = &net.UDPAddr{IP: net.IPv4bcast, Port: dhcpv4.ClientPort}
-				}
-				if _, err := conn.WriteTo(resp.ToBytes(), dest); err != nil {
-					s.logger.Debug("dhcp4 write response failed", "iface", netCfg.Interface, "err", err)
-				}
-			},
-		)
-		if err != nil {
-			s.logger.Warn("failed to bind dhcp4 listener", "iface", netCfg.Interface, "err", err)
-			continue
-		}
-		s.mu.Lock()
-		s.servers = append(s.servers, srv)
-		s.mu.Unlock()
 
+	s.reconcileListeners(ctx)
+
+	// Reconcile bound per-interface listeners dynamically when DesiredState changes
+	if s.bus != nil {
+		ch, unsub := s.bus.Subscribe(bus.EventConfigApplied)
 		s.wg.Add(1)
-		go func(sv *server4.Server, iface string) {
+		go func() {
 			defer s.wg.Done()
-			if err := sv.Serve(); err != nil {
-				s.logger.Debug("dhcp4 server exited", "iface", iface, "err", err)
+			defer unsub()
+			for {
+				select {
+				case <-s.stopCh:
+					return
+				case <-ctx.Done():
+					return
+				case _, ok := <-ch:
+					if !ok {
+						return
+					}
+					s.reconcileListeners(ctx)
+				}
 			}
-		}(srv, netCfg.Interface)
+		}()
 	}
+
+	// Close active sockets promptly if ctx is canceled before Stop() is called
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-s.stopCh:
+		case <-ctx.Done():
+			s.closeAllListeners()
+		}
+	}()
 
 	// Lease expiration reaper
 	s.wg.Add(1)
@@ -164,13 +192,211 @@ func (s *Server) Stop() {
 	default:
 		close(s.stopCh)
 	}
-	s.mu.Lock()
-	servers := append([]*server4.Server(nil), s.servers...)
-	s.mu.Unlock()
-	for _, sv := range servers {
-		_ = sv.Close()
-	}
+	s.closeAllListeners()
 	s.wg.Wait()
+}
+
+func (s *Server) closeAllListeners() {
+	s.reconcileMu.Lock()
+	s.stopped = true
+	active := make([]*ifaceListener, 0, len(s.listeners))
+	for iface, ln := range s.listeners {
+		delete(s.listeners, iface)
+		active = append(active, ln)
+	}
+	s.reconcileMu.Unlock()
+
+	for _, ln := range active {
+		_ = ln.conn.Close()
+		<-ln.done
+	}
+}
+
+func (s *Server) reconcileListeners(ctx context.Context) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+	if s.stopped || ctx.Err() != nil {
+		return
+	}
+
+	st, _ := s.reg.State()
+	desired := make(map[string]struct{})
+	for _, n := range st.Networks {
+		if n.Enabled && n.DHCPv4Enabled && n.Interface != "" {
+			desired[n.Interface] = struct{}{}
+		}
+	}
+
+	// Stop listeners for networks that were removed or had DHCPv4 disabled
+	for iface, ln := range s.listeners {
+		if _, ok := desired[iface]; !ok {
+			delete(s.listeners, iface)
+			_ = ln.conn.Close()
+			<-ln.done
+			s.logger.Info("dhcp4 listener stopped", "iface", iface)
+		}
+	}
+
+	// Start listeners for newly added or enabled DHCPv4 interfaces
+	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(dhcpv4.ServerPort))
+	for iface := range desired {
+		if _, exists := s.listeners[iface]; exists {
+			continue
+		}
+		pc, err := s.openPacketConn(ctx, iface, addr)
+		if err != nil {
+			s.logger.Warn("failed to bind dhcp4 listener", "iface", iface, "err", err)
+			continue
+		}
+		ln := &ifaceListener{
+			iface: iface,
+			conn:  pc,
+			done:  make(chan struct{}),
+		}
+		s.listeners[iface] = ln
+		s.wg.Add(1)
+		go func(l *ifaceListener) {
+			defer s.wg.Done()
+			defer close(l.done)
+			s.serveConn(ctx, l.iface, l.conn)
+		}(ln)
+		s.logger.Info("dhcp4 listener started", "iface", iface, "addr", pc.LocalAddr().String())
+	}
+}
+
+func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.PacketConn, error) {
+	s.mu.Lock()
+	custom := s.packetListener
+	s.mu.Unlock()
+
+	if custom != nil {
+		pc, err := custom(ctx, iface, addr)
+		if err != nil {
+			return nil, err
+		}
+		enableBroadcastBestEffort(pc)
+		return pc, nil
+	}
+
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); e != nil {
+					sockErr = fmt.Errorf("setsockopt SO_REUSEADDR: %w", e)
+					return
+				}
+				if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); e != nil {
+					sockErr = fmt.Errorf("setsockopt SO_REUSEPORT: %w", e)
+					return
+				}
+				if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1); e != nil {
+					sockErr = fmt.Errorf("setsockopt SO_BROADCAST: %w", e)
+					return
+				}
+				if iface != "" {
+					if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); e != nil {
+						s.logger.Debug("dhcp4 SO_BINDTODEVICE unavailable; using wildcard bind", "iface", iface, "err", e)
+					}
+				}
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	return lc.ListenPacket(ctx, "udp4", addr)
+}
+
+func enableBroadcastBestEffort(pc net.PacketConn) {
+	sc, ok := pc.(syscall.Conn)
+	if !ok {
+		return
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1)
+	})
+}
+
+func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketConn) {
+	buf := make([]byte, 4096)
+	for {
+		n, peer, err := conn.ReadFrom(buf)
+		if err != nil {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.logger.Debug("dhcp4 read exited", "iface", iface, "err", err)
+			return
+		}
+		req, err := dhcpv4.FromBytes(buf[:n])
+		if err != nil {
+			s.logger.Debug("dhcp4 parse failed", "iface", iface, "err", err)
+			continue
+		}
+		resp := s.HandlePacket(ctx, iface, req)
+		if resp == nil {
+			continue
+		}
+		s.writeReply(conn, iface, peer, req, resp)
+	}
+}
+
+func (s *Server) writeReply(conn net.PacketConn, iface string, peer net.Addr, req, resp *dhcpv4.DHCPv4) {
+	raw := resp.ToBytes()
+	bcast := &net.UDPAddr{IP: net.IPv4bcast, Port: dhcpv4.ClientPort}
+
+	// Relayed requests always return to the relay agent on UDP port 67.
+	if req.GatewayIPAddr != nil && !req.GatewayIPAddr.IsUnspecified() {
+		dest := &net.UDPAddr{IP: req.GatewayIPAddr, Port: dhcpv4.ServerPort}
+		if _, err := conn.WriteTo(raw, dest); err != nil {
+			s.logger.Debug("dhcp4 relay write failed", "iface", iface, "dest", dest, "err", err)
+		}
+		return
+	}
+
+	ciaddrZero := req.ClientIPAddr == nil || req.ClientIPAddr.IsUnspecified()
+
+	// Unconfigured client with Broadcast flag set -> broadcast directly to 255.255.255.255:68.
+	if ciaddrZero && req.IsBroadcast() {
+		if _, err := conn.WriteTo(raw, bcast); err != nil {
+			s.logger.Debug("dhcp4 broadcast write failed", "iface", iface, "err", err)
+		}
+		return
+	}
+
+	// Pick unicast destination when available; otherwise broadcast for unconfigured LAN clients.
+	var dest net.Addr
+	if upeer, ok := peer.(*net.UDPAddr); ok && upeer.IP != nil && !upeer.IP.IsUnspecified() && !upeer.IP.Equal(net.IPv4bcast) {
+		dest = upeer
+	} else if !ciaddrZero {
+		dest = &net.UDPAddr{IP: req.ClientIPAddr, Port: dhcpv4.ClientPort}
+	} else {
+		if _, err := conn.WriteTo(raw, bcast); err != nil {
+			s.logger.Debug("dhcp4 unconfigured broadcast write failed", "iface", iface, "err", err)
+		}
+		return
+	}
+
+	if _, err := conn.WriteTo(raw, dest); err != nil {
+		// Unicast WriteTo failed (common on Linux when no ARP entry exists for a new client);
+		// fall back cleanly to 255.255.255.255:68.
+		if _, berr := conn.WriteTo(raw, bcast); berr != nil {
+			s.logger.Debug("dhcp4 write response failed", "iface", iface, "dest", dest, "err", err, "bcast_err", berr)
+		}
+	}
 }
 
 // HandlePacket processes a single DHCPv4 wire packet received on iface and returns the reply (or nil).
@@ -457,7 +683,7 @@ func (s *Server) selectIP(netCfg model.Network, pfx netip.Prefix, mac string, de
 		if l, exists := s.leases[ipStr]; exists && l.State == "active" && now.Before(l.ExpiresAt) && l.MAC != mac {
 			return false
 		}
-		if s.conflict != nil && s.conflict(netCfg.Interface, ip) {
+		if s.conflict != nil && s.conflict(netCfg.Interface, ip, mac) {
 			return false
 		}
 		return true
@@ -554,6 +780,165 @@ func (s *Server) applyOptions(resp *dhcpv4.DHCPv4, st *model.DesiredState, netCf
 	if known && dev != nil && dev.Hostname != "" {
 		resp.UpdateOption(dhcpv4.OptHostName(dev.Hostname))
 	}
+
+	// Emit custom configured DHCPv4 options
+	for _, opt := range netCfg.DHCPv4Options {
+		if encoded, ok := encodeCustomDHCPOption(opt); ok {
+			resp.UpdateOption(encoded)
+		} else {
+			s.logger.Debug("skipping invalid custom dhcp4 option", "network", netCfg.ID, "code", opt.Code, "value", opt.Value)
+		}
+	}
+}
+
+func encodeCustomDHCPOption(opt model.DHCPOption) (dhcpv4.Option, bool) {
+	if opt.Code == 0 || opt.Code == 255 || opt.Code == uint8(dhcpv4.OptionDHCPMessageType) {
+		return dhcpv4.Option{}, false
+	}
+	val := strings.TrimSpace(opt.Value)
+	if val == "" {
+		return dhcpv4.Option{}, false
+	}
+	payload, ok := parseDHCPOptionPayload(opt.Code, val)
+	if !ok || len(payload) == 0 {
+		return dhcpv4.Option{}, false
+	}
+	return dhcpv4.OptGeneric(dhcpv4.GenericOptionCode(opt.Code), payload), true
+}
+
+func parseDHCPOptionPayload(code uint8, val string) ([]byte, bool) {
+	lower := strings.ToLower(val)
+
+	// Explicit hex encoding: 0x... or hex:...
+	if strings.HasPrefix(lower, "0x") || strings.HasPrefix(lower, "hex:") {
+		rawHex := val[2:]
+		if strings.HasPrefix(lower, "hex:") {
+			rawHex = val[4:]
+		}
+		rawHex = strings.NewReplacer(":", "", " ", "", "-", "").Replace(strings.TrimSpace(rawHex))
+		if rawHex == "" || len(rawHex)%2 != 0 {
+			return nil, false
+		}
+		b, err := hex.DecodeString(rawHex)
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	}
+
+	// Explicit type prefixes for custom/site-specific option codes
+	if strings.HasPrefix(lower, "u16:") || strings.HasPrefix(lower, "uint16:") {
+		raw := strings.TrimSpace(val[strings.IndexByte(val, ':')+1:])
+		v, err := strconv.ParseUint(raw, 0, 16)
+		if err != nil {
+			return nil, false
+		}
+		var b [2]byte
+		binary.BigEndian.PutUint16(b[:], uint16(v))
+		return b[:], true
+	}
+	if strings.HasPrefix(lower, "u32:") || strings.HasPrefix(lower, "uint32:") {
+		raw := strings.TrimSpace(val[strings.IndexByte(val, ':')+1:])
+		v, err := strconv.ParseUint(raw, 0, 32)
+		if err != nil {
+			return nil, false
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(v))
+		return b[:], true
+	}
+	if strings.HasPrefix(lower, "str:") {
+		return []byte(val[4:]), true
+	}
+
+	switch code {
+	// IPv4 / comma-separated IPv4 list options (RFC 2132 + 150 TFTP server address)
+	case 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 28, 32, 33, 41, 42, 44, 45, 48, 49, 50, 54, 65, 68, 69, 70, 71, 72, 73, 74, 75, 76, 150:
+		return parseIPv4ListBytes(val)
+
+	// uint16 options (RFC 2132)
+	case 22, 26, 57:
+		v, err := strconv.ParseUint(val, 0, 16)
+		if err != nil {
+			return nil, false
+		}
+		var b [2]byte
+		binary.BigEndian.PutUint16(b[:], uint16(v))
+		return b[:], true
+
+	// uint32 options (RFC 2132)
+	case 24, 35, 38, 51, 58, 59:
+		v, err := strconv.ParseUint(val, 0, 32)
+		if err != nil {
+			return nil, false
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(v))
+		return b[:], true
+
+	// int32 time-offset (RFC 2132 option 2)
+	case 2:
+		v, err := strconv.ParseInt(val, 0, 32)
+		if err != nil {
+			return nil, false
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(int32(v)))
+		return b[:], true
+
+	// uint8 / boolean options
+	case 19, 20, 23, 27, 29, 30, 31, 34, 36, 37, 39, 46:
+		switch lower {
+		case "true", "yes":
+			return []byte{1}, true
+		case "false", "no":
+			return []byte{0}, true
+		}
+		v, err := strconv.ParseUint(val, 0, 8)
+		if err != nil {
+			return nil, false
+		}
+		return []byte{uint8(v)}, true
+
+	// RFC 3397 Domain Search List (option 119)
+	case 119:
+		parts := strings.Split(val, ",")
+		labels := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if d := strings.Trim(strings.TrimSpace(p), "."); d != "" {
+				labels = append(labels, d)
+			}
+		}
+		if len(labels) == 0 {
+			return nil, false
+		}
+		return (&rfc1035label.Labels{Labels: labels}).ToBytes(), true
+
+	// Standard string options (hostname, domain, TFTP server name, bootfile, captive portal, WPAD)
+	case 12, 14, 15, 17, 18, 40, 47, 56, 60, 64, 66, 67, 114, 252:
+		return []byte(val), true
+
+	default:
+		// For custom/private option codes: IPv4 / comma-separated IPv4 list first, else raw string bytes
+		if b, ok := parseIPv4ListBytes(val); ok {
+			return b, true
+		}
+		return []byte(val), true
+	}
+}
+
+func parseIPv4ListBytes(val string) ([]byte, bool) {
+	parts := strings.Split(val, ",")
+	out := make([]byte, 0, len(parts)*4)
+	for _, p := range parts {
+		addr, err := netip.ParseAddr(strings.TrimSpace(p))
+		if err != nil || !addr.Is4() {
+			return nil, false
+		}
+		b := addr.As4()
+		out = append(out, b[:]...)
+	}
+	return out, len(out) > 0
 }
 
 func (s *Server) makeNAK(req *dhcpv4.DHCPv4, gwIP net.IP) *dhcpv4.DHCPv4 {

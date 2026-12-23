@@ -52,6 +52,22 @@ ssh root@jelly '
 '
 ```
 
+### 0.4 Enable conntrack accounting (`net.netfilter.nf_conntrack_acct=1`)
+`jelly` currently has `net.netfilter.nf_conntrack_acct = 0`, which leaves kernel conntrack per-flow byte and packet counters disabled. Enable it before shadow-mode testing and persist it via `/etc/sysctl.d/99-shepherd.conf` so Shepherd's per-device bandwidth telemetry works immediately and across reboots:
+
+```bash
+ssh root@jelly '
+  set -e
+  cat <<EOF >/etc/sysctl.d/99-shepherd.conf
+# Enable netfilter conntrack byte/packet accounting for Shepherd per-device bandwidth telemetry
+net.netfilter.nf_conntrack_acct = 1
+EOF
+  sysctl -w net.netfilter.nf_conntrack_acct=1
+  sysctl net.netfilter.nf_conntrack_acct
+  # Expected: net.netfilter.nf_conntrack_acct = 1
+'
+```
+
 ---
 
 ## 1. Config Import & Drift Audit

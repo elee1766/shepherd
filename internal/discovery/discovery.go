@@ -18,6 +18,8 @@ import (
 	"github.com/elee1766/shepherd/internal/store"
 )
 
+const maxObservedIPv6Addrs = 4
+
 // PresenceInfo tracks live online state and observed network info for a MAC.
 type PresenceInfo struct {
 	MAC       string    `json:"mac"`
@@ -199,9 +201,10 @@ func (s *Service) Observe(ctx context.Context, mac, ipStr, hostname, fingerprint
 	}
 	if ip6 != "" {
 		s.ipToMAC[ip6] = normMAC
-		if isGlobalIPv6 && !containsStr(p.IPv6Addrs, ip6) {
-			p.IPv6Addrs = append(p.IPv6Addrs, ip6)
-			if devID != "" {
+		if isGlobalIPv6 {
+			var changed bool
+			p.IPv6Addrs, changed = recordObservedIPv6(p.IPv6Addrs, ip6)
+			if changed && devID != "" {
 				notifyIPv6 = append([]string(nil), p.IPv6Addrs...)
 				obsFn = s.onDeviceIPv6
 			}
@@ -276,8 +279,13 @@ func (s *Service) loadInitialFromStore(ctx context.Context) {
 			LastSeen:  d.LastSeen,
 		}
 		if d.LastIPv6 != "" {
-			p.IPv6Addrs = []string{d.LastIPv6}
-			s.ipToMAC[d.LastIPv6] = d.MAC
+			if addr, err := netip.ParseAddr(strings.TrimSpace(d.LastIPv6)); err == nil && addr.Is6() {
+				ip6 := addr.String()
+				s.ipToMAC[ip6] = d.MAC
+				if addr.IsGlobalUnicast() && !addr.IsLinkLocalUnicast() {
+					p.IPv6Addrs = []string{ip6}
+				}
+			}
 		}
 		if d.LastIPv4 != "" {
 			s.ipToMAC[d.LastIPv4] = d.MAC
@@ -408,11 +416,29 @@ func (s *Service) configuredInterfaces() map[string]string {
 	return out
 }
 
-func containsStr(slice []string, target string) bool {
-	for _, s := range slice {
-		if s == target {
-			return true
+// recordObservedIPv6 maintains an LRU-ordered list (most recently seen first) of
+// global unicast IPv6 addresses capped at maxObservedIPv6Addrs. It returns true when
+// membership changes (a new address was added or an older one evicted).
+func recordObservedIPv6(addrs []string, ip6 string) ([]string, bool) {
+	for i, existing := range addrs {
+		if existing == ip6 {
+			if i > 0 {
+				copy(addrs[1:i+1], addrs[0:i])
+				addrs[0] = ip6
+			}
+			if len(addrs) > maxObservedIPv6Addrs {
+				addrs = addrs[:maxObservedIPv6Addrs]
+				return addrs, true
+			}
+			return addrs, false
 		}
 	}
-	return false
+	next := make([]string, 0, min(len(addrs)+1, maxObservedIPv6Addrs))
+	next = append(next, ip6)
+	limit := maxObservedIPv6Addrs - 1
+	if len(addrs) < limit {
+		limit = len(addrs)
+	}
+	next = append(next, addrs[:limit]...)
+	return next, true
 }

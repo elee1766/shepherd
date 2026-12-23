@@ -7,9 +7,11 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdlayher/ndp"
+	"golang.org/x/net/ipv6"
 
 	"github.com/elee1766/shepherd/internal/bus"
 	"github.com/elee1766/shepherd/internal/dhcp6"
@@ -19,30 +21,91 @@ import (
 
 // InterfaceStatus reports current IPv6 Router Advertisement state for one interface.
 type InterfaceStatus struct {
-	NetworkID         string    `json:"network_id"`
-	Interface         string    `json:"interface"`
-	ActivePrefix      string    `json:"active_prefix,omitempty"`
-	DeprecatedPrefix  string    `json:"deprecated_prefix,omitempty"`
-	ManagedFlag       bool      `json:"managed_flag"`
-	OtherConfigFlag   bool      `json:"other_config_flag"`
-	AutonomousFlag    bool      `json:"autonomous_flag"`
-	MTU               int       `json:"mtu"`
-	RDNSS             string    `json:"rdnss,omitempty"`
-	LastAdvertisedAt  time.Time `json:"last_advertised_at,omitempty"`
-	AdvertisementsSent uint64   `json:"advertisements_sent"`
+	NetworkID          string    `json:"network_id"`
+	Interface          string    `json:"interface"`
+	ActivePrefix       string    `json:"active_prefix,omitempty"`
+	DeprecatedPrefix   string    `json:"deprecated_prefix,omitempty"`
+	ManagedFlag        bool      `json:"managed_flag"`
+	OtherConfigFlag    bool      `json:"other_config_flag"`
+	AutonomousFlag     bool      `json:"autonomous_flag"`
+	MTU                int       `json:"mtu"`
+	RDNSS              string    `json:"rdnss,omitempty"`
+	LastAdvertisedAt   time.Time `json:"last_advertised_at,omitempty"`
+	AdvertisementsSent uint64    `json:"advertisements_sent"`
+}
+
+type raConn interface {
+	WriteTo(m ndp.Message, cm *ipv6.ControlMessage, dst netip.Addr) error
+	ReadFrom() (ndp.Message, *ipv6.ControlMessage, netip.Addr, error)
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+type raIfaceConfig struct {
+	networkID       string
+	managedFlag     bool
+	otherConfigFlag bool
+	autonomousFlag  bool
+	mtu             int
+	maxIntervalSec  int
+	advertiseDNS    bool
+	dnsServer       string
+	ipv6Mode        string
+	ipv6Prefix      string
+}
+
+func raIfaceConfigFrom(n model.Network) raIfaceConfig {
+	return raIfaceConfig{
+		networkID:       n.ID,
+		managedFlag:     n.RAManagedFlag,
+		otherConfigFlag: n.RAOtherConfigFlag,
+		autonomousFlag:  n.RAAutonomousFlag,
+		mtu:             n.RAMTU,
+		maxIntervalSec:  n.RAMaxIntervalSec,
+		advertiseDNS:    n.RAAdvertiseDNS,
+		dnsServer:       n.DHCPv6DNSServer,
+		ipv6Mode:        n.IPv6Mode,
+		ipv6Prefix:      n.IPv6Prefix,
+	}
+}
+
+type ifaceWorker struct {
+	iface    string
+	cfg      raIfaceConfig
+	cancel   context.CancelFunc
+	reloadCh chan model.Network
+	done     chan struct{}
+	exited   atomic.Bool
+}
+
+func (w *ifaceWorker) notifyReload(netCfg model.Network) {
+	// Replace any unread queued reload with the freshest configuration.
+	select {
+	case <-w.reloadCh:
+	default:
+	}
+	select {
+	case w.reloadCh <- netCfg:
+	default:
+	}
 }
 
 // Daemon sends periodic and solicited ICMPv6 Router Advertisements, replacing radvd.
 type Daemon struct {
-	reg    *registry.Manager
-	bus    *bus.Bus
-	logger *slog.Logger
+	reg      *registry.Manager
+	bus      *bus.Bus
+	logger   *slog.Logger
+	listenFn func(iface string) (raConn, net.HardwareAddr, error)
 
-	mu                sync.RWMutex
-	activePrefixes    map[string]netip.Prefix
-	deprecatedPrefix  map[string]netip.Prefix
-	deprecatedUntil   map[string]time.Time
-	stats             map[string]*InterfaceStatus
+	mu               sync.RWMutex
+	activePrefixes   map[string]netip.Prefix
+	deprecatedPrefix map[string]netip.Prefix
+	deprecatedUntil  map[string]time.Time
+	stats            map[string]*InterfaceStatus
+
+	reconcileMu sync.Mutex
+	stopped     bool
+	workers     map[string]*ifaceWorker // iface -> active worker
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -56,24 +119,38 @@ func NewDaemon(reg *registry.Manager, evBus *bus.Bus, logger *slog.Logger) *Daem
 		reg:              reg,
 		bus:              evBus,
 		logger:           logger,
+		listenFn:         defaultListenNDP,
 		activePrefixes:   make(map[string]netip.Prefix),
 		deprecatedPrefix: make(map[string]netip.Prefix),
 		deprecatedUntil:  make(map[string]time.Time),
 		stats:            make(map[string]*InterfaceStatus),
+		workers:          make(map[string]*ifaceWorker),
 		stopCh:           make(chan struct{}),
 	}
+}
+
+func defaultListenNDP(iface string) (raConn, net.HardwareAddr, error) {
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, _, err := ndp.Listen(ifi, ndp.LinkLocal)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, ifi.HardwareAddr, nil
 }
 
 // UpdatePrefix updates the advertised /64 prefix for networkID, deprecating the previous prefix gracefully.
 func (d *Daemon) UpdatePrefix(networkID string, newPfx netip.Prefix) {
 	newPfx = newPfx.Masked()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if old, ok := d.activePrefixes[networkID]; ok && old.IsValid() && old != newPfx {
 		d.deprecatedPrefix[networkID] = old
 		d.deprecatedUntil[networkID] = time.Now().UTC().Add(30 * time.Minute)
 	}
 	d.activePrefixes[networkID] = newPfx
+	d.mu.Unlock()
 }
 
 // BuildAdvertisement constructs the exact ICMPv6 RouterAdvertisement for netCfg.
@@ -161,45 +238,68 @@ func (d *Daemon) BuildAdvertisement(st *model.DesiredState, netCfg model.Network
 	return ra
 }
 
-// Start launches ICMPv6 RA listeners/advertisers on all RA-enabled interfaces.
+// Start launches ICMPv6 RA listeners/advertisers on all RA-enabled interfaces and
+// reconciles dynamically on EventConfigApplied and EventPrefixChanged.
 func (d *Daemon) Start(ctx context.Context) {
-	// Subscribe to prefix rotation events from DHCPv6/Netlink
 	if d.bus != nil {
-		ch, unsub := d.bus.Subscribe(bus.EventPrefixChanged)
+		// Subscribe to prefix rotation events from DHCPv6/Netlink
+		pfxCh, unsubPfx := d.bus.Subscribe(bus.EventPrefixChanged)
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			defer unsub()
+			defer unsubPfx()
 			for {
 				select {
 				case <-d.stopCh:
 					return
 				case <-ctx.Done():
 					return
-				case ev, ok := <-ch:
+				case ev, ok := <-pfxCh:
 					if !ok {
 						return
 					}
 					if pe, ok := ev.Payload.(dhcp6.PrefixEvent); ok && pe.NewPrefix.IsValid() {
 						d.UpdatePrefix(pe.NetworkID, pe.NewPrefix)
+						d.triggerNetworkRA(pe.NetworkID)
 					}
+				}
+			}
+		}()
+
+		// Subscribe to declarative config changes for dynamic interface/flag/MTU/interval reconciliation
+		cfgCh, unsubCfg := d.bus.Subscribe(bus.EventConfigApplied)
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			defer unsubCfg()
+			for {
+				select {
+				case <-d.stopCh:
+					return
+				case <-ctx.Done():
+					return
+				case _, ok := <-cfgCh:
+					if !ok {
+						return
+					}
+					d.reconcile(ctx)
 				}
 			}
 		}()
 	}
 
-	st, _ := d.reg.State()
-	for _, n := range st.Networks {
-		if !n.Enabled || !n.RAEnabled || n.IPv6Mode == "disabled" || n.Interface == "" {
-			continue
+	d.reconcile(ctx)
+
+	// Cancel all workers promptly if ctx is canceled before Stop()
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		select {
+		case <-d.stopCh:
+		case <-ctx.Done():
+			d.stopAllWorkers()
 		}
-		netCfg := n
-		d.wg.Add(1)
-		go func() {
-			defer d.wg.Done()
-			d.serveInterface(ctx, netCfg)
-		}()
-	}
+	}()
 }
 
 func (d *Daemon) Stop() {
@@ -208,7 +308,120 @@ func (d *Daemon) Stop() {
 	default:
 		close(d.stopCh)
 	}
+	d.stopAllWorkers()
 	d.wg.Wait()
+}
+
+func (d *Daemon) stopAllWorkers() {
+	d.reconcileMu.Lock()
+	d.stopped = true
+	active := make([]*ifaceWorker, 0, len(d.workers))
+	for iface, w := range d.workers {
+		delete(d.workers, iface)
+		active = append(active, w)
+	}
+	d.reconcileMu.Unlock()
+
+	for _, w := range active {
+		w.cancel()
+		<-w.done
+	}
+}
+
+func (d *Daemon) triggerNetworkRA(networkID string) {
+	st, _ := d.reg.State()
+	var netCfg model.Network
+	found := false
+	for _, n := range st.Networks {
+		if n.ID == networkID {
+			netCfg = n
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	d.reconcileMu.Lock()
+	w := d.workers[netCfg.Interface]
+	d.reconcileMu.Unlock()
+	if w != nil && !w.exited.Load() {
+		w.notifyReload(netCfg)
+	}
+}
+
+func (d *Daemon) reconcile(ctx context.Context) {
+	d.reconcileMu.Lock()
+	defer d.reconcileMu.Unlock()
+	if d.stopped || ctx.Err() != nil {
+		return
+	}
+
+	st, _ := d.reg.State()
+	desired := make(map[string]model.Network)
+	for _, n := range st.Networks {
+		if !n.Enabled || !n.RAEnabled || n.IPv6Mode == "disabled" || n.Interface == "" {
+			continue
+		}
+		if n.IPv6Mode == "static" && n.IPv6Prefix != "" {
+			if p, err := netip.ParsePrefix(n.IPv6Prefix); err == nil && p.Addr().Is6() {
+				d.UpdatePrefix(n.ID, p)
+			}
+		}
+		desired[n.Interface] = n
+	}
+
+	// Stop workers for interfaces where RA was disabled or network was removed
+	for iface, w := range d.workers {
+		if _, ok := desired[iface]; !ok {
+			delete(d.workers, iface)
+			w.cancel()
+			<-w.done
+			d.logger.Info("ra interface stopped", "iface", iface)
+		}
+	}
+
+	// Start new workers or live-update changed RA parameters (M/O/A flags, MTU, interval, DNS)
+	for iface, netCfg := range desired {
+		wantCfg := raIfaceConfigFrom(netCfg)
+		if existing, ok := d.workers[iface]; ok {
+			if existing.exited.Load() {
+				// Previous worker exited (e.g. interface wasn't ready yet); clean up and retry
+				delete(d.workers, iface)
+				<-existing.done
+			} else if existing.cfg.networkID != wantCfg.networkID {
+				delete(d.workers, iface)
+				existing.cancel()
+				<-existing.done
+			} else {
+				if existing.cfg != wantCfg {
+					existing.cfg = wantCfg
+					existing.notifyReload(netCfg)
+					d.logger.Info("ra interface config reloaded", "iface", iface, "network", netCfg.ID)
+				}
+				continue
+			}
+		}
+
+		ifCtx, cancel := context.WithCancel(ctx)
+		w := &ifaceWorker{
+			iface:    iface,
+			cfg:      wantCfg,
+			cancel:   cancel,
+			reloadCh: make(chan model.Network, 1),
+			done:     make(chan struct{}),
+		}
+		d.workers[iface] = w
+		d.wg.Add(1)
+		go func(worker *ifaceWorker, cfg model.Network) {
+			defer d.wg.Done()
+			defer func() {
+				worker.exited.Store(true)
+				close(worker.done)
+			}()
+			d.serveInterface(ifCtx, cfg, worker.reloadCh)
+		}(w, netCfg)
+	}
 }
 
 func (d *Daemon) Status() []InterfaceStatus {
@@ -246,43 +459,65 @@ func (d *Daemon) Status() []InterfaceStatus {
 	return out
 }
 
-func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network) {
-	ifi, err := net.InterfaceByName(netCfg.Interface)
-	if err != nil {
-		d.logger.Warn("ra interface not found", "iface", netCfg.Interface, "err", err)
-		return
+func raInterval(netCfg model.Network) time.Duration {
+	if netCfg.RAMaxIntervalSec > 0 {
+		return time.Duration(netCfg.RAMaxIntervalSec) * time.Second
 	}
-	conn, _, err := ndp.Listen(ifi, ndp.LinkLocal)
-	if err != nil {
-		d.logger.Warn("ra ndp listen failed (needs CAP_NET_RAW)", "iface", netCfg.Interface, "err", err)
-		return
-	}
-	defer conn.Close()
+	return 15 * time.Second
+}
 
-	interval := time.Duration(netCfg.RAMaxIntervalSec) * time.Second
-	if interval <= 0 {
-		interval = 15 * time.Second
+func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network, reloadCh <-chan model.Network) {
+	conn, srcMAC, err := d.listenFn(netCfg.Interface)
+	if err != nil {
+		d.logger.Warn("ra ndp listen failed (needs CAP_NET_RAW or valid interface)", "iface", netCfg.Interface, "err", err)
+		return
 	}
+
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() {
+			_ = conn.Close()
+		})
+	}
+	defer closeConn()
+
+	// Unblock conn.ReadFrom immediately when this interface worker is canceled or Daemon stops.
+	closeDone := make(chan struct{})
+	var auxWg sync.WaitGroup
+	auxWg.Add(1)
+	go func() {
+		defer auxWg.Done()
+		select {
+		case <-ctx.Done():
+			closeConn()
+		case <-d.stopCh:
+			closeConn()
+		case <-closeDone:
+		}
+	}()
+
+	curNet := netCfg
+	curInterval := raInterval(curNet)
 
 	sendRA := func(dst netip.Addr) {
 		st, _ := d.reg.State()
-		var curNet model.Network = netCfg
+		liveNet := curNet
 		for _, n := range st.Networks {
-			if n.ID == netCfg.ID {
-				curNet = n
+			if n.ID == curNet.ID {
+				liveNet = n
 				break
 			}
 		}
-		msg := d.BuildAdvertisement(st, curNet, ifi.HardwareAddr)
+		msg := d.BuildAdvertisement(st, liveNet, srcMAC)
 		if err := conn.WriteTo(msg, nil, dst); err != nil {
-			d.logger.Debug("ra send failed", "iface", netCfg.Interface, "err", err)
+			d.logger.Debug("ra send failed", "iface", curNet.Interface, "err", err)
 			return
 		}
 		d.mu.Lock()
-		rec, ok := d.stats[netCfg.ID]
+		rec, ok := d.stats[curNet.ID]
 		if !ok {
-			rec = &InterfaceStatus{NetworkID: netCfg.ID, Interface: netCfg.Interface}
-			d.stats[netCfg.ID] = rec
+			rec = &InterfaceStatus{NetworkID: curNet.ID, Interface: curNet.Interface}
+			d.stats[curNet.ID] = rec
 		}
 		rec.LastAdvertisedAt = time.Now().UTC()
 		rec.AdvertisementsSent++
@@ -294,7 +529,9 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network) {
 
 	// Reader goroutine for Router Solicitations
 	rsCh := make(chan netip.Addr, 16)
+	auxWg.Add(1)
 	go func() {
+		defer auxWg.Done()
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			msg, _, from, err := conn.ReadFrom()
@@ -305,7 +542,10 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network) {
 				case <-ctx.Done():
 					return
 				default:
-					continue
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						continue
+					}
+					return
 				}
 			}
 			if _, ok := msg.(*ndp.RouterSolicitation); ok {
@@ -321,14 +561,27 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network) {
 		}
 	}()
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	ticker := time.NewTicker(curInterval)
+	defer func() {
+		ticker.Stop()
+		closeConn()
+		close(closeDone)
+		auxWg.Wait()
+	}()
+
 	for {
 		select {
 		case <-d.stopCh:
 			return
 		case <-ctx.Done():
 			return
+		case updated := <-reloadCh:
+			curNet = updated
+			if nextInterval := raInterval(curNet); nextInterval != curInterval {
+				curInterval = nextInterval
+				ticker.Reset(curInterval)
+			}
+			sendRA(allNodes)
 		case <-ticker.C:
 			sendRA(allNodes)
 		case dst := <-rsCh:

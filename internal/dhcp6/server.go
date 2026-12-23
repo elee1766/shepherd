@@ -4,18 +4,23 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/insomniacslk/dhcp/dhcpv6"
-	"github.com/insomniacslk/dhcp/dhcpv6/server6"
 	"github.com/insomniacslk/dhcp/rfc1035label"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/net/ipv6"
+	"golang.org/x/sys/unix"
 
 	"github.com/elee1766/shepherd/internal/bus"
 	"github.com/elee1766/shepherd/internal/discovery"
@@ -23,6 +28,10 @@ import (
 	"github.com/elee1766/shepherd/internal/registry"
 	"github.com/elee1766/shepherd/internal/store"
 )
+
+// PacketListener opens a UDP PacketConn for the given interface and listen address (e.g. "[::]:547").
+// Wire this to lifecycle.UpgradeManager (or a loopback listener in tests) for zero-downtime socket handoff.
+type PacketListener = func(ctx context.Context, iface, addr string) (net.PacketConn, error)
 
 // PrefixEvent payload emitted when a network's active delegated IPv6 /64 prefix changes.
 type PrefixEvent struct {
@@ -32,20 +41,31 @@ type PrefixEvent struct {
 	NewPrefix netip.Prefix `json:"new_prefix"`
 }
 
+type ifaceListener struct {
+	iface string
+	conn  net.PacketConn
+	done  chan struct{}
+}
+
 // Server is Shepherd's stateful/stateless DHCPv6 server replacing kea-dhcp6 with automatic PD prefix tracking.
 type Server struct {
-	reg    *registry.Manager
-	stores *store.Stores
-	bus    *bus.Bus
-	disc   *discovery.Service
-	logger *slog.Logger
+	reg            *registry.Manager
+	stores         *store.Stores
+	bus            *bus.Bus
+	disc           *discovery.Service
+	logger         *slog.Logger
+	packetListener PacketListener
+	reaperInterval time.Duration
 
 	serverDUID dhcpv6.DUID
 
 	mu             sync.Mutex
 	leases         map[string]model.Lease  // ip6 -> lease
 	activePrefixes map[string]netip.Prefix // networkID -> active /64 prefix
-	servers        []*server6.Server
+
+	reconcileMu sync.Mutex
+	stopped     bool
+	listeners   map[string]*ifaceListener // iface -> active listener
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -65,11 +85,20 @@ func NewServer(reg *registry.Manager, stores *store.Stores, evBus *bus.Bus, disc
 		bus:            evBus,
 		disc:           disc,
 		logger:         logger,
+		reaperInterval: 30 * time.Second,
 		serverDUID:     duid,
 		leases:         make(map[string]model.Lease),
 		activePrefixes: make(map[string]netip.Prefix),
+		listeners:      make(map[string]*ifaceListener),
 		stopCh:         make(chan struct{}),
 	}
+}
+
+// SetPacketListener configures a custom UDP PacketConn binder (e.g. UpgradeManager SO_REUSEPORT/FD handoff).
+func (s *Server) SetPacketListener(fn PacketListener) {
+	s.mu.Lock()
+	s.packetListener = fn
+	s.mu.Unlock()
 }
 
 // SetActivePrefix updates the active IPv6 /64 prefix for a network (called by netlink PD watcher or tests).
@@ -129,63 +158,71 @@ func (s *Server) LoadLeases(ctx context.Context) error {
 	return nil
 }
 
+// Start hydrates IPv6 leases, seeds prefixes, binds per-interface DHCPv6 listeners,
+// subscribes to EventConfigApplied for dynamic reconciliation, and runs the lease reaper
+// and netlink PD watcher.
 func (s *Server) Start(ctx context.Context) error {
 	if err := s.LoadLeases(ctx); err != nil {
 		return err
 	}
-	st, _ := s.reg.State()
 
-	// Seed prefixes from static config or live interface global IPv6 addresses
-	for _, n := range st.Networks {
-		if !n.Enabled || n.IPv6Mode == "disabled" {
-			continue
-		}
-		if n.IPv6Mode == "static" && n.IPv6Prefix != "" {
-			if p, err := netip.ParsePrefix(n.IPv6Prefix); err == nil {
-				s.SetActivePrefix(n.ID, n.Interface, p)
-			}
-		} else if n.IPv6Mode == "pd-auto" && n.Interface != "" {
-			if p, ok := detectInterfaceGlobalPrefix(n.Interface); ok {
-				s.SetActivePrefix(n.ID, n.Interface, p)
-			}
-		}
-	}
+	s.reconcile(ctx)
 
-	// Bind DHCPv6 listeners per enabled interface
-	for _, n := range st.Networks {
-		if !n.Enabled || !n.DHCPv6Enabled || n.IPv6Mode == "disabled" || n.Interface == "" {
-			continue
-		}
-		netCfg := n
-		laddr := &net.UDPAddr{IP: net.IPv6unspecified, Port: dhcpv6.DefaultServerPort}
-		srv, err := server6.NewServer(netCfg.Interface, laddr, func(conn net.PacketConn, peer net.Addr, m dhcpv6.DHCPv6) {
-			peerIP := ""
-			if ua, ok := peer.(*net.UDPAddr); ok {
-				peerIP = ua.IP.String()
-			}
-			resp := s.HandlePacket(ctx, netCfg.Interface, peerIP, m)
-			if resp == nil {
-				return
-			}
-			if _, err := conn.WriteTo(resp.ToBytes(), peer); err != nil {
-				s.logger.Debug("dhcp6 write failed", "iface", netCfg.Interface, "err", err)
-			}
-		})
-		if err != nil {
-			s.logger.Warn("failed to bind dhcp6 listener", "iface", netCfg.Interface, "err", err)
-			continue
-		}
-		s.mu.Lock()
-		s.servers = append(s.servers, srv)
-		s.mu.Unlock()
+	// Reconcile per-interface listeners and prefixes dynamically on config changes
+	if s.bus != nil {
+		ch, unsub := s.bus.Subscribe(bus.EventConfigApplied)
 		s.wg.Add(1)
-		go func(sv *server6.Server, iface string) {
+		go func() {
 			defer s.wg.Done()
-			if err := sv.Serve(); err != nil {
-				s.logger.Debug("dhcp6 server exited", "iface", iface, "err", err)
+			defer unsub()
+			for {
+				select {
+				case <-s.stopCh:
+					return
+				case <-ctx.Done():
+					return
+				case _, ok := <-ch:
+					if !ok {
+						return
+					}
+					s.reconcile(ctx)
+				}
 			}
-		}(srv, netCfg.Interface)
+		}()
 	}
+
+	// Ensure listeners close immediately if ctx is canceled before Stop() is called
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-s.stopCh:
+		case <-ctx.Done():
+			s.closeAllListeners()
+		}
+	}()
+
+	// Periodic IPv6 lease expiration reaper (30s default)
+	interval := s.reaperInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.expireLeases(ctx)
+			}
+		}
+	}()
 
 	// Watch interface IPv6 prefix changes via Netlink for pd-auto networks
 	s.wg.Add(1)
@@ -203,13 +240,231 @@ func (s *Server) Stop() {
 	default:
 		close(s.stopCh)
 	}
-	s.mu.Lock()
-	servers := append([]*server6.Server(nil), s.servers...)
-	s.mu.Unlock()
-	for _, sv := range servers {
-		_ = sv.Close()
-	}
+	s.closeAllListeners()
 	s.wg.Wait()
+}
+
+func (s *Server) closeAllListeners() {
+	s.reconcileMu.Lock()
+	s.stopped = true
+	active := make([]*ifaceListener, 0, len(s.listeners))
+	for iface, ln := range s.listeners {
+		delete(s.listeners, iface)
+		active = append(active, ln)
+	}
+	s.reconcileMu.Unlock()
+
+	for _, ln := range active {
+		_ = ln.conn.Close()
+		<-ln.done
+	}
+}
+
+func (s *Server) reconcile(ctx context.Context) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+	if s.stopped || ctx.Err() != nil {
+		return
+	}
+
+	st, _ := s.reg.State()
+
+	// Seed/re-seed static and pd-auto prefixes
+	for _, n := range st.Networks {
+		if !n.Enabled || n.IPv6Mode == "disabled" {
+			continue
+		}
+		if n.IPv6Mode == "static" && n.IPv6Prefix != "" {
+			if p, err := netip.ParsePrefix(n.IPv6Prefix); err == nil && p.Addr().Is6() {
+				s.SetActivePrefix(n.ID, n.Interface, p)
+			}
+		} else if n.IPv6Mode == "pd-auto" && n.Interface != "" {
+			if p, ok := detectInterfaceGlobalPrefix(n.Interface); ok {
+				s.SetActivePrefix(n.ID, n.Interface, p)
+			}
+		}
+	}
+
+	desired := make(map[string]struct{})
+	for _, n := range st.Networks {
+		if n.Enabled && n.DHCPv6Enabled && n.IPv6Mode != "disabled" && n.Interface != "" {
+			desired[n.Interface] = struct{}{}
+		}
+	}
+
+	// Close listeners for removed or disabled interfaces
+	for iface, ln := range s.listeners {
+		if _, ok := desired[iface]; !ok {
+			delete(s.listeners, iface)
+			_ = ln.conn.Close()
+			<-ln.done
+			s.logger.Info("dhcp6 listener stopped", "iface", iface)
+		}
+	}
+
+	// Bind listeners for newly added or enabled interfaces
+	addr := net.JoinHostPort("::", strconv.Itoa(dhcpv6.DefaultServerPort))
+	for iface := range desired {
+		if _, exists := s.listeners[iface]; exists {
+			continue
+		}
+		pc, err := s.openPacketConn(ctx, iface, addr)
+		if err != nil {
+			s.logger.Warn("failed to bind dhcp6 listener", "iface", iface, "err", err)
+			continue
+		}
+		ln := &ifaceListener{
+			iface: iface,
+			conn:  pc,
+			done:  make(chan struct{}),
+		}
+		s.listeners[iface] = ln
+		s.wg.Add(1)
+		go func(l *ifaceListener) {
+			defer s.wg.Done()
+			defer close(l.done)
+			s.serveConn(ctx, l.iface, l.conn)
+		}(ln)
+		s.logger.Info("dhcp6 listener started", "iface", iface, "addr", pc.LocalAddr().String())
+	}
+}
+
+func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.PacketConn, error) {
+	s.mu.Lock()
+	custom := s.packetListener
+	s.mu.Unlock()
+
+	var (
+		pc  net.PacketConn
+		err error
+	)
+	if custom != nil {
+		pc, err = custom(ctx, iface, addr)
+	} else {
+		lc := net.ListenConfig{
+			Control: func(network, address string, c syscall.RawConn) error {
+				var sockErr error
+				err := c.Control(func(fd uintptr) {
+					if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1); e != nil {
+						if errno, ok := e.(unix.Errno); !ok || errno != unix.ENOPROTOOPT {
+							s.logger.Debug("dhcp6 IPV6_V6ONLY failed", "iface", iface, "err", e)
+						}
+					}
+					if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); e != nil {
+						sockErr = fmt.Errorf("setsockopt SO_REUSEADDR: %w", e)
+						return
+					}
+					if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); e != nil {
+						sockErr = fmt.Errorf("setsockopt SO_REUSEPORT: %w", e)
+						return
+					}
+					if iface != "" {
+						if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); e != nil {
+							s.logger.Debug("dhcp6 SO_BINDTODEVICE unavailable; using wildcard bind", "iface", iface, "err", e)
+						}
+					}
+				})
+				if err != nil {
+					return err
+				}
+				return sockErr
+			},
+		}
+		pc, err = lc.ListenPacket(ctx, "udp6", addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Join All_DHCP_Relay_Agents_and_Servers multicast group (ff02::1:2) so SO_REUSEPORT
+	// and FD-handed-off sockets receive real link-local multicast DHCPv6 Solicits.
+	if ifi, ifErr := net.InterfaceByName(iface); ifErr == nil {
+		p6 := ipv6.NewPacketConn(pc)
+		if jErr := p6.JoinGroup(ifi, &net.UDPAddr{IP: net.ParseIP("ff02::1:2")}); jErr != nil {
+			s.logger.Debug("dhcp6 multicast join ff02::1:2 failed", "iface", iface, "err", jErr)
+		}
+	}
+
+	return pc, nil
+}
+
+func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketConn) {
+	buf := make([]byte, 4096)
+	for {
+		n, peer, err := conn.ReadFrom(buf)
+		if err != nil {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.logger.Debug("dhcp6 read exited", "iface", iface, "err", err)
+			return
+		}
+		m, err := dhcpv6.FromBytes(buf[:n])
+		if err != nil {
+			s.logger.Debug("dhcp6 parse failed", "iface", iface, "err", err)
+			continue
+		}
+		peerIP := ""
+		if ua, ok := peer.(*net.UDPAddr); ok {
+			peerIP = ua.IP.String()
+		}
+		resp := s.HandlePacket(ctx, iface, peerIP, m)
+		if resp == nil {
+			continue
+		}
+		if _, err := conn.WriteTo(resp.ToBytes(), peer); err != nil {
+			s.logger.Debug("dhcp6 write failed", "iface", iface, "err", err)
+		}
+	}
+}
+
+// RevokeLease forcibly revokes an active DHCPv6 lease by IP address.
+func (s *Server) RevokeLease(ctx context.Context, ip string) error {
+	s.mu.Lock()
+	l, ok := s.leases[ip]
+	if ok {
+		l.State = "released"
+		delete(s.leases, ip)
+	}
+	s.mu.Unlock()
+	if s.stores != nil {
+		if err := s.stores.Telemetry.DeleteLeaseByIP(ctx, ip); err != nil {
+			return err
+		}
+	}
+	if ok && s.bus != nil {
+		s.bus.Publish(bus.Event{Type: bus.EventLeaseReleased, Payload: l})
+	}
+	return nil
+}
+
+func (s *Server) expireLeases(ctx context.Context) {
+	now := time.Now().UTC()
+	var expired []model.Lease
+	s.mu.Lock()
+	for ip, l := range s.leases {
+		if l.State == "active" && now.After(l.ExpiresAt) {
+			l.State = "expired"
+			s.leases[ip] = l
+			expired = append(expired, l)
+		}
+	}
+	s.mu.Unlock()
+	for _, l := range expired {
+		if s.stores != nil {
+			_ = s.stores.Telemetry.MarkLeaseState(ctx, l.IP, "expired")
+		}
+		if s.bus != nil {
+			s.bus.Publish(bus.Event{Type: bus.EventLeaseExpired, Payload: l})
+		}
+	}
 }
 
 // HandlePacket processes a single DHCPv6 message on iface (directly testable without raw sockets).
