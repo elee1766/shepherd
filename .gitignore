@@ -1,0 +1,25 @@
+# Binaries & build outputs
+/bin/
+/dist/
+/shepherd
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local databases & runtime data
+*.db
+*.db-shm
+*.db-wal
+/data/
+/run/
+
+# Web build & deps
+web/node_modules/
+web/dist/
+!web/dist/.gitkeep
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
