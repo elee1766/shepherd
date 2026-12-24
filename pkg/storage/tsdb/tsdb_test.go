@@ -661,3 +661,73 @@ func TestDecodeValuesRejectsInvalidPayloadsBeforeAllocation(t *testing.T) {
 		})
 	}
 }
+
+func TestInheritedOpenPreservesTmpAndCloseWithoutFlushKeepsParentWAL(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("parent Open: %v", err)
+	}
+	defer parent.Close()
+
+	now := time.Now().UTC().Truncate(10 * time.Second)
+	if err := parent.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: now, Series: "wan_rx_bps", Label: "eth0", Value: 1000},
+	}); err != nil {
+		t.Fatalf("parent Insert: %v", err)
+	}
+
+	// Simulate an in-flight parent .tmp file and capture parent's head.wal stat.
+	tmpPath := filepath.Join(dir, Resolution10s, "in-flight.tmp")
+	if err := os.WriteFile(tmpPath, []byte("parent-in-flight"), 0o644); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	walPath := filepath.Join(dir, Resolution10s, "head.wal")
+	walBefore, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal before: %v", err)
+	}
+
+	// Inherited child opens the same dir, then rolls back before ready via CloseWithoutFlush.
+	child, err := Open(dir, Options{Inherited: true})
+	if err != nil {
+		t.Fatalf("child Open(Inherited): %v", err)
+	}
+	if _, err := os.Stat(tmpPath); err != nil {
+		t.Fatalf("Inherited Open must not remove parent's .tmp file: %v", err)
+	}
+	if err := child.CloseWithoutFlush(); err != nil {
+		t.Fatalf("child CloseWithoutFlush: %v", err)
+	}
+
+	// Parent's head.wal inode must remain identical so subsequent parent writes are durable.
+	walAfter, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal after: %v", err)
+	}
+	if !os.SameFile(walBefore, walAfter) {
+		t.Fatalf("child CloseWithoutFlush replaced parent's head.wal inode")
+	}
+
+	if err := parent.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: now.Add(10 * time.Second), Series: "wan_rx_bps", Label: "eth0", Value: 2000},
+	}); err != nil {
+		t.Fatalf("parent Insert after child rollback: %v", err)
+	}
+	if err := parent.Close(); err != nil {
+		t.Fatalf("parent Close: %v", err)
+	}
+
+	reopened, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	pts, err := reopened.Query(Resolution10s, "wan_rx_bps", "eth0", now.Add(-time.Minute), now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(pts) != 2 {
+		t.Fatalf("expected 2 durable parent points after child rollback, got %d: %+v", len(pts), pts)
+	}
+}

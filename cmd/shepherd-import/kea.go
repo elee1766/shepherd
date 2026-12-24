@@ -334,6 +334,19 @@ func (b *importBuilder) importKea4Reservation(netID string, pfx netip.Prefix, id
 			}
 		}
 		if !hasNet {
+			if prevHost, dup := b.reservedIP4[ipStr]; dup && prevHost != dev.Hostname {
+				b.conflict(Conflict{
+					Kind:       "duplicate_ip",
+					Key:        ipStr,
+					SourceA:    "kea-dhcp4",
+					ValueA:     prevHost,
+					SourceB:    "kea-dhcp4",
+					ValueB:     dev.Hostname,
+					Resolution: fmt.Sprintf("kept %s on %s; skipped duplicate reservation for %s", prevHost, ipStr, dev.Hostname),
+					Severity:   "high",
+				})
+				return
+			}
 			dev.Reservations = append(dev.Reservations, model.Reservation{
 				NetworkID: netID,
 				IPv4:      ipStr,
@@ -550,8 +563,21 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 							break
 						}
 					}
-					if hasConflictingIP6 && normMAC != "" {
+					if hasConflictingIP6 {
 						origHost := sanitizeHostname(r.Hostname)
+						if normMAC == "" {
+							b.conflict(Conflict{
+								Kind:       "duplicate_hostname",
+								Key:        origHost,
+								SourceA:    "kea-dhcp6",
+								ValueA:     existingIID,
+								SourceB:    "kea-dhcp6",
+								ValueB:     iidStr,
+								Resolution: fmt.Sprintf("kept %s on %s; skipped DUID-only conflicting reservation (%s) on %s", origHost, existingIID, iidStr, netCfg.ID),
+								Severity:   "medium",
+							})
+							continue
+						}
 						b.conflict(Conflict{
 							Kind:       "duplicate_hostname",
 							Key:        origHost,
@@ -571,6 +597,19 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 				if normMAC == "" {
 					b.warn("kea-dhcp6 %s reservation[%d] (%q, %s): no matching device and missing/invalid hw-address %q (duid %q), skipping",
 						netCfg.ID, resIdx, r.Hostname, ip6, r.HWAddress, r.DUID)
+					continue
+				}
+				if prevHost, dup := b.reservedIP6[key]; dup {
+					b.conflict(Conflict{
+						Kind:       "duplicate_ip",
+						Key:        iidStr,
+						SourceA:    "kea-dhcp6",
+						ValueA:     prevHost,
+						SourceB:    "kea-dhcp6",
+						ValueB:     sanHost,
+						Resolution: fmt.Sprintf("kept %s on %s; skipped duplicate IPv6 reservation for MAC %s on %s", prevHost, iidStr, normMAC, netCfg.ID),
+						Severity:   "high",
+					})
 					continue
 				}
 				hostname := sanitizeHostname(r.Hostname)
@@ -605,6 +644,39 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 			}
 
 			dev := &b.state.Devices[devIdx]
+			if prevHost, dup := b.reservedIP6[key]; dup && prevHost != dev.Hostname {
+				b.conflict(Conflict{
+					Kind:       "duplicate_ip",
+					Key:        iidStr,
+					SourceA:    "kea-dhcp6",
+					ValueA:     prevHost,
+					SourceB:    "kea-dhcp6",
+					ValueB:     dev.Hostname,
+					Resolution: fmt.Sprintf("kept %s on %s; skipped duplicate IPv6 reservation for %s on %s", prevHost, iidStr, dev.Hostname, netCfg.ID),
+					Severity:   "high",
+				})
+				continue
+			}
+			var existingDevIID string
+			for _, resv := range dev.Reservations {
+				if resv.NetworkID == netCfg.ID && resv.IPv6InterfaceID != "" && resv.IPv6InterfaceID != iidStr {
+					existingDevIID = resv.IPv6InterfaceID
+					break
+				}
+			}
+			if existingDevIID != "" {
+				b.conflict(Conflict{
+					Kind:       "duplicate_ip",
+					Key:        dev.Hostname,
+					SourceA:    "kea-dhcp6",
+					ValueA:     existingDevIID,
+					SourceB:    "kea-dhcp6",
+					ValueB:     iidStr,
+					Resolution: fmt.Sprintf("kept %s on %s; skipped conflicting IPv6 reservation %s on %s", dev.Hostname, existingDevIID, iidStr, netCfg.ID),
+					Severity:   "medium",
+				})
+				continue
+			}
 			if !matchedByMAC && normMAC != "" {
 				hasMAC := false
 				for _, m := range dev.MACs {

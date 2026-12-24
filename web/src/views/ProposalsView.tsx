@@ -296,6 +296,7 @@ export function ProposalsView() {
   const [flagFilter, setFlagFilter] = useState<FlagFilter>('active')
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null)
   const [selectedFlagId, setSelectedFlagId] = useState<string | null>(null)
+  const [selectedFlagSnapshot, setSelectedFlagSnapshot] = useState<DataFlag | null>(null)
 
   // Inspector review inputs
   const [proposalReviewNote, setProposalReviewNote] = useState('')
@@ -412,9 +413,11 @@ export function ProposalsView() {
   const selectedFlag: DataFlag | null = useMemo(() => {
     if (!selectedFlagId) return null
     return (
-      flags.find((f) => f.id === selectedFlagId) ?? activeFlags.find((f) => f.id === selectedFlagId) ?? null
+      flags.find((f) => f.id === selectedFlagId) ??
+      activeFlags.find((f) => f.id === selectedFlagId) ??
+      (selectedFlagSnapshot?.id === selectedFlagId ? selectedFlagSnapshot : null)
     )
-  }, [selectedFlagId, flags, activeFlags])
+  }, [selectedFlagId, flags, activeFlags, selectedFlagSnapshot])
 
   const openProposal = (id: string) => {
     setErrorBanner(null)
@@ -430,6 +433,7 @@ export function ProposalsView() {
   const openFlag = (flag: DataFlag) => {
     setErrorBanner(null)
     setSelectedFlagId(flag.id)
+    setSelectedFlagSnapshot(flag)
     setFlagResolutionStatus(
       flag.status === 'open' || flag.status === 'in_review'
         ? 'resolved'
@@ -440,6 +444,7 @@ export function ProposalsView() {
 
   const closeFlagDrawer = () => {
     setSelectedFlagId(null)
+    setSelectedFlagSnapshot(null)
     setErrorBanner(null)
   }
 
@@ -589,6 +594,7 @@ export function ProposalsView() {
       api.flags.resolve(id, { status, note: note || undefined }),
     onSuccess: async (updated) => {
       setErrorBanner(null)
+      setSelectedFlagSnapshot(updated)
       showToast(`Flag on ${updated.target_kind}/${updated.target_id} marked ${updated.status}`)
       await queryClient.invalidateQueries({ queryKey: ['flags'] })
     },
@@ -694,15 +700,11 @@ export function ProposalsView() {
     if (syncedFlagIdRef.current !== selectedFlag.id) {
       syncedFlagIdRef.current = selectedFlag.id
       setFlagResolutionStatus(
-        selectedFlag.status === 'dismissed'
-          ? 'dismissed'
-          : selectedFlag.status === 'in_review'
-            ? 'in_review'
-            : selectedFlag.status === 'open'
-              ? 'open'
-              : 'resolved',
+        selectedFlag.status === 'open' || selectedFlag.status === 'in_review'
+          ? 'resolved'
+          : normalizeFlagResolutionStatus(selectedFlag.status),
       )
-      setFlagResolutionNote(selectedFlag.resolution_note || '')
+      setFlagResolutionNote(selectedFlag.resolution_note ?? '')
     }
   }, [selectedFlag])
 
@@ -715,7 +717,7 @@ export function ProposalsView() {
     if (existing) {
       openFlag(existing)
     } else {
-      syncedFlagIdRef.current = null
+      setSelectedFlagSnapshot(null)
       setSelectedFlagId(flagId)
       setFlagResolutionStatus('resolved')
       setFlagResolutionNote('')
@@ -724,6 +726,7 @@ export function ProposalsView() {
 
   const jumpToProposal = (proposalId: string) => {
     setSelectedFlagId(null)
+    setSelectedFlagSnapshot(null)
     setTab('proposals')
     setProposalFilter('all')
     openProposal(proposalId)

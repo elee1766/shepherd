@@ -28,6 +28,9 @@ type Options struct {
 	MaxBytes int64
 	// PartitionSeconds overrides the immutable block partition size per resolution (optional).
 	PartitionSeconds map[string]int64
+	// Inherited skips destructive startup cleanup (deleting *.tmp files and truncating
+	// head.wal) while a parent process may still be actively writing during upgrade handoff.
+	Inherited bool
 }
 
 // EngineStats summarizes on-disk storage efficiency across all resolutions.
@@ -96,9 +99,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 		if opts.PartitionSeconds != nil && opts.PartitionSeconds[res] > 0 {
 			partSec = opts.PartitionSeconds[res]
 		}
-		t, err := openTier(filepath.Join(dir, res), res, partSec)
+		t, err := openTier(filepath.Join(dir, res), res, partSec, opts.Inherited)
 		if err != nil {
-			_ = eng.Close()
+			_ = eng.CloseWithoutFlush()
 			return nil, err
 		}
 		eng.tiers[res] = t
@@ -106,7 +109,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	return eng, nil
 }
 
-func openTier(dir, name string, partSec int64) (*tier, error) {
+func openTier(dir, name string, partSec int64, inherited bool) (*tier, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -124,7 +127,9 @@ func openTier(dir, name string, partSec int64) (*tier, error) {
 		}
 		full := filepath.Join(dir, e.Name())
 		if strings.HasSuffix(e.Name(), ".tmp") {
-			_ = os.Remove(full)
+			if !inherited {
+				_ = os.Remove(full)
+			}
 			continue
 		}
 		if !strings.HasSuffix(e.Name(), ".tsb") {
@@ -152,8 +157,10 @@ func openTier(dir, name string, partSec int64) (*tier, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := truncateAndSyncWAL(walPath, validOff); err != nil {
-		return nil, err
+	if !inherited {
+		if err := truncateAndSyncWAL(walPath, validOff); err != nil {
+			return nil, err
+		}
 	}
 	wal, err := openWAL(walPath)
 	if err != nil {

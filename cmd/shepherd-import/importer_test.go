@@ -807,3 +807,79 @@ filters:
 		t.Errorf("expected warning for unsupported ftp blocklist URL, got %+v", res.Warnings)
 	}
 }
+
+func TestJellyImporter_Kea4AndKea6DuplicateIPAndDUIDConflictPreservation(t *testing.T) {
+	// 1) Kea4 splits "printer" (ee:81 -> .20) and "printer-2" (ee:82 -> .21),
+	//    and has a cross-subnet duplicate MAC (ee:82) trying to reuse hosta's IP (.30).
+	// 2) Kea6 gives ::301 to BOTH ee:81 and ee:82 with hostname "printer" (must NOT attach ::301 to printer-2),
+	//    and gives a DUID-only conflicting ::20 for "nas" (must NOT overwrite nas's ::10).
+	kea4 := `{
+	  "Dhcp4": {
+	    "subnet4": [
+	      {
+	        "id": 1,
+	        "subnet": "192.168.0.0/24",
+	        "interface": "eth3",
+	        "reservations": [
+	          { "hw-address": "aa:bb:cc:dd:ee:81", "ip-address": "192.168.0.20", "hostname": "printer" },
+	          { "hw-address": "aa:bb:cc:dd:ee:82", "ip-address": "192.168.0.21", "hostname": "printer" },
+	          { "hw-address": "aa:bb:cc:dd:ee:90", "ip-address": "192.168.0.30", "hostname": "hosta" }
+	        ]
+	      },
+	      {
+	        "id": 2,
+	        "subnet": "192.168.128.0/24",
+	        "interface": "br-pan",
+	        "reservations": [
+	          { "hw-address": "aa:bb:cc:dd:ee:91", "ip-address": "192.168.128.30", "hostname": "hostb" },
+	          { "hw-address": "aa:bb:cc:dd:ee:90", "ip-address": "192.168.128.30", "hostname": "hostb" }
+	        ]
+	      }
+	    ]
+	  }
+	}`
+	kea6 := `{
+	  "Dhcp6": {
+	    "subnet6": [
+	      {
+	        "id": 1,
+	        "subnet": "2601:db8:abcd:1::/64",
+	        "interface": "eth3",
+	        "reservations": [
+	          { "hw-address": "aa:bb:cc:dd:ee:81", "ip-addresses": ["2601:db8:abcd:1::301"], "hostname": "printer" },
+	          { "hw-address": "aa:bb:cc:dd:ee:82", "ip-addresses": ["2601:db8:abcd:1::301"], "hostname": "printer" },
+	          { "hw-address": "aa:bb:cc:dd:ee:95", "ip-addresses": ["2601:db8:abcd:1::10"], "hostname": "nas" },
+	          { "duid": "00:01:00:01:2a:bc:de:f0:11:22:33:44:55:66", "ip-addresses": ["2601:db8:abcd:1::20"], "hostname": "nas" }
+	        ]
+	      }
+	    ]
+	  }
+	}`
+
+	imp := NewJellyImporter()
+	res, err := imp.Import([]byte(kea4), []byte(kea6), nil, nil)
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if errs := registry.NormalizeAndValidate(res.State.Clone()); len(errs) > 0 {
+		t.Fatalf("NormalizeAndValidate failed: %v", errs)
+	}
+
+	devByHost := make(map[string]model.Device, len(res.State.Devices))
+	for _, d := range res.State.Devices {
+		devByHost[d.Hostname] = d
+	}
+
+	if p1 := devByHost["printer"]; len(p1.Reservations) != 1 || p1.Reservations[0].IPv6InterfaceID != "::301" {
+		t.Errorf("printer should retain ::301: %+v", p1)
+	}
+	if p2 := devByHost["printer-2"]; len(p2.Reservations) != 1 || p2.Reservations[0].IPv6InterfaceID != "" {
+		t.Errorf("printer-2 must NOT receive duplicate ::301: %+v", p2)
+	}
+	if nas := devByHost["nas"]; len(nas.Reservations) != 1 || nas.Reservations[0].IPv6InterfaceID != "::10" {
+		t.Errorf("nas must retain ::10 and not be overwritten by DUID-only ::20: %+v", nas)
+	}
+	if hosta := devByHost["hosta"]; len(hosta.Reservations) != 1 || hosta.Reservations[0].IPv4 != "192.168.0.30" {
+		t.Errorf("hosta must NOT receive duplicate br-pan 192.168.128.30: %+v", hosta)
+	}
+}

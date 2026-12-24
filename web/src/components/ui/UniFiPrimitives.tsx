@@ -180,7 +180,7 @@ export function InspectorDrawer({
   children: React.ReactNode
 }) {
   const trapRef = useFocusTrap(open)
-  useHotkeys(open ? [['Escape', onClose]] : [])
+  useHotkeys(open ? [['Escape', onClose]] : [], [])
 
   if (!open) return null
 
@@ -246,7 +246,7 @@ export function ModalDialog({
   children: React.ReactNode
 }) {
   const trapRef = useFocusTrap(open)
-  useHotkeys(open ? [['Escape', onClose]] : [])
+  useHotkeys(open ? [['Escape', onClose]] : [], [])
 
   if (!open) return null
 
@@ -310,7 +310,7 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState('')
   const trapRef = useFocusTrap(open)
-  useHotkeys(open ? [['Escape', onClose]] : [])
+  useHotkeys(open ? [['Escape', onClose]] : [], [])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()

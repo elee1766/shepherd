@@ -39,9 +39,11 @@ import (
 )
 
 type drainRegistry struct {
-	mu      sync.Mutex
-	hooks   []func(context.Context) error
-	drained atomic.Bool
+	mu         sync.Mutex
+	hooks      []func(context.Context) error
+	readyHooks []func()
+	drained    atomic.Bool
+	ready      atomic.Bool
 }
 
 func newDrainRegistry() *drainRegistry {
@@ -55,6 +57,38 @@ func (r *drainRegistry) Register(fn func(context.Context) error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.hooks = append(r.hooks, fn)
+}
+
+func (r *drainRegistry) OnReady(fn func()) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.ready.Load() {
+		r.mu.Unlock()
+		fn()
+		return
+	}
+	r.readyHooks = append(r.readyHooks, fn)
+	r.mu.Unlock()
+}
+
+func (r *drainRegistry) MarkReady() {
+	r.mu.Lock()
+	if !r.ready.CompareAndSwap(false, true) {
+		r.mu.Unlock()
+		return
+	}
+	hooks := r.readyHooks
+	r.readyHooks = nil
+	r.mu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
+
+func (r *drainRegistry) Ready() bool {
+	return r.ready.Load()
 }
 
 func (r *drainRegistry) Drained() bool {
@@ -118,14 +152,24 @@ func newStores(lc fx.Lifecycle, opts Options) (*store.Stores, error) {
 	return stores, nil
 }
 
-func newTSDBEngine(lc fx.Lifecycle, opts Options, drainer *drainRegistry) (*tsdb.Engine, error) {
-	eng, err := tsdb.Open(filepath.Join(opts.DataDir, "tsdb"), tsdb.Options{})
+func newTSDBEngine(
+	lc fx.Lifecycle,
+	opts Options,
+	upgMgr *lifecycle.UpgradeManager,
+	drainer *drainRegistry,
+) (*tsdb.Engine, error) {
+	eng, err := tsdb.Open(filepath.Join(opts.DataDir, "tsdb"), tsdb.Options{
+		Inherited: upgMgr.IsInherited(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("open tsdb: %w", err)
 	}
 	lc.Append(fx.Hook{
 		OnStop: func(context.Context) error {
-			if drainer.Drained() {
+			// Skip flushing/resetting head.wal when handing off to a child (drained)
+			// OR when an inherited child rolls back before MarkReady() while the parent
+			// still owns the TSDB directory.
+			if drainer.Drained() || (upgMgr.IsInherited() && !drainer.Ready()) {
 				return eng.CloseWithoutFlush()
 			}
 			return eng.Close()
@@ -513,14 +557,33 @@ var telemetryModule = fx.Module("telemetry",
 	fx.Invoke(func(*alerts.Engine) {}),
 )
 
-func newTSDB(lc fx.Lifecycle, engine *tsdb.Engine, drainer *drainRegistry, logger *slog.Logger) *metrics.TSDB {
+func newTSDB(
+	lc fx.Lifecycle,
+	engine *tsdb.Engine,
+	upgMgr *lifecycle.UpgradeManager,
+	drainer *drainRegistry,
+	logger *slog.Logger,
+) *metrics.TSDB {
 	t := metrics.NewTSDB(engine, metrics.TSDBConfig{Logger: logger})
 	var (
-		mu     sync.Mutex
-		cancel context.CancelFunc
+		mu      sync.Mutex
+		cancel  context.CancelFunc
+		stopped bool
 	)
+	startTSDB := func() {
+		mu.Lock()
+		if stopped || cancel != nil {
+			mu.Unlock()
+			return
+		}
+		runCtx, c := context.WithCancel(context.Background())
+		cancel = c
+		mu.Unlock()
+		t.Start(runCtx)
+	}
 	stopTSDB := func() {
 		mu.Lock()
+		stopped = true
 		c := cancel
 		cancel = nil
 		mu.Unlock()
@@ -535,11 +598,11 @@ func newTSDB(lc fx.Lifecycle, engine *tsdb.Engine, drainer *drainRegistry, logge
 	})
 	lc.Append(fx.Hook{
 		OnStart: func(context.Context) error {
-			runCtx, c := context.WithCancel(context.Background())
-			mu.Lock()
-			cancel = c
-			mu.Unlock()
-			t.Start(runCtx)
+			if upgMgr.IsInherited() {
+				drainer.OnReady(startTSDB)
+				return nil
+			}
+			startTSDB()
 			return nil
 		},
 		OnStop: func(context.Context) error {
@@ -602,6 +665,7 @@ func newMonitorService(
 	dnsSrv *sdns.Server,
 	d4 *dhcp4.Server,
 	disc *discovery.Service,
+	upgMgr *lifecycle.UpgradeManager,
 	drainer *drainRegistry,
 	logger *slog.Logger,
 ) *monitor.Service {
@@ -665,11 +729,24 @@ func newMonitorService(
 	})
 
 	var (
-		mu     sync.Mutex
-		cancel context.CancelFunc
+		mu      sync.Mutex
+		cancel  context.CancelFunc
+		stopped bool
 	)
+	startMon := func() {
+		mu.Lock()
+		if stopped || cancel != nil {
+			mu.Unlock()
+			return
+		}
+		runCtx, c := context.WithCancel(context.Background())
+		cancel = c
+		mu.Unlock()
+		monSvc.Start(runCtx)
+	}
 	stopMon := func() {
 		mu.Lock()
+		stopped = true
 		c := cancel
 		cancel = nil
 		mu.Unlock()
@@ -684,11 +761,11 @@ func newMonitorService(
 	})
 	lc.Append(fx.Hook{
 		OnStart: func(context.Context) error {
-			runCtx, c := context.WithCancel(context.Background())
-			mu.Lock()
-			cancel = c
-			mu.Unlock()
-			monSvc.Start(runCtx)
+			if upgMgr.IsInherited() {
+				drainer.OnReady(startMon)
+				return nil
+			}
+			startMon()
 			return nil
 		},
 		OnStop: func(context.Context) error {
@@ -970,7 +1047,7 @@ func runHTTPServer(
 					"version", opts.Version,
 					"inherited", upgMgr.IsInherited(),
 				)
-				if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !(drainer.Drained() && errors.Is(err, net.ErrClosed)) {
 					fatal.Send(err)
 					_ = shutdowner.Shutdown()
 				}
@@ -978,6 +1055,8 @@ func runHTTPServer(
 
 			if err := upgMgr.MarkReady(); err != nil {
 				logger.Warn("failed to signal upgrade readiness to parent", "err", err)
+			} else {
+				drainer.MarkReady()
 			}
 			if opts.OnReady != nil {
 				opts.OnReady(httpLn.Addr().String())
