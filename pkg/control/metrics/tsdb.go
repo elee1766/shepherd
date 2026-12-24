@@ -7,14 +7,14 @@ import (
 	"time"
 
 	"github.com/elee1766/shepherd/pkg/model"
-	"github.com/elee1766/shepherd/pkg/storage/store"
+	"github.com/elee1766/shepherd/pkg/storage/tsdb"
 )
 
-// Canonical TSDB resolution names matching telemetry.db tables.
+// Canonical TSDB resolution names matching the embedded TSDB tiers.
 const (
-	Resolution10s = "10s"
-	Resolution1m  = "1m"
-	Resolution1h  = "1h"
+	Resolution10s = tsdb.Resolution10s
+	Resolution1m  = tsdb.Resolution1m
+	Resolution1h  = tsdb.Resolution1h
 )
 
 // Canonical TSDB series names recorded at 10s granularity.
@@ -41,22 +41,24 @@ const (
 	DefaultRollupInterval = 1 * time.Minute
 )
 
-// TSDBConfig configures retention horizons and background rollup cadence.
+// TSDBConfig configures retention horizons, disk ceiling, and background rollup cadence.
 type TSDBConfig struct {
 	Retention10s   time.Duration
 	Retention1m    time.Duration
 	Retention1h    time.Duration
+	MaxBytes       int64
 	RollupInterval time.Duration
 	Logger         *slog.Logger
 }
 
-// TSDB wraps TelemetryStore to record 10s samples and perform periodic downsampling
-// (10s -> 1m -> 1h) and retention pruning.
+// TSDB wraps the embedded columnar+zstd TSDB engine to record 10s samples and perform
+// periodic downsampling (10s -> 1m -> 1h), O(1) retention pruning, and disk-cap eviction.
 type TSDB struct {
-	store          *store.TelemetryStore
+	engine         *tsdb.Engine
 	retention10s   time.Duration
 	retention1m    time.Duration
 	retention1h    time.Duration
+	maxBytes       int64
 	rollupInterval time.Duration
 	logger         *slog.Logger
 
@@ -66,8 +68,8 @@ type TSDB struct {
 	wg      sync.WaitGroup
 }
 
-// NewTSDB creates a TSDB backed by telemetry.db.
-func NewTSDB(tel *store.TelemetryStore, cfg TSDBConfig) *TSDB {
+// NewTSDB creates a metrics TSDB controller backed by an embedded tsdb.Engine.
+func NewTSDB(engine *tsdb.Engine, cfg TSDBConfig) *TSDB {
 	if cfg.Retention10s <= 0 {
 		cfg.Retention10s = DefaultRetention10s
 	}
@@ -84,10 +86,11 @@ func NewTSDB(tel *store.TelemetryStore, cfg TSDBConfig) *TSDB {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	return &TSDB{
-		store:          tel,
+		engine:         engine,
 		retention10s:   cfg.Retention10s,
 		retention1m:    cfg.Retention1m,
 		retention1h:    cfg.Retention1h,
+		maxBytes:       cfg.MaxBytes,
 		rollupInterval: cfg.RollupInterval,
 		logger:         cfg.Logger,
 	}
@@ -118,17 +121,17 @@ type SampleSnapshot struct {
 	HostMemPct *float64
 }
 
-// Record persists raw 10s metric points into telemetry.db.
-func (t *TSDB) Record(ctx context.Context, points []model.MetricPoint) error {
-	if t == nil || t.store == nil || len(points) == 0 {
+// Record persists raw 10s metric points into the embedded TSDB engine.
+func (t *TSDB) Record(_ context.Context, points []model.MetricPoint) error {
+	if t == nil || t.engine == nil || len(points) == 0 {
 		return nil
 	}
-	return t.store.InsertMetrics(ctx, Resolution10s, points)
+	return t.engine.Insert(Resolution10s, points)
 }
 
 // RecordSnapshot converts a SampleSnapshot into 10s metric points and writes them atomically.
 func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
-	if t == nil || t.store == nil {
+	if t == nil || t.engine == nil {
 		return nil
 	}
 	ts := snap.Timestamp.UTC()
@@ -183,45 +186,69 @@ func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
 	return t.Record(ctx, points)
 }
 
-// Query reads metric points from the specified resolution table ("10s", "1m", or "1h").
-func (t *TSDB) Query(ctx context.Context, resolution, series, label string, from, to time.Time) ([]model.MetricPoint, error) {
-	if t == nil || t.store == nil {
+// Query reads metric points from the specified resolution tier ("10s", "1m", or "1h").
+func (t *TSDB) Query(_ context.Context, resolution, series, label string, from, to time.Time) ([]model.MetricPoint, error) {
+	if t == nil || t.engine == nil {
 		return []model.MetricPoint{}, nil
 	}
 	if resolution == "" {
 		resolution = Resolution10s
 	}
-	return t.store.QueryMetrics(ctx, resolution, series, label, from, to)
+	return t.engine.Query(resolution, series, label, from, to)
 }
 
-// RunRollup executes one deterministic downsampling and retention pass relative to now:
+// DiskUsageBytes returns total on-disk bytes across all TSDB block and WAL files.
+func (t *TSDB) DiskUsageBytes() int64 {
+	if t == nil || t.engine == nil {
+		return 0
+	}
+	return t.engine.DiskUsageBytes()
+}
+
+// Stats returns compression and storage statistics for the underlying TSDB engine.
+func (t *TSDB) Stats() tsdb.EngineStats {
+	if t == nil || t.engine == nil {
+		return tsdb.EngineStats{}
+	}
+	return t.engine.Stats()
+}
+
+// RunRollup executes one deterministic downsampling, flush, retention, and disk-cap pass relative to now:
 // 1. Rolls 10s -> 1m (60s buckets)
 // 2. Rolls 1m  -> 1h (3600s buckets)
-// 3. Prunes 10s > 24h, 1m > 7d, 1h > 90d (or configured retention horizons)
-func (t *TSDB) RunRollup(ctx context.Context, now time.Time) error {
-	if t == nil || t.store == nil {
+// 3. Flushes completed partitions to compressed .tsb blocks
+// 4. Prunes 10s > 24h, 1m > 7d, 1h > 90d (or configured retention horizons) in O(1)
+// 5. Enforces the hard MaxBytes ceiling if exceeded
+func (t *TSDB) RunRollup(_ context.Context, now time.Time) error {
+	if t == nil || t.engine == nil {
 		return nil
 	}
 	now = now.UTC()
 
 	// Roll 10s -> 1m across the 1m retention window so older-than-24h 10s points
 	// are preserved in 1m before being pruned from 10s.
-	if err := t.store.RollupMetrics(ctx, Resolution10s, Resolution1m, 60, now.Add(-t.retention1m), now); err != nil {
+	if err := t.engine.Rollup(Resolution10s, Resolution1m, 60, now.Add(-t.retention1m), now); err != nil {
 		return err
 	}
 	// Roll 1m -> 1h across the 1h retention window so older-than-7d 1m points
 	// are preserved in 1h before being pruned from 1m.
-	if err := t.store.RollupMetrics(ctx, Resolution1m, Resolution1h, 3600, now.Add(-t.retention1h), now); err != nil {
+	if err := t.engine.Rollup(Resolution1m, Resolution1h, 3600, now.Add(-t.retention1h), now); err != nil {
 		return err
 	}
 
-	if err := t.store.PruneMetrics(ctx, Resolution10s, now.Add(-t.retention10s)); err != nil {
+	if err := t.engine.Flush(false); err != nil {
 		return err
 	}
-	if err := t.store.PruneMetrics(ctx, Resolution1m, now.Add(-t.retention1m)); err != nil {
+	if err := t.engine.Prune(Resolution10s, now.Add(-t.retention10s)); err != nil {
 		return err
 	}
-	if err := t.store.PruneMetrics(ctx, Resolution1h, now.Add(-t.retention1h)); err != nil {
+	if err := t.engine.Prune(Resolution1m, now.Add(-t.retention1m)); err != nil {
+		return err
+	}
+	if err := t.engine.Prune(Resolution1h, now.Add(-t.retention1h)); err != nil {
+		return err
+	}
+	if _, err := t.engine.EnforceMaxBytes(t.maxBytes); err != nil {
 		return err
 	}
 	return nil

@@ -13,6 +13,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/gosnmp/gosnmp v1.47.0
 	github.com/insomniacslk/dhcp v0.0.0-20261014062924-c6bb46ad3f3a
+	github.com/klauspost/compress v1.21.0
 	github.com/mdlayher/ndp v1.2.0
 	github.com/miekg/dns v1.1.74
 	github.com/nullism/bqb v1.7.4

@@ -83,14 +83,16 @@ func TestOpenPathsMigrationsAndIdempotency(t *testing.T) {
 		"leases",
 		"discovered_devices",
 		"dns_queries",
-		"metrics_10s",
-		"metrics_1m",
-		"metrics_1h",
 		"alerts",
 		"goose_db_version",
 	} {
 		if !telTables[want] {
 			t.Errorf("telemetry.db missing table %q", want)
+		}
+	}
+	for _, dropped := range []string{"metrics_10s", "metrics_1m", "metrics_1h"} {
+		if telTables[dropped] {
+			t.Errorf("telemetry.db should have dropped legacy table %q", dropped)
 		}
 	}
 
@@ -357,7 +359,7 @@ func TestListLeasesFilters(t *testing.T) {
 	}
 }
 
-func TestListAlertsAndQueryMetricsFilters(t *testing.T) {
+func TestListAlertsFilters(t *testing.T) {
 	ctx := context.Background()
 	st, _, _ := openTestStores(t)
 	base := time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)
@@ -389,30 +391,5 @@ func TestListAlertsAndQueryMetricsFilters(t *testing.T) {
 	}
 	if len(unacked) != 2 || unacked[0].ID != "a3" || unacked[1].ID != "a1" {
 		t.Fatalf("expected unacked [a3 a1], got %+v", unacked)
-	}
-
-	pts := []model.MetricPoint{
-		{Timestamp: base, Series: "dns.qps", Label: "eth0", Value: 10},
-		{Timestamp: base.Add(10 * time.Second), Series: "dns.qps", Label: "eth1", Value: 20},
-		{Timestamp: base.Add(20 * time.Second), Series: "dns.qps", Label: "eth0", Value: 30},
-	}
-	if err := st.Telemetry.InsertMetrics(ctx, "10s", pts); err != nil {
-		t.Fatalf("InsertMetrics: %v", err)
-	}
-
-	allPts, err := st.Telemetry.QueryMetrics(ctx, "10s", "dns.qps", "", base, base.Add(30*time.Second))
-	if err != nil {
-		t.Fatalf("QueryMetrics all: %v", err)
-	}
-	if len(allPts) != 3 {
-		t.Fatalf("expected 3 metric points, got %d", len(allPts))
-	}
-
-	eth0Pts, err := st.Telemetry.QueryMetrics(ctx, "10s", "dns.qps", "eth0", base, base.Add(30*time.Second))
-	if err != nil {
-		t.Fatalf("QueryMetrics eth0: %v", err)
-	}
-	if len(eth0Pts) != 2 || eth0Pts[0].Value != 10 || eth0Pts[1].Value != 30 {
-		t.Fatalf("expected 2 eth0 points [10, 30], got %+v", eth0Pts)
 	}
 }

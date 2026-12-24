@@ -143,9 +143,6 @@ func NewService(opts Options) *Service {
 	if opts.WAN == nil {
 		opts.WAN = NewDefaultWANProber(nil, 3*time.Second)
 	}
-	if opts.TSDB == nil && opts.Stores != nil && opts.Stores.Telemetry != nil {
-		opts.TSDB = metrics.NewTSDB(opts.Stores.Telemetry, metrics.TSDBConfig{Logger: opts.Logger})
-	}
 	if opts.TrafficInterval <= 0 {
 		opts.TrafficInterval = defaultTrafficInterval
 	}
@@ -268,10 +265,19 @@ func (s *Service) Overview() OverviewSnapshot {
 	ov.Host.Warnings = cloneStrings(s.overview.Host.Warnings)
 	ov.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.ConntrackAccountingEnabled)
 	ov.Warnings = cloneStrings(s.overview.Warnings)
-	if s.stores != nil && s.stores.Telemetry != nil {
-		ov.DBSizeBytes = s.stores.Telemetry.SizeBytes()
-	}
+	ov.DBSizeBytes = s.storageSizeBytes()
 	return ov
+}
+
+func (s *Service) storageSizeBytes() int64 {
+	var total int64
+	if s.stores != nil && s.stores.Telemetry != nil {
+		total += s.stores.Telemetry.SizeBytes()
+	}
+	if s.tsdb != nil {
+		total += s.tsdb.DiskUsageBytes()
+	}
+	return total
 }
 
 func (s *Service) DeviceStats() []DeviceTrafficStats {
@@ -716,10 +722,7 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		wanTxBps = sumDevTxBps
 	}
 
-	var dbSize int64
-	if s.stores != nil && s.stores.Telemetry != nil {
-		dbSize = s.stores.Telemetry.SizeBytes()
-	}
+	dbSize := s.storageSizeBytes()
 
 	s.deviceStats = devStatsList
 	s.deviceFlows = devFlowLists
@@ -1191,10 +1194,7 @@ func (s *Service) prometheusDeps() metrics.PrometheusDeps {
 			}
 		},
 		DBSize: func() int64 {
-			if s.stores == nil || s.stores.Telemetry == nil {
-				return 0
-			}
-			return s.stores.Telemetry.SizeBytes()
+			return s.storageSizeBytes()
 		},
 	}
 }

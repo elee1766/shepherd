@@ -169,7 +169,10 @@ func (s *Server) registerSystemRoutes() {
 				to = t
 			}
 		}
-		pts, err := s.deps.Stores.Telemetry.QueryMetrics(ctx, res, in.Series, in.Label, from, to)
+		if s.deps.Monitor == nil {
+			return &struct{ Body []model.MetricPoint }{Body: []model.MetricPoint{}}, nil
+		}
+		pts, err := s.deps.Monitor.QuerySeries(ctx, res, in.Series, in.Label, from, to)
 		if err != nil {
 			return nil, huma.Error400BadRequest(err.Error())
 		}

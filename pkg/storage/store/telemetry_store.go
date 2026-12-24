@@ -14,7 +14,7 @@ import (
 	"github.com/elee1766/shepherd/pkg/model"
 )
 
-// TelemetryStore manages telemetry.db: leases, discovered devices, DNS query log, TSDB rollups, and alerts.
+// TelemetryStore manages telemetry.db: leases, discovered devices, DNS query log, and alerts.
 type TelemetryStore struct {
 	db   *sql.DB
 	path string
@@ -324,119 +324,6 @@ func (s *TelemetryStore) PruneDNSLog(ctx context.Context, maxAge time.Duration, 
 		}
 	}
 	return nil
-}
-
-// --- Metrics TSDB ---
-
-func metricsTable(resolution string) (string, error) {
-	switch resolution {
-	case "10s":
-		return "metrics_10s", nil
-	case "1m":
-		return "metrics_1m", nil
-	case "1h":
-		return "metrics_1h", nil
-	default:
-		return "", fmt.Errorf("invalid metric resolution %q", resolution)
-	}
-}
-
-func (s *TelemetryStore) InsertMetrics(ctx context.Context, resolution string, points []model.MetricPoint) error {
-	if len(points) == 0 {
-		return nil
-	}
-	table, err := metricsTable(resolution)
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`
-		INSERT INTO %s (ts, series, label, value) VALUES (?, ?, ?, ?)
-		ON CONFLICT(series, label, ts) DO UPDATE SET value = excluded.value
-	`, table))
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	defer stmt.Close()
-	for _, p := range points {
-		if _, err := stmt.ExecContext(ctx, p.Timestamp.UTC().Unix(), p.Series, p.Label, p.Value); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func (s *TelemetryStore) QueryMetrics(ctx context.Context, resolution, series, label string, from, to time.Time) ([]model.MetricPoint, error) {
-	table, err := metricsTable(resolution)
-	if err != nil {
-		return nil, err
-	}
-	where := bqb.Optional("WHERE").
-		And("series = ?", series).
-		And("ts >= ?", from.UTC().Unix()).
-		And("ts <= ?", to.UTC().Unix())
-	if label != "" {
-		where.And("label = ?", label)
-	}
-	q, args, err := bqb.New("SELECT ts, series, label, value FROM ?", bqb.Embedded(table)).
-		Space("?", where).
-		Space("ORDER BY ts ASC").
-		ToSql()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []model.MetricPoint{}
-	for rows.Next() {
-		var p model.MetricPoint
-		var ts int64
-		if err := rows.Scan(&ts, &p.Series, &p.Label, &p.Value); err != nil {
-			return nil, err
-		}
-		p.Timestamp = time.Unix(ts, 0).UTC()
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-
-// RollupMetrics aggregates srcRes into dstRes over buckets of bucketSec and prunes old rows.
-func (s *TelemetryStore) RollupMetrics(ctx context.Context, srcRes, dstRes string, bucketSec int64, from, to time.Time) error {
-	srcTable, err := metricsTable(srcRes)
-	if err != nil {
-		return err
-	}
-	dstTable, err := metricsTable(dstRes)
-	if err != nil {
-		return err
-	}
-	q := fmt.Sprintf(`
-		INSERT INTO %s (ts, series, label, value)
-		SELECT (ts / ?) * ? AS bucket, series, label, AVG(value)
-		FROM %s
-		WHERE ts >= ? AND ts <= ?
-		GROUP BY series, label, bucket
-		ON CONFLICT(series, label, ts) DO UPDATE SET value = excluded.value
-	`, dstTable, srcTable)
-	_, err = s.db.ExecContext(ctx, q, bucketSec, bucketSec, from.UTC().Unix(), to.UTC().Unix())
-	return err
-}
-
-func (s *TelemetryStore) PruneMetrics(ctx context.Context, resolution string, olderThan time.Time) error {
-	table, err := metricsTable(resolution)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE ts < ?`, table), olderThan.UTC().Unix())
-	return err
 }
 
 // --- Alerts ---

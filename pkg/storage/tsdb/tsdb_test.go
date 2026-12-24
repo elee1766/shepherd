@@ -1,0 +1,317 @@
+package tsdb
+
+import (
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/elee1766/shepherd/pkg/model"
+)
+
+func TestCompressionRatioSubBytePerSample(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{MaxBytes: 64 << 20})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Simulate 6 hours of realistic 10-second router telemetry across 25 devices + WAN + DNS + Host:
+	// 2,160 ticks * 56 series = 120,960 samples!
+	base := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	const ticks = 2160
+	batch := make([]model.MetricPoint, 0, 64)
+
+	for i := 0; i < ticks; i++ {
+		ts := base.Add(time.Duration(i*10) * time.Second)
+		batch = batch[:0]
+
+		// WAN Rx/Tx bps & latency
+		wanRx := 45_000_000.0 + float64((i%30)*125_000)
+		wanTx := 8_200_000.0 + float64((i%15)*40_000)
+		wanLat := math.Round((11.4+math.Sin(float64(i)/20.0)*1.8)*10) / 10
+		batch = append(batch,
+			model.MetricPoint{Timestamp: ts, Series: "wan_rx_bps", Label: "eth1", Value: wanRx},
+			model.MetricPoint{Timestamp: ts, Series: "wan_tx_bps", Label: "eth1", Value: wanTx},
+			model.MetricPoint{Timestamp: ts, Series: "wan_latency_ms", Label: "eth1", Value: wanLat},
+			model.MetricPoint{Timestamp: ts, Series: "dns_qps", Label: "", Value: float64(12 + (i % 7))},
+			model.MetricPoint{Timestamp: ts, Series: "host_cpu_pct", Label: "", Value: math.Round((4.2+float64(i%5)*0.3)*10) / 10},
+			model.MetricPoint{Timestamp: ts, Series: "host_mem_pct", Label: "", Value: 38.5},
+		)
+
+		// 25 LAN devices (mix of active streaming, periodic IoT, and idle devices)
+		for d := 0; d < 25; d++ {
+			id := "dev-" + string(rune('a'+d))
+			var rx, tx float64
+			switch {
+			case d < 5: // active workstations/TVs
+				rx = float64(5_000_000 + ((i+d*7)%40)*100_000)
+				tx = float64(400_000 + ((i+d*3)%20)*12_000)
+			case d < 15: // IoT / phones with periodic small traffic
+				if (i+d)%6 == 0 {
+					rx = float64(8_000 + (d * 512))
+					tx = float64(2_000 + (d * 256))
+				}
+			default: // idle devices
+				rx = 0
+				tx = 0
+			}
+			batch = append(batch,
+				model.MetricPoint{Timestamp: ts, Series: "device_rx_bps", Label: id, Value: rx},
+				model.MetricPoint{Timestamp: ts, Series: "device_tx_bps", Label: id, Value: tx},
+			)
+		}
+
+		if err := eng.Insert(Resolution10s, batch); err != nil {
+			t.Fatalf("Insert tick %d: %v", i, err)
+		}
+	}
+
+	if err := eng.Flush(true); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	stats := eng.Stats()
+	t.Logf("TSDB stats: samples=%d blocks=%d block_bytes=%d wal_bytes=%d bytes/sample=%.3f",
+		stats.BlockSamples, stats.BlockCount, stats.BlockBytes, stats.WALBytes, stats.BytesPerSample)
+
+	if stats.BlockSamples != ticks*56 {
+		t.Fatalf("BlockSamples = %d, want %d", stats.BlockSamples, ticks*56)
+	}
+	if stats.BytesPerSample >= 1.0 {
+		t.Fatalf("expected VictoriaMetrics-class < 1.0 bytes/sample, got %.3f bytes/sample (%d bytes for %d samples)",
+			stats.BytesPerSample, stats.BlockBytes, stats.BlockSamples)
+	}
+
+	// Verify lossless query round-trip across flushed blocks.
+	got, err := eng.Query(Resolution10s, "wan_latency_ms", "eth1", base, base.Add(6*time.Hour))
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(got) != ticks {
+		t.Fatalf("Query len = %d, want %d", len(got), ticks)
+	}
+	wantLast := math.Round((11.4+math.Sin(float64(ticks-1)/20.0)*1.8)*10) / 10
+	if math.Abs(got[ticks-1].Value-wantLast) > 1e-9 {
+		t.Fatalf("last latency = %v, want %v", got[ticks-1].Value, wantLast)
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestCompressionRatioNoisyRealisticTelemetry(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{MaxBytes: 64 << 20})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Simulate 6 hours of non-periodic, pseudo-random noisy 10s router telemetry
+	// across 25 devices + WAN + DNS + Host (2,160 ticks * 56 series = 120,960 samples).
+	rng := rand.New(rand.NewPCG(42, 1337))
+	base := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
+	const ticks = 2160
+	batch := make([]model.MetricPoint, 0, 64)
+
+	wanRx := 48_000_000.0
+	wanTx := 9_500_000.0
+	wanLat := 12.0
+	cpu := 6.0
+	devRx := make([]float64, 25)
+	devTx := make([]float64, 25)
+	for d := 0; d < 5; d++ {
+		devRx[d] = 4_000_000 + float64(d)*1_500_000
+		devTx[d] = 350_000 + float64(d)*80_000
+	}
+
+	var wantLastWanLat float64
+	for i := 0; i < ticks; i++ {
+		ts := base.Add(time.Duration(i*10) * time.Second)
+		batch = batch[:0]
+
+		// Random walk + realistic per-tick jitter (non-periodic)
+		wanRx = math.Max(100_000, math.Round(wanRx+float64(rng.IntN(400_001)-200_000)))
+		wanTx = math.Max(50_000, math.Round(wanTx+float64(rng.IntN(80_001)-40_000)))
+		wanLat = math.Max(2.0, math.Round((wanLat+(rng.Float64()-0.5)*1.6)*10)/10)
+		wantLastWanLat = wanLat
+		cpu = math.Min(100, math.Max(0.5, math.Round((cpu+(rng.Float64()-0.5)*1.4)*10)/10))
+		qps := float64(8 + rng.IntN(35))
+		mem := math.Round((38.0+float64(rng.IntN(5))*0.1)*10) / 10
+
+		batch = append(batch,
+			model.MetricPoint{Timestamp: ts, Series: "wan_rx_bps", Label: "eth1", Value: wanRx},
+			model.MetricPoint{Timestamp: ts, Series: "wan_tx_bps", Label: "eth1", Value: wanTx},
+			model.MetricPoint{Timestamp: ts, Series: "wan_latency_ms", Label: "eth1", Value: wanLat},
+			model.MetricPoint{Timestamp: ts, Series: "dns_qps", Label: "", Value: qps},
+			model.MetricPoint{Timestamp: ts, Series: "host_cpu_pct", Label: "", Value: cpu},
+			model.MetricPoint{Timestamp: ts, Series: "host_mem_pct", Label: "", Value: mem},
+		)
+
+		for d := 0; d < 25; d++ {
+			id := "dev-" + string(rune('a'+d))
+			var rx, tx float64
+			switch {
+			case d < 5: // active workstations/TVs with noisy throughput jitter
+				devRx[d] = math.Max(0, math.Round(devRx[d]+float64(rng.IntN(250_001)-125_000)))
+				devTx[d] = math.Max(0, math.Round(devTx[d]+float64(rng.IntN(40_001)-20_000)))
+				rx, tx = devRx[d], devTx[d]
+			case d < 15: // IoT / phones with sporadic random bursts
+				if rng.IntN(5) == 0 {
+					rx = float64(1_000 + rng.IntN(32_000))
+					tx = float64(500 + rng.IntN(8_000))
+				}
+			default: // mostly idle devices with rare heartbeats
+				if rng.IntN(60) == 0 {
+					rx = float64(512 + rng.IntN(2048))
+					tx = float64(256 + rng.IntN(1024))
+				}
+			}
+			batch = append(batch,
+				model.MetricPoint{Timestamp: ts, Series: "device_rx_bps", Label: id, Value: rx},
+				model.MetricPoint{Timestamp: ts, Series: "device_tx_bps", Label: id, Value: tx},
+			)
+		}
+
+		if err := eng.Insert(Resolution10s, batch); err != nil {
+			t.Fatalf("Insert tick %d: %v", i, err)
+		}
+	}
+
+	if err := eng.Flush(true); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	stats := eng.Stats()
+	t.Logf("Noisy TSDB stats: samples=%d blocks=%d block_bytes=%d wal_bytes=%d bytes/sample=%.3f",
+		stats.BlockSamples, stats.BlockCount, stats.BlockBytes, stats.WALBytes, stats.BytesPerSample)
+
+	if stats.BlockSamples != ticks*56 {
+		t.Fatalf("BlockSamples = %d, want %d", stats.BlockSamples, ticks*56)
+	}
+	if stats.BytesPerSample >= 1.5 {
+		t.Fatalf("expected compact noisy telemetry < 1.5 bytes/sample, got %.3f bytes/sample (%d bytes for %d samples)",
+			stats.BytesPerSample, stats.BlockBytes, stats.BlockSamples)
+	}
+
+	got, err := eng.Query(Resolution10s, "wan_latency_ms", "eth1", base, base.Add(6*time.Hour))
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(got) != ticks || math.Abs(got[ticks-1].Value-wantLastWanLat) > 1e-9 {
+		t.Fatalf("round-trip mismatch: len=%d last=%v want=%v", len(got), got[len(got)-1].Value, wantLastWanLat)
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestWALCrashRecoveryRollupRetentionAndMaxBytesCap(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{
+		PartitionSeconds: map[string]int64{
+			Resolution10s: 600, // 10-minute blocks for fast eviction testing
+			Resolution1m:  3600,
+			Resolution1h:  86400,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// Insert 30 minutes of 10s data (3 blocks of 10m), leaving the latest block in WAL without calling Close.
+	for i := 0; i < 180; i++ {
+		ts := t0.Add(time.Duration(i*10) * time.Second)
+		err := eng.Insert(Resolution10s, []model.MetricPoint{
+			{Timestamp: ts, Series: "wan_rx_bps", Label: "eth1", Value: float64(1000 + i*10)},
+			{Timestamp: ts, Series: "ieee_float", Label: "raw", Value: math.Pi * float64(i+1) / 7.123456789},
+		})
+		if err != nil {
+			t.Fatalf("Insert %d: %v", i, err)
+		}
+	}
+
+	// Simulate an abrupt crash: append garbage torn bytes to head.wal without calling Close(), then reopen!
+	walPath := filepath.Join(dir, Resolution10s, "head.wal")
+	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open wal: %v", err)
+	}
+	_, _ = f.Write([]byte{0xde, 0xad, 0xbe, 0xef, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02})
+	_ = f.Close()
+
+	// Reopen against the same dir and verify all 180 samples survived (both flushed blocks AND WAL head).
+	eng2, err := Open(dir, Options{
+		PartitionSeconds: map[string]int64{
+			Resolution10s: 600,
+			Resolution1m:  3600,
+			Resolution1h:  86400,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer eng2.Close()
+
+	pts, err := eng2.Query(Resolution10s, "wan_rx_bps", "eth1", t0, t0.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("Query after crash recovery: %v", err)
+	}
+	if len(pts) != 180 {
+		t.Fatalf("recovered wan_rx_bps len = %d, want 180", len(pts))
+	}
+	ieeePts, err := eng2.Query(Resolution10s, "ieee_float", "raw", t0, t0.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("Query ieee_float: %v", err)
+	}
+	if len(ieeePts) != 180 || ieeePts[42].Value != math.Pi*43.0/7.123456789 {
+		t.Fatalf("IEEE-754 XOR fallback did not round-trip bit-exactly: got %v", ieeePts[42].Value)
+	}
+
+	// Rollup 10s -> 1m and verify 30 buckets with exact averages.
+	if err := eng2.Rollup(Resolution10s, Resolution1m, 60, t0, t0.Add(time.Hour)); err != nil {
+		t.Fatalf("Rollup: %v", err)
+	}
+	mPts, err := eng2.Query(Resolution1m, "wan_rx_bps", "eth1", t0, t0.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("Query 1m: %v", err)
+	}
+	if len(mPts) != 30 {
+		t.Fatalf("1m rolled len = %d, want 30", len(mPts))
+	}
+	// First minute has values 1000, 1010, 1020, 1030, 1040, 1050 -> avg = 1025.
+	if math.Abs(mPts[0].Value-1025.0) > 1e-9 {
+		t.Fatalf("first 1m bucket avg = %v, want 1025", mPts[0].Value)
+	}
+
+	// Flush all blocks and test O(1) retention pruning of the first 10 minutes.
+	if err := eng2.Flush(true); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := eng2.Prune(Resolution10s, t0.Add(10*time.Minute)); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	afterPrune, err := eng2.Query(Resolution10s, "wan_rx_bps", "eth1", t0, t0.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("Query after prune: %v", err)
+	}
+	if len(afterPrune) != 120 {
+		t.Fatalf("after 10m prune len = %d, want 120", len(afterPrune))
+	}
+
+	// Test hard MaxBytes cap evicts oldest blocks cleanly.
+	beforeBytes := eng2.DiskUsageBytes()
+	evicted, err := eng2.EnforceMaxBytes(beforeBytes / 2)
+	if err != nil {
+		t.Fatalf("EnforceMaxBytes: %v", err)
+	}
+	if evicted == 0 || eng2.DiskUsageBytes() > beforeBytes/2 {
+		t.Fatalf("EnforceMaxBytes failed: before=%d after=%d evicted=%d", beforeBytes, eng2.DiskUsageBytes(), evicted)
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/elee1766/shepherd/pkg/control/monitor"
 	"github.com/elee1766/shepherd/pkg/control/registry"
 	"github.com/elee1766/shepherd/pkg/storage/store"
+	"github.com/elee1766/shepherd/pkg/storage/tsdb"
 )
 
 type scriptedConntrack struct {
@@ -175,11 +176,18 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 		"93.184.216.34": "example.com",
 	}
 
+	eng, err := tsdb.Open(t.TempDir(), tsdb.Options{})
+	if err != nil {
+		t.Fatalf("open tsdb: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
 	dnsCalls := 0
 	svc := monitor.NewService(monitor.Options{
 		Registry:  reg,
 		Stores:    st,
 		Bus:       evBus,
+		TSDB:      metrics.NewTSDB(eng, metrics.TSDBConfig{}),
 		Conntrack: ct,
 		Host:      hr,
 		WAN:       wp,

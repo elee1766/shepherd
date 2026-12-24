@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	sdns "github.com/elee1766/shepherd/pkg/dataplane/dns"
 	"github.com/elee1766/shepherd/pkg/dataplane/ra"
 	"github.com/elee1766/shepherd/pkg/storage/store"
+	"github.com/elee1766/shepherd/pkg/storage/tsdb"
 	"github.com/elee1766/shepherd/pkg/support/bus"
 	"github.com/elee1766/shepherd/pkg/support/lifecycle"
 	"github.com/elee1766/shepherd/pkg/transport/api"
@@ -73,6 +75,7 @@ var coreModule = fx.Module("core",
 		newLogger,
 		newEventBus,
 		newStores,
+		newTSDBEngine,
 		newRegistry,
 		newAuthService,
 		newDrainRegistry,
@@ -105,6 +108,19 @@ func newStores(lc fx.Lifecycle, opts Options) (*store.Stores, error) {
 		},
 	})
 	return stores, nil
+}
+
+func newTSDBEngine(lc fx.Lifecycle, opts Options) (*tsdb.Engine, error) {
+	eng, err := tsdb.Open(filepath.Join(opts.DataDir, "tsdb"), tsdb.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("open tsdb: %w", err)
+	}
+	lc.Append(fx.Hook{
+		OnStop: func(context.Context) error {
+			return eng.Close()
+		},
+	})
+	return eng, nil
 }
 
 func newRegistry(stores *store.Stores, evBus *bus.Bus) (*registry.Manager, error) {
@@ -410,25 +426,25 @@ var telemetryModule = fx.Module("telemetry",
 	fx.Invoke(func(*alerts.Engine) {}),
 )
 
-func newTSDB(lc fx.Lifecycle, stores *store.Stores, logger *slog.Logger) *metrics.TSDB {
-	tsdb := metrics.NewTSDB(stores.Telemetry, metrics.TSDBConfig{Logger: logger})
+func newTSDB(lc fx.Lifecycle, engine *tsdb.Engine, logger *slog.Logger) *metrics.TSDB {
+	t := metrics.NewTSDB(engine, metrics.TSDBConfig{Logger: logger})
 	var cancel context.CancelFunc
 	lc.Append(fx.Hook{
 		OnStart: func(context.Context) error {
 			var runCtx context.Context
 			runCtx, cancel = context.WithCancel(context.Background())
-			tsdb.Start(runCtx)
+			t.Start(runCtx)
 			return nil
 		},
 		OnStop: func(context.Context) error {
 			if cancel != nil {
 				cancel()
 			}
-			tsdb.Stop()
+			t.Stop()
 			return nil
 		},
 	})
-	return tsdb
+	return t
 }
 
 func newMonitorService(

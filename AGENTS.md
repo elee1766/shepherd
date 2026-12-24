@@ -9,6 +9,7 @@ Unified router control plane (DHCPv4/v6, IPv6 RA, DNS/DoH/DoT + adblocking, moni
 - `pkg/model/` — pure domain types, constants, and invariants (zero internal imports).
 - `pkg/support/` — cross-cutting runtime primitives (`bus`, `lifecycle` FD handoff).
 - `pkg/storage/store/` — SQLite `ConfigStore` & `TelemetryStore` using embedded `goose/v3` SQL migrations and `bqb` dynamic queries.
+- `pkg/storage/tsdb/` — pure-Go embedded columnar delta-of-delta + `zstd` TSDB (`10s`/`1m`/`1h` tiers) with crash-safe WAL, O(1) file-based retention, and hard `MaxBytes` cap.
 - `pkg/dataplane/` — packet-level router servers (`dhcp4`, `dhcp6`, `ra`, `dns`, `discovery`).
 - `pkg/control/` — business engines (`registry`, `reconcile`, `monitor`, `metrics`, `topology`, `alerts`, `auth`) and Uber `fx` service composition (`daemon`).
 - `pkg/transport/` — external interfaces: `api` (`huma/v2` OpenAPI 3.1 + WS + SPA) and `cli` (`alecthomas/kong`, never imports `pkg/control/daemon`).

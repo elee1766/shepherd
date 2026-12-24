@@ -5,33 +5,31 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/elee1766/shepherd/pkg/control/metrics"
 	"github.com/elee1766/shepherd/pkg/model"
-	"github.com/elee1766/shepherd/pkg/storage/store"
+	"github.com/elee1766/shepherd/pkg/storage/tsdb"
 )
 
-func openTestStores(t *testing.T) *store.Stores {
+func openTestTSDBEngine(t *testing.T) *tsdb.Engine {
 	t.Helper()
-	dir := t.TempDir()
-	st, err := store.OpenPaths(context.Background(), filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	eng, err := tsdb.Open(t.TempDir(), tsdb.Options{})
 	if err != nil {
-		t.Fatalf("open stores: %v", err)
+		t.Fatalf("open tsdb: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
+	t.Cleanup(func() { _ = eng.Close() })
+	return eng
 }
 
 func ptrFloat(v float64) *float64 { return &v }
 
 func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStores(t)
-	tsdb := metrics.NewTSDB(st.Telemetry, metrics.TSDBConfig{})
+	eng := openTestTSDBEngine(t)
+	ts := metrics.NewTSDB(eng, metrics.TSDBConfig{})
 
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	snap := metrics.SampleSnapshot{
@@ -51,7 +49,7 @@ func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 		HostCPUPct:    ptrFloat(23.4),
 		HostMemPct:    ptrFloat(51.8),
 	}
-	if err := tsdb.RecordSnapshot(ctx, snap); err != nil {
+	if err := ts.RecordSnapshot(ctx, snap); err != nil {
 		t.Fatalf("RecordSnapshot: %v", err)
 	}
 
@@ -76,7 +74,7 @@ func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 	}
 
 	for _, tc := range checks {
-		pts, err := tsdb.Query(ctx, metrics.Resolution10s, tc.series, tc.label, now.Add(-time.Minute), now.Add(time.Minute))
+		pts, err := ts.Query(ctx, metrics.Resolution10s, tc.series, tc.label, now.Add(-time.Minute), now.Add(time.Minute))
 		if err != nil {
 			t.Fatalf("Query(%s, %s): %v", tc.series, tc.label, err)
 		}
@@ -91,8 +89,8 @@ func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 
 func TestTSDBRollupAndRetention(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStores(t)
-	tsdb := metrics.NewTSDB(st.Telemetry, metrics.TSDBConfig{})
+	eng := openTestTSDBEngine(t)
+	ts := metrics.NewTSDB(eng, metrics.TSDBConfig{})
 
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 
@@ -115,36 +113,36 @@ func TestTSDBRollupAndRetention(t *testing.T) {
 		Label:     "eth1",
 		Value:     999,
 	})
-	if err := tsdb.Record(ctx, pts10s); err != nil {
+	if err := ts.Record(ctx, pts10s); err != nil {
 		t.Fatalf("Record 10s: %v", err)
 	}
 
 	// 2. Insert a 1m sample older than 7d (now - 8d) and verify it rolls into 1h before being pruned from 1m.
 	expired1m := now.Add(-8 * 24 * time.Hour)
-	if err := st.Telemetry.InsertMetrics(ctx, metrics.Resolution1m, []model.MetricPoint{
+	if err := eng.Insert(metrics.Resolution1m, []model.MetricPoint{
 		{Timestamp: expired1m, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 500},
 		{Timestamp: expired1m.Add(5 * time.Minute), Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 700},
 	}); err != nil {
-		t.Fatalf("InsertMetrics 1m: %v", err)
+		t.Fatalf("Insert 1m: %v", err)
 	}
 
 	// 3. Insert 1h samples: one older than 90d (should be pruned) and one at 89d (should remain).
 	expired1h := now.Add(-91 * 24 * time.Hour)
 	kept1h := now.Add(-89 * 24 * time.Hour)
-	if err := st.Telemetry.InsertMetrics(ctx, metrics.Resolution1h, []model.MetricPoint{
+	if err := eng.Insert(metrics.Resolution1h, []model.MetricPoint{
 		{Timestamp: expired1h, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 111},
 		{Timestamp: kept1h, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 222},
 	}); err != nil {
-		t.Fatalf("InsertMetrics 1h: %v", err)
+		t.Fatalf("Insert 1h: %v", err)
 	}
 
 	// Execute rollup & retention pass
-	if err := tsdb.RunRollup(ctx, now); err != nil {
+	if err := ts.RunRollup(ctx, now); err != nil {
 		t.Fatalf("RunRollup: %v", err)
 	}
 
 	// Verify 10s pruned >24h: only the 6 recent samples should remain
-	got10s, err := tsdb.Query(ctx, metrics.Resolution10s, metrics.SeriesWANRxBps, "eth1", now.Add(-100*24*time.Hour), now)
+	got10s, err := ts.Query(ctx, metrics.Resolution10s, metrics.SeriesWANRxBps, "eth1", now.Add(-100*24*time.Hour), now)
 	if err != nil {
 		t.Fatalf("query 10s: %v", err)
 	}
@@ -154,7 +152,7 @@ func TestTSDBRollupAndRetention(t *testing.T) {
 
 	// Verify 1m has both the 11:59 bucket (AVG=35) and the rolled-up 25h-ago bucket (999),
 	// while the 8d-old 1m samples were pruned.
-	got1m, err := tsdb.Query(ctx, metrics.Resolution1m, metrics.SeriesWANRxBps, "eth1", now.Add(-100*24*time.Hour), now)
+	got1m, err := ts.Query(ctx, metrics.Resolution1m, metrics.SeriesWANRxBps, "eth1", now.Add(-100*24*time.Hour), now)
 	if err != nil {
 		t.Fatalf("query 1m: %v", err)
 	}
@@ -170,7 +168,7 @@ func TestTSDBRollupAndRetention(t *testing.T) {
 
 	// Verify 1h has: kept1h (222), 8d-ago bucket (AVG(500,700)=600), 25h-ago bucket (999), and 11:00 bucket (35).
 	// The 91d-old sample must be pruned!
-	got1h, err := tsdb.Query(ctx, metrics.Resolution1h, metrics.SeriesWANRxBps, "eth1", now.Add(-100*24*time.Hour), now)
+	got1h, err := ts.Query(ctx, metrics.Resolution1h, metrics.SeriesWANRxBps, "eth1", now.Add(-100*24*time.Hour), now)
 	if err != nil {
 		t.Fatalf("query 1h: %v", err)
 	}
