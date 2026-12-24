@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 
 	"github.com/elee1766/shepherd/pkg/model"
 )
@@ -167,9 +168,14 @@ func truncateAndSyncWAL(path string, validOff int64) error {
 // reset atomically replaces the WAL with only the remaining unflushed head points.
 // On any error, w.f remains open and valid.
 func (w *walFile) reset(remaining []model.MetricPoint) error {
-	tmpPath := w.path + ".tmp"
-	nf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_RDWR|os.O_APPEND, 0o644)
+	nf, err := os.CreateTemp(filepath.Dir(w.path), ".head.wal.*.tmp")
 	if err != nil {
+		return err
+	}
+	tmpPath := nf.Name()
+	if err := nf.Chmod(0o644); err != nil {
+		_ = nf.Close()
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	nw := &walFile{path: tmpPath, f: nf}

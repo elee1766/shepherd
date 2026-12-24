@@ -731,3 +731,65 @@ func TestInheritedOpenPreservesTmpAndCloseWithoutFlushKeepsParentWAL(t *testing.
 		t.Fatalf("expected 2 durable parent points after child rollback, got %d: %+v", len(pts), pts)
 	}
 }
+
+func TestReloadPicksUpParentFlushAndLiveWALInode(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("parent Open: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(10 * time.Second)
+	if err := parent.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: now, Series: "wan_rx_bps", Label: "eth0", Value: 100},
+	}); err != nil {
+		t.Fatalf("parent Insert 1: %v", err)
+	}
+
+	// Child opens inherited while parent is still alive.
+	child, err := Open(dir, Options{Inherited: true})
+	if err != nil {
+		t.Fatalf("child Open(Inherited): %v", err)
+	}
+
+	// Parent flushes a .tsb block (replacing head.wal inode) and appends another point,
+	// then exits via CloseWithoutFlush (mirroring upgrade drain).
+	if err := parent.Flush(true); err != nil {
+		t.Fatalf("parent Flush: %v", err)
+	}
+	if err := parent.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: now.Add(10 * time.Second), Series: "wan_rx_bps", Label: "eth0", Value: 200},
+	}); err != nil {
+		t.Fatalf("parent Insert 2: %v", err)
+	}
+	if err := parent.CloseWithoutFlush(); err != nil {
+		t.Fatalf("parent CloseWithoutFlush: %v", err)
+	}
+
+	// Child reloads after parent exit, then writes a new point and crashes (CloseWithoutFlush).
+	if err := child.Reload(); err != nil {
+		t.Fatalf("child Reload: %v", err)
+	}
+	if err := child.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: now.Add(20 * time.Second), Series: "wan_rx_bps", Label: "eth0", Value: 300},
+	}); err != nil {
+		t.Fatalf("child Insert: %v", err)
+	}
+	if err := child.CloseWithoutFlush(); err != nil {
+		t.Fatalf("child CloseWithoutFlush: %v", err)
+	}
+
+	// Reopening from disk must see ALL 3 points (parent .tsb block + parent late WAL + child WAL)!
+	reopened, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	pts, err := reopened.Query(Resolution10s, "wan_rx_bps", "eth0", now.Add(-time.Minute), now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(pts) != 3 || pts[0].Value != 100 || pts[1].Value != 200 || pts[2].Value != 300 {
+		t.Fatalf("expected [100, 200, 300] after Reload handoff, got %+v", pts)
+	}
+}

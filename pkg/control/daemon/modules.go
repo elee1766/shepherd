@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.uber.org/fx"
@@ -1008,6 +1010,7 @@ func runHTTPServer(
 	opts Options,
 	apiSrv *api.Server,
 	dnsSrv *sdns.Server,
+	tsdbEng *tsdb.Engine,
 	upgMgr *lifecycle.UpgradeManager,
 	drainer *drainRegistry,
 	fatal *fatalErrSink,
@@ -1015,9 +1018,10 @@ func runHTTPServer(
 	logger *slog.Logger,
 ) {
 	var (
-		httpSrv *http.Server
-		httpLn  net.Listener
-		cancel  context.CancelFunc
+		httpSrv     *http.Server
+		httpLn      net.Listener
+		cancel      context.CancelFunc
+		handoffDone chan struct{}
 	)
 
 	lc.Append(fx.Hook{
@@ -1055,6 +1059,27 @@ func runHTTPServer(
 
 			if err := upgMgr.MarkReady(); err != nil {
 				logger.Warn("failed to signal upgrade readiness to parent", "err", err)
+			} else if upgMgr.IsInherited() {
+				// Wait asynchronously for the draining parent process to exit before
+				// reloading TSDB (picking up any late parent writes/flushes and the
+				// live head.wal inode) and starting child TSDB/monitor writers.
+				handoffDone = make(chan struct{})
+				go func() {
+					defer close(handoffDone)
+					if payload, ok := upgMgr.InheritedPayload(); ok && payload.ParentPID > 0 {
+						waitForParentExit(runCtx, payload.ParentPID, 12*time.Second)
+					}
+					if runCtx.Err() != nil {
+						return
+					}
+					if err := tsdbEng.Reload(); err != nil {
+						logger.Warn("failed to reload tsdb after upgrade parent exit", "err", err)
+					}
+					if runCtx.Err() != nil {
+						return
+					}
+					drainer.MarkReady()
+				}()
 			} else {
 				drainer.MarkReady()
 			}
@@ -1068,6 +1093,9 @@ func runHTTPServer(
 			if cancel != nil {
 				cancel()
 			}
+			if handoffDone != nil {
+				<-handoffDone
+			}
 			if httpSrv == nil {
 				return nil
 			}
@@ -1078,4 +1106,40 @@ func runHTTPServer(
 			return err
 		},
 	})
+}
+
+func waitForParentExit(ctx context.Context, pid int, timeout time.Duration) {
+	if pid <= 0 || isProcessGone(pid) {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if isProcessGone(pid) || time.Now().After(deadline) {
+				return
+			}
+		}
+	}
+}
+
+func isProcessGone(pid int) bool {
+	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	if idx := strings.LastIndexByte(string(statBytes), ')'); idx >= 0 && idx+2 < len(statBytes) {
+		state := statBytes[idx+2]
+		if state == 'Z' || state == 'X' {
+			return true
+		}
+	}
+	return false
 }

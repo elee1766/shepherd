@@ -691,6 +691,39 @@ func (e *Engine) CloseWithoutFlush() error {
 	return firstErr
 }
 
+// Reload re-scans on-disk .tsb blocks, removes orphan *.tmp files, replays the
+// current head.wal, and reopens head.wal on the live inode across all tiers.
+// Used by an inherited upgrade child once the parent daemon has exited so any
+// late parent writes/flushes are visible and child writes never go to an unlinked WAL.
+func (e *Engine) Reload() error {
+	if e == nil {
+		return nil
+	}
+	for _, res := range []string{Resolution10s, Resolution1m, Resolution1h} {
+		t, ok := e.tiers[res]
+		if !ok {
+			continue
+		}
+		t.mu.Lock()
+		fresh, err := openTier(t.dir, t.name, t.partSec, false)
+		if err != nil {
+			t.mu.Unlock()
+			return err
+		}
+		oldWAL := t.wal
+		t.wal = fresh.wal
+		t.head = fresh.head
+		t.headMaxPart = fresh.headMaxPart
+		t.blocks = fresh.blocks
+		t.seq = fresh.seq
+		t.mu.Unlock()
+		if oldWAL != nil {
+			_ = oldWAL.close()
+		}
+	}
+	return nil
+}
+
 func unixTimeUTC(sec int64) time.Time {
 	return time.Unix(sec, 0).UTC()
 }

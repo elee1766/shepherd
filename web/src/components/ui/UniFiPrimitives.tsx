@@ -1,6 +1,44 @@
-import { useFocusTrap, useHotkeys } from '@mantine/hooks'
+import { useFocusTrap } from '@mantine/hooks'
 import { AlertTriangle, Search, X } from 'lucide-react'
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+
+const escapeOverlayStack: Array<{ id: symbol; onClose: () => void }> = []
+
+function handleEscapeOverlayKeyDown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || escapeOverlayStack.length === 0) return
+  const top = escapeOverlayStack[escapeOverlayStack.length - 1]
+  e.preventDefault()
+  top.onClose()
+}
+
+function useEscapeOverlay(open: boolean, onClose: () => void) {
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+
+  useEffect(() => {
+    if (!open) return
+    const entry = {
+      id: Symbol('escape-overlay'),
+      onClose: () => onCloseRef.current(),
+    }
+    const wasEmpty = escapeOverlayStack.length === 0
+    escapeOverlayStack.push(entry)
+    if (wasEmpty) {
+      window.addEventListener('keydown', handleEscapeOverlayKeyDown)
+    }
+    return () => {
+      const idx = escapeOverlayStack.findIndex((item) => item.id === entry.id)
+      if (idx !== -1) {
+        escapeOverlayStack.splice(idx, 1)
+      }
+      if (escapeOverlayStack.length === 0) {
+        window.removeEventListener('keydown', handleEscapeOverlayKeyDown)
+      }
+    }
+  }, [open])
+}
 
 export function Panel({
   title,
@@ -180,7 +218,7 @@ export function InspectorDrawer({
   children: React.ReactNode
 }) {
   const trapRef = useFocusTrap(open)
-  useHotkeys(open ? [['Escape', onClose]] : [], [])
+  useEscapeOverlay(open, onClose)
 
   if (!open) return null
 
@@ -246,7 +284,7 @@ export function ModalDialog({
   children: React.ReactNode
 }) {
   const trapRef = useFocusTrap(open)
-  useHotkeys(open ? [['Escape', onClose]] : [], [])
+  useEscapeOverlay(open, onClose)
 
   if (!open) return null
 
@@ -310,7 +348,7 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState('')
   const trapRef = useFocusTrap(open)
-  useHotkeys(open ? [['Escape', onClose]] : [], [])
+  useEscapeOverlay(open, onClose)
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
