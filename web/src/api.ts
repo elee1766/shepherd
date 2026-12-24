@@ -159,11 +159,24 @@ export function getErrorMessage(err: unknown, fallback: string): string {
   return fallback
 }
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+function notifyUnauthorized(status: number, url?: string): void {
+  if (status !== 401) return
+  if (url && /\/api\/v1\/auth\/(login|setup|status|logout)(?:\?|$)/.test(url)) return
+  unauthorizedHandler?.()
+}
+
 export async function unwrap<T>(
   promise: Promise<{ data?: T; error?: unknown; response: Response }>,
 ): Promise<T> {
   const { data, error, response } = await promise
   if (error !== undefined || !response.ok) {
+    notifyUnauthorized(response.status, response.url)
     throw new Error(formatAPIError(error, response))
   }
   return data as T
@@ -367,6 +380,7 @@ export const api = {
       const res = await fetch('/api/v1/state?format=yaml', { credentials: 'include' })
       const text = await res.text()
       if (!res.ok) {
+        notifyUnauthorized(res.status, res.url)
         let parsed: unknown = text
         try {
           parsed = JSON.parse(text)
@@ -397,6 +411,7 @@ export const api = {
         if (errors) return { valid: false, errors }
       }
       if (!res.ok) {
+        notifyUnauthorized(res.status, res.url)
         throw new Error(formatAPIError(body, res))
       }
       const parsed = body as PlanStateResponse
@@ -426,6 +441,7 @@ export const api = {
         if (errors) return { ok: false, errors }
       }
       if (!res.ok) {
+        notifyUnauthorized(res.status, res.url)
         throw new Error(formatAPIError(body, res))
       }
       return { ok: true, result: body as ApplyStateResponse }
@@ -440,6 +456,7 @@ export const api = {
     async downloadBackup(): Promise<{ blob: Blob; filename: string }> {
       const res = await fetch('/api/v1/system/backup', { credentials: 'include' })
       if (!res.ok) {
+        notifyUnauthorized(res.status, res.url)
         const text = await res.text().catch(() => '')
         let parsed: unknown = text
         try {

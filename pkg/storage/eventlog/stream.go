@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,7 @@ func openStream[R timestampedRow](dir, name string, flushRows int, level zstd.Le
 	}
 
 	var files []fileMeta
+	var maxSeq uint64
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -89,6 +91,9 @@ func openStream[R timestampedRow](dir, name string, flushRows int, level zstd.Le
 			if !strings.HasSuffix(pe.Name(), ".parquet") {
 				continue
 			}
+			if seq := parseSeqSuffix(pe.Name(), ".parquet"); seq > maxSeq {
+				maxSeq = seq
+			}
 			fm, err := inspectParquetFile(full, day)
 			if err != nil {
 				continue
@@ -99,9 +104,12 @@ func openStream[R timestampedRow](dir, name string, flushRows int, level zstd.Le
 	sortFiles(files)
 
 	walPath := filepath.Join(dir, "head.wal")
-	replayed, err := replayWAL[R](walPath)
+	replayed, validOff, err := replayWAL[R](walPath)
 	if err != nil {
 		return nil, fmt.Errorf("eventlog: replay %s wal: %w", name, err)
+	}
+	if err := truncateAndSyncWAL(walPath, validOff); err != nil {
+		return nil, fmt.Errorf("eventlog: truncate %s wal: %w", name, err)
 	}
 	wal, err := openWAL[R](walPath)
 	if err != nil {
@@ -116,6 +124,7 @@ func openStream[R timestampedRow](dir, name string, flushRows int, level zstd.Le
 		wal:       wal,
 		pending:   replayed,
 		files:     files,
+		seq:       maxSeq,
 	}, nil
 }
 
@@ -191,6 +200,8 @@ func (s *stream[R]) flushLocked() error {
 	}
 	sort.Strings(days)
 
+	flushedDays := make(map[string]struct{}, len(days))
+	var flushErr error
 	for _, day := range days {
 		rows := byDay[day]
 		sort.SliceStable(rows, func(i, j int) bool {
@@ -199,7 +210,8 @@ func (s *stream[R]) flushLocked() error {
 
 		partDir := filepath.Join(s.dir, "dt="+day)
 		if err := os.MkdirAll(partDir, 0o755); err != nil {
-			return err
+			flushErr = err
+			break
 		}
 
 		s.seq++
@@ -209,7 +221,8 @@ func (s *stream[R]) flushLocked() error {
 
 		size, err := writeParquetFile(finalPath, rows, s.zstdLevel)
 		if err != nil {
-			return err
+			flushErr = err
+			break
 		}
 		s.files = append(s.files, fileMeta{
 			Path:      finalPath,
@@ -217,11 +230,27 @@ func (s *stream[R]) flushLocked() error {
 			RowCount:  int64(len(rows)),
 			SizeBytes: size,
 		})
+		flushedDays[day] = struct{}{}
 	}
-	sortFiles(s.files)
+	if len(flushedDays) > 0 {
+		sortFiles(s.files)
+	}
+	if flushErr != nil {
+		if len(flushedDays) > 0 {
+			var rem []R
+			for _, day := range days {
+				if _, ok := flushedDays[day]; !ok {
+					rem = append(rem, byDay[day]...)
+				}
+			}
+			s.pending = rem
+			_ = s.wal.reset(rem)
+		}
+		return flushErr
+	}
 
 	s.pending = nil
-	return s.wal.reset()
+	return s.wal.reset(nil)
 }
 
 func writeParquetFile[R timestampedRow](path string, rows []R, level zstd.Level) (int64, error) {
@@ -395,17 +424,25 @@ func (s *stream[R]) prune(before time.Time) (int, error) {
 		}
 		if trimmed {
 			s.pending = rem
-			if err := s.wal.reset(); err != nil {
+			if err := s.wal.reset(rem); err != nil {
 				return removedFiles, err
-			}
-			if len(rem) > 0 {
-				if err := s.wal.appendBatch(rem); err != nil {
-					return removedFiles, err
-				}
 			}
 		}
 	}
 	return removedFiles, nil
+}
+
+func parseSeqSuffix(name, ext string) uint64 {
+	base := strings.TrimSuffix(name, ext)
+	idx := strings.LastIndexByte(base, '-')
+	if idx < 0 || idx+1 >= len(base) {
+		return 0
+	}
+	seq, err := strconv.ParseUint(base[idx+1:], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return seq
 }
 
 func (s *stream[R]) evictOldest(maxTotalBytes int64, otherBytes int64) int {

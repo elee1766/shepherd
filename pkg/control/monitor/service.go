@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"sort"
@@ -45,6 +46,7 @@ type Options struct {
 	IsDeviceOnline     func(deviceID string) bool
 	EBPFStatusFunc     func() EBPFStatus
 	InfraTelemetryFunc func() InfraTelemetrySnapshot
+	LocalAddrsFunc     func() ([]netip.Addr, error)
 
 	TrafficInterval  time.Duration
 	WANProbeInterval time.Duration
@@ -101,6 +103,7 @@ type Service struct {
 	isDeviceOnline func(deviceID string) bool
 	ebpfStatusFn   func() EBPFStatus
 	infraTeleFn    func() InfraTelemetrySnapshot
+	localAddrsFn   func() ([]netip.Addr, error)
 
 	trafficInterval  time.Duration
 	wanProbeInterval time.Duration
@@ -110,6 +113,12 @@ type Service struct {
 	// Previous sample baselines for delta calculation
 	hasTrafficSample bool
 	lastTrafficAt    time.Time
+	hasFlowsSample   bool
+	lastFlowsAt      time.Time
+	hasDropsSample   bool
+	lastDropsAt      time.Time
+	hasHostSample    bool
+	lastHostAt       time.Time
 	prevFlows        map[flowKey]flowPrev
 	devTotals        map[string]*devTotals
 	prevIface        map[string]ifacePrev
@@ -118,8 +127,9 @@ type Service struct {
 	prevCPU          RawCPUStats
 	hasRetrans       bool
 	prevRetrans      uint64
-	hasDNS           bool
-	prevDNSTotal     uint64
+	hasDNS         bool
+	prevDNSTotal   uint64
+	prevDNSBlocked uint64
 
 	// Latest snapshots served via API & Prometheus
 	overview    OverviewSnapshot
@@ -159,6 +169,11 @@ func NewService(opts Options) *Service {
 		opts.WANProbeInterval = defaultWANProbeInterval
 	}
 
+	localAddrsFn := opts.LocalAddrsFunc
+	if localAddrsFn == nil {
+		localAddrsFn = collectLocalInterfaceAddrs
+	}
+
 	s := &Service{
 		reg:              opts.Registry,
 		stores:           opts.Stores,
@@ -175,6 +190,7 @@ func NewService(opts Options) *Service {
 		isDeviceOnline:   opts.IsDeviceOnline,
 		ebpfStatusFn:     opts.EBPFStatusFunc,
 		infraTeleFn:      opts.InfraTelemetryFunc,
+		localAddrsFn:     localAddrsFn,
 		trafficInterval:  opts.TrafficInterval,
 		wanProbeInterval: opts.WANProbeInterval,
 		prevFlows:        make(map[flowKey]flowPrev),
@@ -396,22 +412,32 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 
 	// Build IP -> device metadata index and known device directory.
 	ipToDevID, devIndex := s.buildDeviceIndex(st, leases, discovered)
-	lanPrefixes, gatewayIPs := extractLANPrefixes(st)
+	var localAddrs []netip.Addr
+	if s.localAddrsFn != nil {
+		if addrs, err := s.localAddrsFn(); err == nil {
+			localAddrs = addrs
+		}
+	}
+	lanPrefixes, gatewayIPs := extractLANPrefixes(st, localAddrs)
 
 	// Read raw eBPF flow, kernel drop, and host telemetry outside the lock.
 	var flowEntries []FlowSnapshot
+	haveFlows := false
 	if s.flows != nil {
 		if entries, err := s.flows.ReadFlows(ctx); err == nil {
 			flowEntries = entries
+			haveFlows = true
 		} else {
 			s.logger.Debug("ebpf flow read failed", "err", err)
 		}
 	}
 
 	var dropEntries []KernelDropStat
+	haveDrops := false
 	if s.drops != nil {
 		if drops, err := s.drops.ReadDrops(ctx); err == nil {
 			dropEntries = drops
+			haveDrops = true
 		} else {
 			s.logger.Debug("ebpf drop read failed", "err", err)
 		}
@@ -463,123 +489,174 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	}
 
 	// 1. Attribute eBPF flows & deltas to devices and protocols.
-	nextPrevFlows := make(map[flowKey]flowPrev, len(flowEntries))
 	devDeltaRx := make(map[string]uint64)
 	devDeltaTx := make(map[string]uint64)
-	devFlowLists := make(map[string][]FlowRecord)
-	protoAgg := make(map[string]*ProtocolTrafficStat)
+	var devFlowLists map[string][]FlowRecord
+	var protocols []ProtocolTrafficStat
+	flowDt := 0.0
 
-	for _, e := range flowEntries {
-		fk := flowKey{
-			family:  e.Family,
-			proto:   e.Protocol,
-			srcIP:   e.SrcIP,
-			srcPort: e.SrcPort,
-			dstIP:   e.DstIP,
-			dstPort: e.DstPort,
+	if haveFlows {
+		if s.hasFlowsSample {
+			flowDt = now.Sub(s.lastFlowsAt).Seconds()
+			if flowDt < 0 {
+				flowDt = 0
+			}
 		}
-		nextPrevFlows[fk] = flowPrev{rxBytes: e.RxBytes, txBytes: e.TxBytes}
 
-		var dRx, dTx uint64
-		if prev, existed := s.prevFlows[fk]; existed {
-			if e.RxBytes >= prev.rxBytes {
-				dRx = e.RxBytes - prev.rxBytes
+		nextPrevFlows := make(map[flowKey]flowPrev, len(flowEntries))
+		presentFlows := make(map[flowKey]struct{}, len(flowEntries))
+		for _, e := range flowEntries {
+			presentFlows[flowKey{
+				family:  e.Family,
+				proto:   e.Protocol,
+				srcIP:   e.SrcIP,
+				srcPort: e.SrcPort,
+				dstIP:   e.DstIP,
+				dstPort: e.DstPort,
+			}] = struct{}{}
+		}
+
+		devFlowLists = make(map[string][]FlowRecord)
+		protoAgg := make(map[string]*ProtocolTrafficStat)
+		seenProtoPair := make(map[flowKey]struct{}, len(flowEntries))
+
+		for _, e := range flowEntries {
+			fk := flowKey{
+				family:  e.Family,
+				proto:   e.Protocol,
+				srcIP:   e.SrcIP,
+				srcPort: e.SrcPort,
+				dstIP:   e.DstIP,
+				dstPort: e.DstPort,
+			}
+			revKey := flowKey{
+				family:  e.Family,
+				proto:   e.Protocol,
+				srcIP:   e.DstIP,
+				srcPort: e.DstPort,
+				dstIP:   e.SrcIP,
+				dstPort: e.SrcPort,
+			}
+			_, hasReciprocal := presentFlows[revKey]
+			if revKey == fk {
+				hasReciprocal = false
+			}
+
+			nextPrevFlows[fk] = flowPrev{rxBytes: e.RxBytes, txBytes: e.TxBytes}
+
+			var dRx, dTx uint64
+			if prev, existed := s.prevFlows[fk]; existed {
+				if e.RxBytes >= prev.rxBytes {
+					dRx = e.RxBytes - prev.rxBytes
+				} else {
+					dRx = e.RxBytes
+				}
+				if e.TxBytes >= prev.txBytes {
+					dTx = e.TxBytes - prev.txBytes
+				} else {
+					dTx = e.TxBytes
+				}
 			} else {
 				dRx = e.RxBytes
-			}
-			if e.TxBytes >= prev.txBytes {
-				dTx = e.TxBytes - prev.txBytes
-			} else {
 				dTx = e.TxBytes
 			}
-		} else {
-			dRx = e.RxBytes
-			dTx = e.TxBytes
-		}
 
-		srcDevID := resolveIPToDevice(e.SrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
-		dstDevID := resolveIPToDevice(e.DstIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
+			srcDevID := resolveIPToDevice(e.SrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
+			dstDevID := resolveIPToDevice(e.DstIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
 
-		protoName := protoToString(e.Protocol)
-		appProto := classifyAppProtocol(e.Protocol, e.SrcPort, e.DstPort)
-		flowRxBps := bytesToBps(dRx, dt)
-		flowTxBps := bytesToBps(dTx, dt)
+			protoName := protoToString(e.Protocol)
+			appProto := classifyAppProtocol(e.Protocol, e.SrcPort, e.DstPort)
+			flowRxBps := bytesToBps(dRx, flowDt)
+			flowTxBps := bytesToBps(dTx, flowDt)
 
-		pa := protoAgg[appProto]
-		if pa == nil {
-			pa = &ProtocolTrafficStat{Protocol: appProto}
-			protoAgg[appProto] = pa
-		}
-		pa.RxBps += flowRxBps
-		pa.TxBps += flowTxBps
-		pa.RxBytes += e.RxBytes
-		pa.TxBytes += e.TxBytes
-		pa.Flows++
-
-		if srcDevID != "" {
-			devDeltaRx[srcDevID] += dRx
-			devDeltaTx[srcDevID] += dTx
-			var dstDomain string
-			if s.domainLookup != nil && e.DstIP != "" {
-				dstDomain = s.domainLookup(e.DstIP)
+			if _, seen := seenProtoPair[fk]; !seen {
+				seenProtoPair[fk] = struct{}{}
+				if hasReciprocal {
+					seenProtoPair[revKey] = struct{}{}
+				}
+				pa := protoAgg[appProto]
+				if pa == nil {
+					pa = &ProtocolTrafficStat{Protocol: appProto}
+					protoAgg[appProto] = pa
+				}
+				pa.RxBps += flowRxBps
+				pa.TxBps += flowTxBps
+				pa.RxBytes += e.RxBytes
+				pa.TxBytes += e.TxBytes
+				pa.Flows++
 			}
-			devFlowLists[srcDevID] = append(devFlowLists[srcDevID], FlowRecord{
-				Proto:     protoName,
-				SrcIP:     e.SrcIP,
-				SrcPort:   e.SrcPort,
-				DstIP:     e.DstIP,
-				DstPort:   e.DstPort,
-				DstDomain: dstDomain,
-				RxBytes:   e.RxBytes,
-				TxBytes:   e.TxBytes,
-				RxPackets: e.RxPackets,
-				TxPackets: e.TxPackets,
-				RxBps:     flowRxBps,
-				TxBps:     flowTxBps,
-			})
-		}
 
-		if dstDevID != "" && dstDevID != srcDevID {
-			// Reverse side of a LAN-to-LAN or inbound-only flow: swap Rx/Tx.
-			devDeltaRx[dstDevID] += dTx
-			devDeltaTx[dstDevID] += dRx
-			var remoteDomain string
-			if s.domainLookup != nil && e.SrcIP != "" {
-				remoteDomain = s.domainLookup(e.SrcIP)
+			if srcDevID != "" {
+				devDeltaRx[srcDevID] += dRx
+				devDeltaTx[srcDevID] += dTx
+				var dstDomain string
+				if s.domainLookup != nil && e.DstIP != "" {
+					dstDomain = s.domainLookup(e.DstIP)
+				}
+				devFlowLists[srcDevID] = append(devFlowLists[srcDevID], FlowRecord{
+					Proto:     protoName,
+					SrcIP:     e.SrcIP,
+					SrcPort:   e.SrcPort,
+					DstIP:     e.DstIP,
+					DstPort:   e.DstPort,
+					DstDomain: dstDomain,
+					RxBytes:   e.RxBytes,
+					TxBytes:   e.TxBytes,
+					RxPackets: e.RxPackets,
+					TxPackets: e.TxPackets,
+					RxBps:     flowRxBps,
+					TxBps:     flowTxBps,
+				})
 			}
-			devFlowLists[dstDevID] = append(devFlowLists[dstDevID], FlowRecord{
-				Proto:     protoName,
-				SrcIP:     e.DstIP,
-				SrcPort:   e.DstPort,
-				DstIP:     e.SrcIP,
-				DstPort:   e.SrcPort,
-				DstDomain: remoteDomain,
-				RxBytes:   e.TxBytes,
-				TxBytes:   e.RxBytes,
-				RxPackets: e.TxPackets,
-				TxPackets: e.RxPackets,
-				RxBps:     flowTxBps,
-				TxBps:     flowRxBps,
-			})
-		}
-	}
-	s.prevFlows = nextPrevFlows
 
-	protocols := make([]ProtocolTrafficStat, 0, len(protoAgg))
-	for _, p := range protoAgg {
-		protocols = append(protocols, *p)
+			if !hasReciprocal && dstDevID != "" && dstDevID != srcDevID {
+				// Reverse side of a LAN-to-LAN or inbound-only flow: swap Rx/Tx.
+				devDeltaRx[dstDevID] += dTx
+				devDeltaTx[dstDevID] += dRx
+				var remoteDomain string
+				if s.domainLookup != nil && e.SrcIP != "" {
+					remoteDomain = s.domainLookup(e.SrcIP)
+				}
+				devFlowLists[dstDevID] = append(devFlowLists[dstDevID], FlowRecord{
+					Proto:     protoName,
+					SrcIP:     e.DstIP,
+					SrcPort:   e.DstPort,
+					DstIP:     e.SrcIP,
+					DstPort:   e.SrcPort,
+					DstDomain: remoteDomain,
+					RxBytes:   e.TxBytes,
+					TxBytes:   e.RxBytes,
+					RxPackets: e.TxPackets,
+					TxPackets: e.RxPackets,
+					RxBps:     flowTxBps,
+					TxBps:     flowRxBps,
+				})
+			}
+		}
+		s.prevFlows = nextPrevFlows
+		s.hasFlowsSample = true
+		s.lastFlowsAt = now
+
+		protocols = make([]ProtocolTrafficStat, 0, len(protoAgg))
+		for _, p := range protoAgg {
+			protocols = append(protocols, *p)
+		}
+		sort.Slice(protocols, func(i, j int) bool {
+			bi := protocols[i].RxBps + protocols[i].TxBps
+			bj := protocols[j].RxBps + protocols[j].TxBps
+			if bi != bj {
+				return bi > bj
+			}
+			if (protocols[i].RxBytes + protocols[i].TxBytes) != (protocols[j].RxBytes + protocols[j].TxBytes) {
+				return (protocols[i].RxBytes + protocols[i].TxBytes) > (protocols[j].RxBytes + protocols[j].TxBytes)
+			}
+			return protocols[i].Protocol < protocols[j].Protocol
+		})
+	} else {
+		// Preserve previous flow baselines, device flows, and protocol breakdown on transient read error.
+		devFlowLists = s.deviceFlows
+		protocols = append([]ProtocolTrafficStat(nil), s.overview.Protocols...)
 	}
-	sort.Slice(protocols, func(i, j int) bool {
-		bi := protocols[i].RxBps + protocols[i].TxBps
-		bj := protocols[j].RxBps + protocols[j].TxBps
-		if bi != bj {
-			return bi > bj
-		}
-		if (protocols[i].RxBytes + protocols[i].TxBytes) != (protocols[j].RxBytes + protocols[j].TxBytes) {
-			return (protocols[i].RxBytes + protocols[i].TxBytes) > (protocols[j].RxBytes + protocols[j].TxBytes)
-		}
-		return protocols[i].Protocol < protocols[j].Protocol
-	})
 
 	// Accumulate monotonic per-device totals and build DeviceTrafficStats slice.
 	devStatsList := make([]DeviceTrafficStats, 0, len(devIndex))
@@ -600,18 +677,20 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		tot.rxBytes += dRx
 		tot.txBytes += dTx
 
-		rxBps := bytesToBps(dRx, dt)
-		txBps := bytesToBps(dTx, dt)
+		rxBps := bytesToBps(dRx, flowDt)
+		txBps := bytesToBps(dTx, flowDt)
 		flows := devFlowLists[id]
-		sort.Slice(flows, func(i, j int) bool {
-			bi := flows[i].RxBps + flows[i].TxBps
-			bj := flows[j].RxBps + flows[j].TxBps
-			if bi != bj {
-				return bi > bj
-			}
-			return (flows[i].RxBytes + flows[i].TxBytes) > (flows[j].RxBytes + flows[j].TxBytes)
-		})
-		devFlowLists[id] = flows
+		if haveFlows {
+			sort.Slice(flows, func(i, j int) bool {
+				bi := flows[i].RxBps + flows[i].TxBps
+				bj := flows[j].RxBps + flows[j].TxBps
+				if bi != bj {
+					return bi > bj
+				}
+				return (flows[i].RxBytes + flows[i].TxBytes) > (flows[j].RxBytes + flows[j].TxBytes)
+			})
+			devFlowLists[id] = flows
+		}
 
 		online := meta.online || len(flows) > 0
 		if online {
@@ -621,7 +700,7 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		sumDevRxBps += rxBps
 		sumDevTxBps += txBps
 
-		if rxBps > 0 || txBps > 0 || len(flows) > 0 {
+		if haveFlows && (rxBps > 0 || txBps > 0 || len(flows) > 0) {
 			tsdbDevRx[id] = rxBps
 			tsdbDevTx[id] = txBps
 		}
@@ -669,25 +748,39 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	tsdbIfaceTxDrops := make(map[string]float64)
 	tsdbKernelDrops := make(map[string]float64)
 
-	nextDrops := make([]KernelDropStat, 0, len(dropEntries))
-	nextPrevDrops := make(map[string]uint64, len(dropEntries))
-	for _, d := range dropEntries {
-		nextPrevDrops[d.Reason] = d.Count
-		var rate float64
-		if prev, ok := s.prevDrops[d.Reason]; ok && dt > 0 && d.Count >= prev {
-			rate = float64(d.Count-prev) / dt
+	var nextDrops []KernelDropStat
+	if haveDrops {
+		dropDt := 0.0
+		if s.hasDropsSample {
+			dropDt = now.Sub(s.lastDropsAt).Seconds()
+			if dropDt < 0 {
+				dropDt = 0
+			}
 		}
-		if rate > 0 {
-			tsdbKernelDrops[d.Reason] = rate
+		nextDrops = make([]KernelDropStat, 0, len(dropEntries))
+		nextPrevDrops := make(map[string]uint64, len(dropEntries))
+		for _, d := range dropEntries {
+			nextPrevDrops[d.Reason] = d.Count
+			var rate float64
+			if prev, ok := s.prevDrops[d.Reason]; ok && dropDt > 0 && d.Count >= prev {
+				rate = float64(d.Count-prev) / dropDt
+			}
+			if rate > 0 {
+				tsdbKernelDrops[d.Reason] = rate
+			}
+			nextDrops = append(nextDrops, KernelDropStat{
+				Reason:  d.Reason,
+				Count:   d.Count,
+				DropsPS: rate,
+			})
 		}
-		nextDrops = append(nextDrops, KernelDropStat{
-			Reason:  d.Reason,
-			Count:   d.Count,
-			DropsPS: rate,
-		})
+		s.prevDrops = nextPrevDrops
+		s.lastDrops = nextDrops
+		s.hasDropsSample = true
+		s.lastDropsAt = now
+	} else {
+		nextDrops = append([]KernelDropStat(nil), s.lastDrops...)
 	}
-	s.prevDrops = nextPrevDrops
-	s.lastDrops = nextDrops
 	s.lastInfra = infraSnap
 
 	hostSnap := s.hostHealth
@@ -696,6 +789,14 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	wanIfaceFound := false
 
 	if haveHost {
+		hostDt := 0.0
+		if s.hasHostSample {
+			hostDt = now.Sub(s.lastHostAt).Seconds()
+			if hostDt < 0 {
+				hostDt = 0
+			}
+		}
+
 		cpuPct := 0.0
 		if s.hasCPU && rawHost.CPU.Total > s.prevCPU.Total {
 			dTotal := rawHost.CPU.Total - s.prevCPU.Total
@@ -712,8 +813,8 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		s.hasCPU = true
 
 		var tcpRetransPS float64
-		if s.hasRetrans && dt > 0 && rawHost.TCPRetrans >= s.prevRetrans {
-			tcpRetransPS = float64(rawHost.TCPRetrans-s.prevRetrans) / dt
+		if s.hasRetrans && hostDt > 0 && rawHost.TCPRetrans >= s.prevRetrans {
+			tcpRetransPS = float64(rawHost.TCPRetrans-s.prevRetrans) / hostDt
 		}
 		s.prevRetrans = rawHost.TCPRetrans
 		s.hasRetrans = true
@@ -751,18 +852,18 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 				txDropped: raw.TxDropped,
 			}
 			var rxBps, txBps, rxDropsPS, txDropsPS float64
-			if prev, ok := s.prevIface[raw.Name]; ok && dt > 0 {
+			if prev, ok := s.prevIface[raw.Name]; ok && hostDt > 0 {
 				if raw.RxBytes >= prev.rxBytes {
-					rxBps = bytesToBps(raw.RxBytes-prev.rxBytes, dt)
+					rxBps = bytesToBps(raw.RxBytes-prev.rxBytes, hostDt)
 				}
 				if raw.TxBytes >= prev.txBytes {
-					txBps = bytesToBps(raw.TxBytes-prev.txBytes, dt)
+					txBps = bytesToBps(raw.TxBytes-prev.txBytes, hostDt)
 				}
 				if raw.RxDropped >= prev.rxDropped {
-					rxDropsPS = float64(raw.RxDropped-prev.rxDropped) / dt
+					rxDropsPS = float64(raw.RxDropped-prev.rxDropped) / hostDt
 				}
 				if raw.TxDropped >= prev.txDropped {
-					txDropsPS = float64(raw.TxDropped-prev.txDropped) / dt
+					txDropsPS = float64(raw.TxDropped-prev.txDropped) / hostDt
 				}
 			}
 			tsdbIfaceRx[raw.Name] = rxBps
@@ -797,6 +898,8 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 			})
 		}
 		s.prevIface = nextPrevIface
+		s.hasHostSample = true
+		s.lastHostAt = now
 
 		var warnings []string
 		if ebpfSt.Error != "" {
@@ -832,12 +935,19 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	// 3. DNS QPS computation.
+	// 3. DNS QPS & Blocked QPS computation.
+	var dnsBlockedQPS float64
 	if hasDNSSum {
-		if s.hasDNS && dt > 0 && dnsSum.TotalQueries >= s.prevDNSTotal {
-			dnsSum.QPS = float64(dnsSum.TotalQueries-s.prevDNSTotal) / dt
+		if s.hasDNS && dt > 0 {
+			if dnsSum.TotalQueries >= s.prevDNSTotal {
+				dnsSum.QPS = float64(dnsSum.TotalQueries-s.prevDNSTotal) / dt
+			}
+			if dnsSum.BlockedQueries >= s.prevDNSBlocked {
+				dnsBlockedQPS = float64(dnsSum.BlockedQueries-s.prevDNSBlocked) / dt
+			}
 		}
 		s.prevDNSTotal = dnsSum.TotalQueries
+		s.prevDNSBlocked = dnsSum.BlockedQueries
 		s.hasDNS = true
 	}
 
@@ -890,9 +1000,14 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 			DeviceTxBps:    tsdbDevTx,
 			KernelDropsPS:  tsdbKernelDrops,
 		}
-		if !wanSnap.LastChecked.IsZero() && wanSnap.Up {
-			lat := wanSnap.LatencyMs
-			snap.WANLatencyMs = &lat
+		if !wanSnap.LastChecked.IsZero() {
+			upVal := 0.0
+			if wanSnap.Up {
+				upVal = 1.0
+				lat := wanSnap.LatencyMs
+				snap.WANLatencyMs = &lat
+			}
+			snap.WANUp = &upVal
 		}
 		if haveHost {
 			cpu := hostSnap.CPUPct
@@ -916,9 +1031,11 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		}
 		if hasDNSSum {
 			qps := dnsSum.QPS
+			blkQPS := dnsBlockedQPS
 			blk := dnsSum.BlockedPct
 			lat := dnsSum.AvgLatencyMs
 			snap.DNSQPS = &qps
+			snap.DNSBlockedQPS = &blkQPS
 			snap.DNSBlockedPct = &blk
 			snap.DNSLatencyMs = &lat
 			if dnsSum.TotalQueries > 0 {
@@ -1188,16 +1305,47 @@ func (s *Service) buildDeviceIndex(st *model.DesiredState, leases []model.Lease,
 	return ipToDev, devs
 }
 
-func extractLANPrefixes(st *model.DesiredState) ([]netip.Prefix, map[string]struct{}) {
+func collectLocalInterfaceAddrs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			out = append(out, addr.Unmap())
+		}
+	}
+	return out, nil
+}
+
+func extractLANPrefixes(st *model.DesiredState, localAddrs []netip.Addr) ([]netip.Prefix, map[string]struct{}) {
 	var pfxs []netip.Prefix
 	gateways := make(map[string]struct{})
+	addGateway := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			gateways[addr.Unmap().String()] = struct{}{}
+		} else {
+			gateways[raw] = struct{}{}
+		}
+	}
 	for _, n := range st.Networks {
 		if !n.Enabled {
 			continue
 		}
-		if n.IPv4Gateway != "" {
-			gateways[n.IPv4Gateway] = struct{}{}
-		}
+		addGateway(n.IPv4Gateway)
+		addGateway(n.DHCPv6DNSServer)
 		if n.IPv4CIDR != "" {
 			if p, err := netip.ParsePrefix(n.IPv4CIDR); err == nil {
 				pfxs = append(pfxs, p.Masked())
@@ -1207,6 +1355,11 @@ func extractLANPrefixes(st *model.DesiredState) ([]netip.Prefix, map[string]stru
 			if p, err := netip.ParsePrefix(n.IPv6Prefix); err == nil {
 				pfxs = append(pfxs, p.Masked())
 			}
+		}
+	}
+	for _, addr := range localAddrs {
+		if addr.IsValid() {
+			gateways[addr.Unmap().String()] = struct{}{}
 		}
 	}
 	return pfxs, gateways
@@ -1228,23 +1381,32 @@ func resolveIPToDevice(ip string, ipToDev map[string]string, devIndex map[string
 	if err != nil {
 		return ""
 	}
+	canon := addr.Unmap().String()
+	if canon != ip {
+		if id, ok := ipToDev[canon]; ok {
+			return id
+		}
+		if _, isGW := gatewayIPs[canon]; isGW {
+			return ""
+		}
+	}
 	for _, p := range lanPrefixes {
-		if p.Contains(addr) {
-			ipToDev[ip] = ip
-			if _, exists := devIndex[ip]; !exists {
+		if p.Contains(addr.Unmap()) {
+			ipToDev[canon] = canon
+			if _, exists := devIndex[canon]; !exists {
 				meta := &deviceMeta{
-					id:       ip,
-					hostname: ip,
+					id:       canon,
+					hostname: canon,
 					groups:   []string{},
 				}
-				if addr.Is4() {
-					meta.ipv4 = ip
+				if addr.Unmap().Is4() {
+					meta.ipv4 = canon
 				} else {
-					meta.ipv6 = ip
+					meta.ipv6 = canon
 				}
-				devIndex[ip] = meta
+				devIndex[canon] = meta
 			}
-			return ip
+			return canon
 		}
 	}
 	return ""

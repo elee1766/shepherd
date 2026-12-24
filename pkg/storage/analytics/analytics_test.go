@@ -5,11 +5,14 @@ package analytics
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/elee1766/shepherd/pkg/model"
 	"github.com/elee1766/shepherd/pkg/storage/eventlog"
+	"github.com/elee1766/shepherd/pkg/storage/store"
 )
 
 func TestDuckDBSQLOverParquetJoinsPartitionPruningAndEmptyViews(t *testing.T) {
@@ -131,6 +134,8 @@ func TestValidateReadOnlySQL(t *testing.T) {
 		"SELECT * FROM dns_logs LIMIT 10",
 		"  -- comment\nWITH x AS (SELECT * FROM flow_logs) SELECT * FROM x;",
 		"/* block */ SELECT 'DELETE FROM users; DROP TABLE x' AS literal FROM dns_logs",
+		"/* outer /* inner */ still comment */ SELECT 1",
+		"SELECT 'it''s ok' AS s, \"col\"\"name\" FROM dns_logs",
 		"EXPLAIN SELECT count(*) FROM flow_logs",
 		"SUMMARIZE dns_logs",
 		"FROM flow_logs SELECT sni, count(*) GROUP BY sni",
@@ -153,6 +158,21 @@ func TestValidateReadOnlySQL(t *testing.T) {
 		"SET memory_limit = '16GB'",
 		"PRAGMA version",
 		"WITH x AS (SELECT 1) SELECT * FROM x; SELECT 2",
+		// Dollar-quoted strings and dollar parameters
+		"SELECT $$hello$$",
+		"SELECT $tag$hello$tag$",
+		"SELECT $$'$$; DROP TABLE dns_logs; --'",
+		"SELECT $1",
+		// Unterminated string / identifier / nested comment
+		"SELECT 'unterminated",
+		"SELECT \"unterminated",
+		"/* outer /* inner */ SELECT 1",
+		"/* outer /* inner */ ' */ ; DROP TABLE dns_logs; --'",
+		// Escape string literal
+		"SELECT E'\\''; DROP TABLE dns_logs; --'",
+		// Stacked / double semicolons
+		"SELECT 1;;",
+		"; SELECT 1",
 	}
 	for _, q := range rejected {
 		_, err := ValidateReadOnlySQL(q)
@@ -162,5 +182,94 @@ func TestValidateReadOnlySQL(t *testing.T) {
 		if q != "" && q != "   -- only a comment" && !errors.Is(err, ErrReadOnlyViolation) {
 			t.Errorf("expected ErrReadOnlyViolation for %q, got %v", q, err)
 		}
+	}
+}
+
+func TestDuckDBBlocksArbitraryFileReadsAndSQLInjection(t *testing.T) {
+	ctx := context.Background()
+	logDir := t.TempDir()
+	outsideDir := t.TempDir()
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("super-secret-token"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+
+	logs, err := eventlog.Open(logDir, eventlog.Options{})
+	if err != nil {
+		t.Fatalf("open eventlog: %v", err)
+	}
+	defer logs.Close()
+
+	st, err := store.OpenPaths(ctx, filepath.Join(outsideDir, "config.db"), filepath.Join(outsideDir, "telemetry.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.Config.AppendAudit(ctx, "tester", "init", "cfg", "ok"); err != nil {
+		t.Fatalf("AppendAudit: %v", err)
+	}
+
+	eng, err := Open(ctx, Options{
+		EventLog:         logs,
+		ConfigDBPath:     st.Config.Path(),
+		MemoryLimit:      "128MB",
+		Threads:          2,
+		FlushBeforeQuery: true,
+	})
+	if err != nil {
+		t.Fatalf("open analytics: %v", err)
+	}
+	defer eng.Close()
+
+	// If DuckDB's sqlite extension attached config.db, querying cfg.audit_log must still work.
+	if eng.ConfigDBAttached() {
+		cfgRes, err := eng.Query(ctx, `SELECT actor FROM cfg.audit_log`)
+		if err != nil {
+			t.Fatalf("attached cfg.audit_log query failed under filesystem restriction: %v", err)
+		}
+		if cfgRes.RowCount != 1 || cfgRes.Rows[0][0] != "tester" {
+			t.Fatalf("unexpected cfg.audit_log result: %+v", cfgRes)
+		}
+	}
+
+	// Arbitrary host file reads must be blocked even on readable files outside eventlogDir.
+	blockedReads := []string{
+		"SELECT * FROM read_text('/etc/shadow')",
+		"SELECT * FROM read_text('/etc/passwd')",
+		"SELECT * FROM read_text('" + escapeSQLString(filepath.ToSlash(secretFile)) + "')",
+		"SELECT * FROM read_blob('" + escapeSQLString(filepath.ToSlash(secretFile)) + "')",
+		"SELECT * FROM glob('/etc/*')",
+	}
+	for _, q := range blockedReads {
+		if res, err := eng.Query(ctx, q); err == nil {
+			t.Errorf("expected external file read %q to be blocked, got rows=%+v", q, res.Rows)
+		}
+	}
+
+	// Dollar-quote SQL injection must be rejected before reaching DuckDB.
+	injectionQueries := []string{
+		"SELECT $$'$$; DROP VIEW dns_logs; --'",
+		"SELECT $tag$foo$tag$",
+		"SELECT 'unterminated",
+	}
+	for _, q := range injectionQueries {
+		_, err := eng.Query(ctx, q)
+		if !errors.Is(err, ErrReadOnlyViolation) {
+			t.Errorf("expected ErrReadOnlyViolation for %q, got %v", q, err)
+		}
+	}
+
+	// Parquet views inside eventlogDir must still work after flushing new data post-Open.
+	if err := logs.AppendDNS([]model.DNSQueryEntry{
+		{ID: 1, Timestamp: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC), ClientIP: "10.0.0.2", Domain: "ok.example", QType: "A", Protocol: "udp", Action: "allowed", RCode: "NOERROR"},
+	}); err != nil {
+		t.Fatalf("AppendDNS: %v", err)
+	}
+	res, err := eng.Query(ctx, `SELECT domain FROM dns_logs`)
+	if err != nil {
+		t.Fatalf("expected dns_logs view query to succeed under filesystem restriction: %v", err)
+	}
+	if res.RowCount != 1 || res.Rows[0][0] != "ok.example" {
+		t.Fatalf("unexpected dns_logs result: %+v", res)
 	}
 }

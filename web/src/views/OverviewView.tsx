@@ -151,6 +151,12 @@ export function OverviewView() {
     refetchInterval: 15_000,
   })
 
+  const wanUpQ = useQuery({
+    queryKey: qk.metrics({ resolution: rangeSpec.resolution, series: 'wan_up', from: range }),
+    queryFn: () => querySeries('wan_up'),
+    refetchInterval: 15_000,
+  })
+
   const dnsQpsQ = useQuery({
     queryKey: qk.metrics({ resolution: rangeSpec.resolution, series: 'dns_qps', from: range }),
     queryFn: () => querySeries('dns_qps'),
@@ -209,12 +215,17 @@ export function OverviewView() {
   const wanRxPts = wanRxQ.data ?? EMPTY_POINTS
   const wanTxPts = wanTxQ.data ?? EMPTY_POINTS
   const wanLatencyPts = wanLatencyQ.data ?? EMPTY_POINTS
+  const wanUpPts = wanUpQ.data ?? EMPTY_POINTS
   const dnsQpsPts = dnsQpsQ.data ?? EMPTY_POINTS
 
   const globalPaused = pauses.some((p) => p.scope === 'global')
   const busyPause = pauseGlobalMutation.isPending || clearPauseMutation.isPending
   const isRefreshing =
-    overviewQ.isFetching || wanRxQ.isFetching || wanTxQ.isFetching || wanLatencyQ.isFetching
+    overviewQ.isFetching ||
+    wanRxQ.isFetching ||
+    wanTxQ.isFetching ||
+    wanLatencyQ.isFetching ||
+    wanUpQ.isFetching
 
   const handleRefreshAll = () => {
     void queryClient.invalidateQueries({ queryKey: qk.overview })
@@ -265,17 +276,53 @@ export function OverviewView() {
     return list.slice(0, 6)
   }, [deviceTraffic])
 
-  const wanUptimeSamples = useMemo(
-    () =>
-      wanLatencyPts
-        .map((p) => ({
-          x: new Date(p.timestamp).getTime(),
+  const wanUptimeSamples = useMemo(() => {
+    if (wanUpPts.length > 0) {
+      const latencyBySec = new Map<number, number>()
+      for (const p of wanLatencyPts) {
+        const ms = new Date(p.timestamp).getTime()
+        if (Number.isFinite(ms)) {
+          latencyBySec.set(Math.round(ms / 1000), p.value)
+        }
+      }
+      const out: { x: number; latencyMs?: number; up?: boolean }[] = []
+      const seenSecs = new Set<number>()
+      for (const p of wanUpPts) {
+        const ms = new Date(p.timestamp).getTime()
+        if (!Number.isFinite(ms)) continue
+        const sec = Math.round(ms / 1000)
+        seenSecs.add(sec)
+        const up = p.value >= 0.5
+        const lat = latencyBySec.get(sec)
+        out.push({
+          x: ms,
+          up,
+          latencyMs: up && lat !== undefined ? lat : undefined,
+        })
+      }
+      for (const p of wanLatencyPts) {
+        const ms = new Date(p.timestamp).getTime()
+        if (!Number.isFinite(ms)) continue
+        const sec = Math.round(ms / 1000)
+        if (seenSecs.has(sec)) continue
+        out.push({
+          x: ms,
           latencyMs: p.value,
           up: p.value >= 0,
-        }))
-        .filter((p) => Number.isFinite(p.x)),
-    [wanLatencyPts],
-  )
+        })
+      }
+      return out
+    }
+    return wanLatencyPts
+      .map((p) => ({
+        x: new Date(p.timestamp).getTime(),
+        latencyMs: p.value,
+        up: p.value >= 0,
+      }))
+      .filter((p) => Number.isFinite(p.x))
+  }, [wanUpPts, wanLatencyPts])
+
+  const wanWindowEndMs = Math.max(wanUpQ.dataUpdatedAt, wanLatencyQ.dataUpdatedAt) || undefined
 
   const systemWarnings = useMemo(() => {
     const out: string[] = []
@@ -475,7 +522,12 @@ export function OverviewView() {
                   : 'Collecting WAN probe history'}
               </span>
             </div>
-            <ISPUptimeBar samples={wanUptimeSamples} segments={48} />
+            <ISPUptimeBar
+              samples={wanUptimeSamples}
+              segments={48}
+              windowMs={rangeSpec.windowMs}
+              windowEndMs={wanWindowEndMs}
+            />
           </div>
         </div>
       </Panel>

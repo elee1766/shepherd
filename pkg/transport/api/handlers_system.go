@@ -192,7 +192,7 @@ func (s *Server) registerSystemRoutes() {
 		Middlewares: s.requireScope(auth.ScopeReadOnly),
 	}, func(ctx context.Context, _ *struct{}) (*struct{ Body model.TopologyConfig }, error) {
 		st, _ := s.deps.Registry.State()
-		return &struct{ Body model.TopologyConfig }{Body: st.Topology}, nil
+		return &struct{ Body model.TopologyConfig }{Body: redactTopologyForContext(ctx, st.Topology)}, nil
 	})
 
 	huma.Register(s.humaAPI, huma.Operation{

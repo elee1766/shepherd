@@ -45,7 +45,7 @@ static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction)
 
 	struct ethhdr *eth = data;
 	if ((void *)(eth + 1) > data_end) {
-		return TC_ACT_OK;
+		return TC_ACT_UNSPEC;
 	}
 
 	__u16 h_proto = bpf_ntohs(eth->h_proto);
@@ -59,7 +59,7 @@ static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction)
 		}
 		struct vlan_hdr *vh = l3;
 		if ((void *)(vh + 1) > data_end) {
-			return TC_ACT_OK;
+			return TC_ACT_UNSPEC;
 		}
 		h_proto = bpf_ntohs(vh->h_vlan_encapsulated_proto);
 		l3 = (void *)(vh + 1);
@@ -69,28 +69,32 @@ static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction)
 	key.direction = direction;
 
 	void *l4 = 0;
+	__u8 parse_ports = 1;
 	if (h_proto == ETH_P_IP) {
 		struct iphdr *ip = l3;
 		if ((void *)(ip + 1) > data_end) {
-			return TC_ACT_OK;
+			return TC_ACT_UNSPEC;
 		}
 		__u32 ihl = ip->ihl;
 		if (ihl < 5) {
-			return TC_ACT_OK;
+			return TC_ACT_UNSPEC;
 		}
 		__u32 ip_hdr_len = ihl * 4;
 		if (l3 + ip_hdr_len > data_end) {
-			return TC_ACT_OK;
+			return TC_ACT_UNSPEC;
 		}
 		key.family = 4;
 		key.proto = ip->protocol;
 		__builtin_memcpy(key.src_ip, &ip->saddr, 4);
 		__builtin_memcpy(key.dst_ip, &ip->daddr, 4);
+		if ((bpf_ntohs(ip->frag_off) & 0x1fff) != 0) {
+			parse_ports = 0;
+		}
 		l4 = l3 + ip_hdr_len;
 	} else if (h_proto == ETH_P_IPV6) {
 		struct ipv6hdr *ip6 = l3;
 		if ((void *)(ip6 + 1) > data_end) {
-			return TC_ACT_OK;
+			return TC_ACT_UNSPEC;
 		}
 		key.family = 6;
 		key.proto = ip6->nexthdr;
@@ -98,10 +102,10 @@ static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction)
 		__builtin_memcpy(key.dst_ip, ip6->daddr, 16);
 		l4 = (void *)(ip6 + 1);
 	} else {
-		return TC_ACT_OK;
+		return TC_ACT_UNSPEC;
 	}
 
-	if (key.proto == IPPROTO_TCP || key.proto == IPPROTO_UDP) {
+	if (parse_ports && (key.proto == IPPROTO_TCP || key.proto == IPPROTO_UDP)) {
 		struct l4_ports *ports = l4;
 		if ((void *)(ports + 1) <= data_end) {
 			key.src_port = bpf_ntohs(ports->source);
@@ -126,7 +130,7 @@ static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction)
 		bpf_map_update_elem(&flow_stats, &key, &init, BPF_ANY);
 	}
 
-	return TC_ACT_OK;
+	return TC_ACT_UNSPEC;
 }
 
 SEC("tc")

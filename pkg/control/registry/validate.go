@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/elee1766/shepherd/pkg/model"
 )
@@ -337,10 +338,28 @@ func NormalizeAndValidate(st *model.DesiredState) ValidationErrors {
 	// Topology validation (unique IDs, valid parent refs, acyclic)
 	validateTopology(&st.Topology, devIDs, addErr)
 
+	// Alerts validation
+	validateAlerts(&st.Alerts, addErr)
+
 	// Reconcile policy validation
 	validateReconcile(&st.Reconcile, addErr)
 
 	return errs
+}
+
+func validateAlerts(a *model.AlertsConfig, addErr func(path, msg string)) {
+	if a.CooldownSec < 0 {
+		addErr("alerts.cooldown_sec", "must be >= 0")
+	}
+	if a.WANLatencyWarnMs < 0 {
+		addErr("alerts.wan_latency_warn_ms", "must be >= 0")
+	}
+	if a.DHCPPoolWarnPct < 0 || a.DHCPPoolWarnPct > 100 {
+		addErr("alerts.dhcp_pool_warn_pct", "must be between 0 and 100")
+	}
+	if a.DBQuotaWarnMB < 0 {
+		addErr("alerts.db_quota_warn_mb", "must be >= 0")
+	}
 }
 
 func validateReconcile(rc *model.ReconcileConfig, addErr func(path, msg string)) {
@@ -377,8 +396,12 @@ func validateDNS(d *model.DNSConfig, addErr func(path, msg string)) {
 	if d.DoTPort < 1 || d.DoTPort > 65535 {
 		addErr("dns.dot_port", "must be between 1 and 65535")
 	}
+	d.DoHPath = strings.TrimSpace(d.DoHPath)
 	if d.DoHPath == "" {
 		d.DoHPath = "/dns-query"
+	}
+	if err := validateDoHPath(d.DoHPath); err != nil {
+		addErr("dns.doh_path", err.Error())
 	}
 	if d.UpstreamMode == "" {
 		d.UpstreamMode = "parallel"
@@ -419,9 +442,18 @@ func validateDNS(d *model.DNSConfig, addErr func(path, msg string)) {
 		}
 	}
 
+	recIDs := make(map[string]struct{}, len(d.CustomRecords))
 	for i := range d.CustomRecords {
 		r := &d.CustomRecords[i]
 		p := fmt.Sprintf("dns.custom_records[%d]", i)
+		r.ID = strings.TrimSpace(r.ID)
+		if r.ID == "" {
+			addErr(p+".id", "dns record id is required")
+		} else if _, dup := recIDs[r.ID]; dup {
+			addErr(p+".id", fmt.Sprintf("duplicate dns record id %q", r.ID))
+		} else {
+			recIDs[r.ID] = struct{}{}
+		}
 		r.Domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(r.Domain)), ".")
 		r.Type = strings.ToUpper(strings.TrimSpace(r.Type))
 		if r.Domain == "" || !dnsNameRe.MatchString(r.Domain) {
@@ -444,6 +476,45 @@ func validateDNS(d *model.DNSConfig, addErr func(path, msg string)) {
 			addErr(p+".type", fmt.Sprintf("unsupported record type %q", r.Type))
 		}
 	}
+
+	blIDs := make(map[string]struct{}, len(d.Blocklists))
+	for i := range d.Blocklists {
+		b := &d.Blocklists[i]
+		p := fmt.Sprintf("dns.blocklists[%d]", i)
+		b.ID = strings.TrimSpace(b.ID)
+		if b.ID == "" {
+			addErr(p+".id", "blocklist id is required")
+		} else if _, dup := blIDs[b.ID]; dup {
+			addErr(p+".id", fmt.Sprintf("duplicate blocklist id %q", b.ID))
+		} else {
+			blIDs[b.ID] = struct{}{}
+		}
+	}
+}
+
+func validateDoHPath(p string) error {
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("must start with '/'")
+	}
+	if p == "/" {
+		return fmt.Errorf("must not be '/'")
+	}
+	if strings.IndexFunc(p, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("must not contain whitespace")
+	}
+	if strings.ContainsAny(p, "{}") {
+		return fmt.Errorf("must not contain ServeMux wildcard characters '{' or '}'")
+	}
+	if p == "/api" || strings.HasPrefix(p, "/api/") {
+		return fmt.Errorf("must not collide with reserved /api/ path")
+	}
+	if p == "/metrics" || strings.HasPrefix(p, "/metrics/") {
+		return fmt.Errorf("must not collide with reserved /metrics path")
+	}
+	if p == "/.well-known" || strings.HasPrefix(p, "/.well-known/") {
+		return fmt.Errorf("must not collide with reserved /.well-known/ path")
+	}
+	return nil
 }
 
 func validateUpstreamSpec(raw string) error {
@@ -475,6 +546,7 @@ func validateTopology(t *model.TopologyConfig, devIDs map[string]struct{}, addEr
 		n := &t.InfraNodes[i]
 		p := fmt.Sprintf("topology.infra_nodes[%d]", i)
 		n.ID = strings.TrimSpace(n.ID)
+		n.ParentNodeID = strings.TrimSpace(n.ParentNodeID)
 		if n.ID == "" {
 			addErr(p+".id", "infra node id is required")
 			continue
@@ -483,7 +555,7 @@ func validateTopology(t *model.TopologyConfig, devIDs map[string]struct{}, addEr
 			addErr(p+".id", fmt.Sprintf("duplicate infra node id %q", n.ID))
 			continue
 		}
-		nodeIDs[n.ID] = strings.TrimSpace(n.ParentNodeID)
+		nodeIDs[n.ID] = n.ParentNodeID
 	}
 	for i, n := range t.InfraNodes {
 		p := fmt.Sprintf("topology.infra_nodes[%d]", i)

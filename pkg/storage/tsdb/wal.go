@@ -3,6 +3,7 @@ package tsdb
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"io"
 	"math"
@@ -53,34 +54,33 @@ func (w *walFile) appendBatch(points []model.MetricPoint) error {
 	frame.Write(raw)
 
 	n, err := w.f.Write(frame.Bytes())
-	if err != nil {
-		return err
-	}
 	w.size += int64(n)
-	return nil
+	return err
 }
 
-// replay reads every intact CRC-verified batch from the WAL, ignoring any torn tail record.
-func replayWAL(path string) ([]model.MetricPoint, error) {
+// replayWAL reads every intact CRC-verified batch from the WAL, ignoring any torn tail record,
+// and returns the byte offset immediately after the last valid record.
+func replayWAL(path string) ([]model.MetricPoint, int64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	var out []model.MetricPoint
 	off := 0
+	validOff := 0
 	for off+walRecordHeaderSize <= len(data) {
 		wantCRC := binary.LittleEndian.Uint32(data[off : off+4])
-		recLen := int(binary.LittleEndian.Uint32(data[off+4 : off+8]))
-		off += walRecordHeaderSize
-		if recLen < 0 || off+recLen > len(data) {
+		recLen := binary.LittleEndian.Uint32(data[off+4 : off+8])
+		recStart := off + walRecordHeaderSize
+		if uint64(recLen) > uint64(len(data)-recStart) {
 			// Torn tail after abrupt power loss; stop cleanly.
 			break
 		}
-		rec := data[off : off+recLen]
-		off += recLen
+		recEnd := recStart + int(recLen)
+		rec := data[recStart:recEnd]
 		if crc32.ChecksumIEEE(rec) != wantCRC {
 			break
 		}
@@ -89,7 +89,7 @@ func replayWAL(path string) ([]model.MetricPoint, error) {
 		if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
 			break
 		}
-		batch := make([]model.MetricPoint, 0, count)
+		batch := make([]model.MetricPoint, 0, min(int(count), 1024))
 		valid := true
 		for i := uint32(0); i < count; i++ {
 			series, err := readLenString(r)
@@ -123,15 +123,43 @@ func replayWAL(path string) ([]model.MetricPoint, error) {
 			break
 		}
 		out = append(out, batch...)
+		off = recEnd
+		validOff = off
 	}
-	return out, nil
+	return out, int64(validOff), nil
 }
 
-// reset replaces the WAL with only the remaining unflushed head points.
-func (w *walFile) reset(remaining []model.MetricPoint) error {
-	if err := w.f.Close(); err != nil {
+// truncateAndSyncWAL trims any trailing torn/corrupt bytes beyond validOff so subsequent
+// appends land directly after the last valid record.
+func truncateAndSyncWAL(path string, validOff int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
+	if validOff >= fi.Size() {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(validOff); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// reset atomically replaces the WAL with only the remaining unflushed head points.
+// On any error, w.f remains open and valid.
+func (w *walFile) reset(remaining []model.MetricPoint) error {
 	tmpPath := w.path + ".tmp"
 	nf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
@@ -162,8 +190,12 @@ func (w *walFile) reset(remaining []model.MetricPoint) error {
 	if err != nil {
 		return err
 	}
+	old := w.f
 	w.f = reopened.f
 	w.size = reopened.size
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
 }
 

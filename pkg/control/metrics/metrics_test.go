@@ -38,11 +38,13 @@ func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 		WANRxBps:      12500000,
 		WANTxBps:      4200000,
 		WANLatencyMs:  ptrFloat(14.5),
+		WANUp:         ptrFloat(1.0),
 		IfaceRxBps:    map[string]float64{"eth1": 12500000, "br0": 11000000},
 		IfaceTxBps:    map[string]float64{"eth1": 4200000, "br0": 12000000},
 		DeviceRxBps:   map[string]float64{"dev-1": 8000000},
 		DeviceTxBps:   map[string]float64{"dev-1": 1500000},
 		DNSQPS:        ptrFloat(42.5),
+		DNSBlockedQPS: ptrFloat(7.7),
 		DNSBlockedPct: ptrFloat(18.2),
 		DNSLatencyMs:  ptrFloat(3.7),
 		DHCPPoolPct:   map[string]float64{"lan/known": 65.0},
@@ -61,11 +63,13 @@ func TestTSDBRecordSnapshotAndQuery(t *testing.T) {
 		{metrics.SeriesWANRxBps, "eth1", 12500000},
 		{metrics.SeriesWANTxBps, "eth1", 4200000},
 		{metrics.SeriesWANLatencyMs, "eth1", 14.5},
+		{metrics.SeriesWANUp, "eth1", 1.0},
 		{metrics.SeriesIfaceRxBps, "br0", 11000000},
 		{metrics.SeriesIfaceTxBps, "br0", 12000000},
 		{metrics.SeriesDeviceRxBps, "dev-1", 8000000},
 		{metrics.SeriesDeviceTxBps, "dev-1", 1500000},
 		{metrics.SeriesDNSQPS, "", 42.5},
+		{metrics.SeriesDNSBlockedQPS, "", 7.7},
 		{metrics.SeriesDNSBlockedPct, "", 18.2},
 		{metrics.SeriesDNSLatencyMs, "", 3.7},
 		{metrics.SeriesDHCPPoolPct, "lan/known", 65.0},
@@ -180,6 +184,88 @@ func TestTSDBRollupAndRetention(t *testing.T) {
 		if math.Abs(got1h[i].Value-want) > 1e-6 {
 			t.Errorf("1h[%d].Value = %v, want %v", i, got1h[i].Value, want)
 		}
+	}
+}
+
+func TestTSDBRunRollupRepeatedCallsDoNotDuplicate(t *testing.T) {
+	ctx := context.Background()
+	eng := openTestTSDBEngine(t)
+	ts := metrics.NewTSDB(eng, metrics.TSDBConfig{})
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// Seed multi-day data spanning multiple 24h partitions so repeated full-window rollups
+	// would otherwise explode block and sample counts on every tick.
+	var pts10s []model.MetricPoint
+	for h := 26; h >= 1; h-- {
+		tHour := now.Add(-time.Duration(h) * time.Hour)
+		for s := 0; s < 6; s++ {
+			pts10s = append(pts10s, model.MetricPoint{
+				Timestamp: tHour.Add(time.Duration(s*10) * time.Second),
+				Series:    metrics.SeriesWANRxBps,
+				Label:     "eth1",
+				Value:     float64(1000 + h*10 + s),
+			})
+		}
+	}
+	if err := ts.Record(ctx, pts10s); err != nil {
+		t.Fatalf("Record 10s: %v", err)
+	}
+
+	// First rollup populates 1m and 1h from the initial window.
+	if err := ts.RunRollup(ctx, now); err != nil {
+		t.Fatalf("initial RunRollup: %v", err)
+	}
+	afterFirst := ts.Stats()
+
+	// Call RunRollup 10 more times in a row at advancing 1-minute ticks with no new samples.
+	for i := 1; i <= 10; i++ {
+		if err := ts.RunRollup(ctx, now.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("RunRollup #%d: %v", i, err)
+		}
+	}
+	afterTen := ts.Stats()
+
+	if afterTen.BlockCount != afterFirst.BlockCount {
+		t.Fatalf("block count exploded across 10 RunRollup calls: first=%d after10=%d", afterFirst.BlockCount, afterTen.BlockCount)
+	}
+	if afterTen.BlockSamples != afterFirst.BlockSamples || afterTen.HeadSamples != afterFirst.HeadSamples {
+		t.Fatalf("sample count exploded across 10 RunRollup calls: first=(block:%d,head:%d) after10=(block:%d,head:%d)",
+			afterFirst.BlockSamples, afterFirst.HeadSamples, afterTen.BlockSamples, afterTen.HeadSamples)
+	}
+
+	// Simulate restart: new TSDB controller over the same engine should seed watermarks
+	// from existing 1m/1h data and NOT re-roll historical buckets.
+	ts2 := metrics.NewTSDB(eng, metrics.TSDBConfig{})
+	for i := 11; i <= 15; i++ {
+		if err := ts2.RunRollup(ctx, now.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("restarted RunRollup #%d: %v", i, err)
+		}
+	}
+	afterRestart := ts2.Stats()
+	if afterRestart.BlockCount != afterFirst.BlockCount ||
+		afterRestart.BlockSamples != afterFirst.BlockSamples ||
+		afterRestart.HeadSamples != afterFirst.HeadSamples {
+		t.Fatalf("restarted TSDB duplicated rollup data: first=%+v afterRestart=%+v", afterFirst, afterRestart)
+	}
+
+	// Inserting a newly completed minute bucket rolls ONLY that single bucket.
+	newMin := now.Add(15 * time.Minute)
+	if err := ts2.Record(ctx, []model.MetricPoint{
+		{Timestamp: newMin, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 5000},
+		{Timestamp: newMin.Add(10 * time.Second), Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 7000},
+	}); err != nil {
+		t.Fatalf("Record new minute: %v", err)
+	}
+	if err := ts2.RunRollup(ctx, newMin.Add(time.Minute)); err != nil {
+		t.Fatalf("RunRollup new minute: %v", err)
+	}
+	got1m, err := ts2.Query(ctx, metrics.Resolution1m, metrics.SeriesWANRxBps, "eth1", newMin, newMin)
+	if err != nil {
+		t.Fatalf("Query new 1m bucket: %v", err)
+	}
+	if len(got1m) != 1 || math.Abs(got1m[0].Value-6000) > 1e-6 {
+		t.Fatalf("expected rolled 1m bucket avg=6000, got %+v", got1m)
 	}
 }
 

@@ -75,27 +75,36 @@ var allowedLeadingKeywords = map[string]struct{}{
 }
 
 var forbiddenKeywords = map[string]struct{}{
-	"INSERT":     {},
-	"UPDATE":     {},
-	"DELETE":     {},
-	"MERGE":      {},
-	"DROP":       {},
-	"CREATE":     {},
-	"ALTER":      {},
-	"TRUNCATE":   {},
-	"COPY":       {},
-	"ATTACH":     {},
-	"DETACH":     {},
-	"INSTALL":    {},
-	"LOAD":       {},
-	"SET":        {},
-	"RESET":      {},
-	"PRAGMA":     {},
-	"EXPORT":     {},
-	"IMPORT":     {},
-	"CALL":       {},
-	"VACUUM":     {},
-	"CHECKPOINT": {},
+	"INSERT":      {},
+	"UPDATE":      {},
+	"DELETE":      {},
+	"MERGE":       {},
+	"DROP":        {},
+	"CREATE":      {},
+	"ALTER":       {},
+	"TRUNCATE":    {},
+	"COPY":        {},
+	"ATTACH":      {},
+	"DETACH":      {},
+	"INSTALL":     {},
+	"LOAD":        {},
+	"SET":         {},
+	"RESET":       {},
+	"PRAGMA":      {},
+	"EXPORT":      {},
+	"IMPORT":      {},
+	"CALL":        {},
+	"VACUUM":      {},
+	"CHECKPOINT":  {},
+	"PREPARE":     {},
+	"EXECUTE":     {},
+	"DEALLOCATE":  {},
+	"BEGIN":       {},
+	"COMMIT":      {},
+	"ROLLBACK":    {},
+	"TRANSACTION": {},
+	"ABORT":       {},
+	"USE":         {},
 }
 
 // ValidateReadOnlySQL enforces that raw is a single read-only SQL query with no
@@ -129,19 +138,24 @@ func ValidateReadOnlySQL(raw string) (string, error) {
 			continue
 		}
 
-		// Skip block comments (/* ... */)
+		// Skip nested block comments (/* ... /* ... */ ... */)
 		if c == '/' && i+1 < n && trimmed[i+1] == '*' {
 			i += 2
-			closed := false
-			for i+1 < n {
-				if trimmed[i] == '*' && trimmed[i+1] == '/' {
+			depth := 1
+			for i < n && depth > 0 {
+				if trimmed[i] == '/' && i+1 < n && trimmed[i+1] == '*' {
+					depth++
 					i += 2
-					closed = true
-					break
+					continue
+				}
+				if trimmed[i] == '*' && i+1 < n && trimmed[i+1] == '/' {
+					depth--
+					i += 2
+					continue
 				}
 				i++
 			}
-			if !closed {
+			if depth != 0 {
 				return "", fmt.Errorf("%w: unterminated block comment", ErrReadOnlyViolation)
 			}
 			continue
@@ -158,9 +172,15 @@ func ValidateReadOnlySQL(raw string) (string, error) {
 			continue
 		}
 
-		// Skip single-quoted string literals ('...')
+		// Reject dollar-quoted strings ($ / $$ / $tag$) which could desync lexical analysis.
+		if c == '$' {
+			return "", fmt.Errorf("%w: dollar-quoted strings are not allowed", ErrReadOnlyViolation)
+		}
+
+		// Skip single-quoted string literals ('...') and reject unterminated literals.
 		if c == '\'' {
 			i++
+			closed := false
 			for i < n {
 				if trimmed[i] == '\'' {
 					if i+1 < n && trimmed[i+1] == '\'' {
@@ -168,16 +188,21 @@ func ValidateReadOnlySQL(raw string) (string, error) {
 						continue
 					}
 					i++
+					closed = true
 					break
 				}
 				i++
 			}
+			if !closed {
+				return "", fmt.Errorf("%w: unterminated string literal", ErrReadOnlyViolation)
+			}
 			continue
 		}
 
-		// Skip double-quoted identifiers ("...")
+		// Skip double-quoted identifiers ("...") and reject unterminated identifiers.
 		if c == '"' {
 			i++
+			closed := false
 			for i < n {
 				if trimmed[i] == '"' {
 					if i+1 < n && trimmed[i+1] == '"' {
@@ -185,9 +210,13 @@ func ValidateReadOnlySQL(raw string) (string, error) {
 						continue
 					}
 					i++
+					closed = true
 					break
 				}
 				i++
+			}
+			if !closed {
+				return "", fmt.Errorf("%w: unterminated quoted identifier", ErrReadOnlyViolation)
 			}
 			continue
 		}
@@ -200,6 +229,10 @@ func ValidateReadOnlySQL(raw string) (string, error) {
 				i++
 			}
 			word := strings.ToUpper(trimmed[start:i])
+			// Reject escape string literals (E'...') to avoid backslash-escape lexer desync.
+			if word == "E" && i < n && trimmed[i] == '\'' {
+				return "", fmt.Errorf("%w: escape string literals are not allowed", ErrReadOnlyViolation)
+			}
 			if firstKeyword == "" {
 				firstKeyword = word
 				if _, ok := allowedLeadingKeywords[word]; !ok {

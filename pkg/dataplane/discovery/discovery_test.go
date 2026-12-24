@@ -110,3 +110,41 @@ func TestDiscoveryCapsObservedSLAACIPv6ToFourMostRecent(t *testing.T) {
 		t.Fatalf("after LRU refresh PresenceInfo.IPv6Addrs = %v, want %v", snap[0].IPv6Addrs, wantAfterLRU)
 	}
 }
+
+func TestDiscoveryPublishedPresenceDeepCopiesIPv6Addrs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	stores, err := store.OpenPaths(ctx, filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stores.Close() })
+
+	evBus := bus.New(64)
+	reg, err := registry.NewManager(ctx, stores, evBus)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh, unsub := evBus.Subscribe(bus.EventDevicePresenceChanged)
+	defer unsub()
+
+	svc := NewService(reg, stores, evBus, nil)
+	svc.Observe(ctx, "aa:bb:cc:22:33:44", "2600:1702:a90:a27f::1", "host1", "", "lan", "eth3")
+
+	ev := <-evCh
+	p := ev.Payload.(PresenceInfo)
+	if len(p.IPv6Addrs) != 1 || p.IPv6Addrs[0] != "2600:1702:a90:a27f::1" {
+		t.Fatalf("unexpected initial event IPv6Addrs: %v", p.IPv6Addrs)
+	}
+
+	// Mutating the received event slice or observing new IPv6 addresses must not alias internal state.
+	p.IPv6Addrs[0] = "2001:db8::bad"
+	svc.Observe(ctx, "aa:bb:cc:22:33:44", "2600:1702:a90:a27f::2", "host1", "", "lan", "eth3")
+
+	snap := svc.Snapshot()
+	want := []string{"2600:1702:a90:a27f::2", "2600:1702:a90:a27f::1"}
+	if len(snap) != 1 || !reflect.DeepEqual(snap[0].IPv6Addrs, want) {
+		t.Fatalf("internal IPv6Addrs aliased published event slice: got %v want %v", snap[0].IPv6Addrs, want)
+	}
+}

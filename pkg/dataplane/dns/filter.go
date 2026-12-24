@@ -40,6 +40,8 @@ func (c ClientContext) matchesClientFilter(allowed []string) bool {
 	if len(allowed) == 0 {
 		return true
 	}
+	hasPositive := false
+	positiveMatched := false
 	for _, raw := range allowed {
 		neg := false
 		tok := strings.TrimSpace(raw)
@@ -48,6 +50,9 @@ func (c ClientContext) matchesClientFilter(allowed []string) bool {
 			tok = tok[1:]
 		}
 		tok = strings.Trim(tok, "'\"")
+		if tok == "" {
+			continue
+		}
 		matched := tok == c.IP ||
 			(c.Hostname != "" && strings.EqualFold(tok, c.Hostname)) ||
 			(c.DeviceID != "" && strings.EqualFold(tok, c.DeviceID))
@@ -65,17 +70,15 @@ func (c ClientContext) matchesClientFilter(allowed []string) bool {
 			}
 			continue
 		}
+		hasPositive = true
 		if matched {
-			return true
+			positiveMatched = true
 		}
 	}
-	// If all entries were negated (~client), and none matched, return true.
-	for _, raw := range allowed {
-		if !strings.HasPrefix(strings.TrimSpace(raw), "~") {
-			return false
-		}
+	if !hasPositive {
+		return true
 	}
-	return true
+	return positiveMatched
 }
 
 func (r FilterRule) matchesType(qtype string) bool {
@@ -268,12 +271,21 @@ func ParseRuleLine(line, source string) ([]FilterRule, bool) {
 	if raw == "" || strings.HasPrefix(raw, "!") || strings.HasPrefix(raw, "#") || strings.HasPrefix(raw, "[") {
 		return nil, false
 	}
-	// Strip inline '#' comment (common in hosts files)
-	if idx := strings.IndexByte(raw, '#'); idx != -1 {
-		raw = strings.TrimSpace(raw[:idx])
-		if raw == "" {
-			return nil, false
+	// Reject cosmetic/element-hiding rules BEFORE stripping inline '#' comments.
+	if strings.Contains(raw, "##") || strings.Contains(raw, "#@#") ||
+		strings.Contains(raw, "#?#") || strings.Contains(raw, "#$#") ||
+		strings.Contains(raw, "#@$#") || strings.Contains(raw, "#@?#") {
+		return nil, false
+	}
+	// Strip inline '#' comment only when preceded by whitespace (common in hosts files).
+	for i := 1; i < len(raw); i++ {
+		if raw[i] == '#' && (raw[i-1] == ' ' || raw[i-1] == '\t') {
+			raw = strings.TrimSpace(raw[:i])
+			break
 		}
+	}
+	if raw == "" {
+		return nil, false
 	}
 
 	// Hosts file format: "0.0.0.0 domain1 domain2" or "127.0.0.1 domain"
@@ -310,31 +322,51 @@ func ParseRuleLine(line, source string) ([]FilterRule, bool) {
 		s = s[:idx]
 		for _, mod := range strings.Split(modStr, ",") {
 			mod = strings.TrimSpace(mod)
+			if mod == "" {
+				return nil, false
+			}
 			switch {
 			case mod == "important":
 				r.Important = true
 			case strings.HasPrefix(mod, "client="):
 				val := strings.Trim(strings.TrimPrefix(mod, "client="), "'\"")
+				parts := 0
 				for _, c := range strings.Split(val, "|") {
 					c = strings.TrimSpace(c)
 					if c != "" {
 						r.Clients = append(r.Clients, c)
+						parts++
 					}
+				}
+				if parts == 0 {
+					return nil, false
 				}
 			case strings.HasPrefix(mod, "dnstype="):
 				val := strings.TrimPrefix(mod, "dnstype=")
+				parts := 0
 				for _, dt := range strings.Split(val, "|") {
 					dt = strings.TrimSpace(dt)
-					if dt != "" {
-						r.DNSTypes = append(r.DNSTypes, dt)
+					if dt == "" {
+						continue
 					}
+					if strings.HasPrefix(dt, "~") {
+						return nil, false
+					}
+					r.DNSTypes = append(r.DNSTypes, dt)
+					parts++
 				}
+				if parts == 0 {
+					return nil, false
+				}
+			default:
+				// Reject unsupported or negating modifiers ($badfilter, $third-party, $3p, $denyallow, $dnsrewrite, etc.)
+				return nil, false
 			}
 		}
 	}
 
-	// Reject cosmetic/HTML rules (##, #@#, etc.) and URL-path-only rules not relevant to DNS
-	if strings.Contains(s, "##") || strings.Contains(s, "#@#") || strings.Contains(s, "/") {
+	// Reject URL-path-only rules not relevant to DNS
+	if strings.Contains(s, "/") {
 		return nil, false
 	}
 
@@ -352,7 +384,7 @@ func ParseRuleLine(line, source string) ([]FilterRule, bool) {
 	s = strings.TrimSuffix(s, "|")
 	s = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
 
-	if s == "" || strings.ContainsAny(s, " \t*?[]()") {
+	if s == "" || strings.ContainsAny(s, " \t*?[]()#") {
 		return nil, false
 	}
 	r.Domain = s

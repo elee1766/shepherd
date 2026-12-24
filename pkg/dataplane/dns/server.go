@@ -84,6 +84,7 @@ type Server struct {
 }
 
 type listenerSpec struct {
+	valid           bool
 	Enabled         bool
 	ListenAddresses []string
 	Port            int
@@ -105,6 +106,7 @@ func specFromDNSConfig(cfg model.DNSConfig) listenerSpec {
 	sort.Strings(addrs)
 	addrs = slices.Compact(addrs)
 	return listenerSpec{
+		valid:           true,
 		Enabled:         cfg.Enabled,
 		ListenAddresses: addrs,
 		Port:            cfg.Port,
@@ -114,7 +116,8 @@ func specFromDNSConfig(cfg model.DNSConfig) listenerSpec {
 }
 
 func (a listenerSpec) equal(b listenerSpec) bool {
-	return a.Enabled == b.Enabled &&
+	return a.valid == b.valid &&
+		a.Enabled == b.Enabled &&
 		a.Port == b.Port &&
 		a.DoTEnabled == b.DoTEnabled &&
 		a.DoTPort == b.DoTPort &&
@@ -500,6 +503,7 @@ func (s *Server) reconcileListeners(ctx context.Context, cfg model.DNSConfig) er
 		s.srvMu.Unlock()
 		return nil
 	}
+	prevSpec := s.boundSpec
 	current := append([]*managedListener(nil), s.listeners...)
 	s.srvMu.Unlock()
 
@@ -577,14 +581,48 @@ func (s *Server) reconcileListeners(ctx context.Context, cfg model.DNSConfig) er
 	// Shut down listeners on conflicting ports first (e.g. 127.0.0.1:53 -> 0.0.0.0:53)
 	shutdownListeners(removeBefore)
 
+	rollbackRemoved := func() {
+		// Invalidate boundSpec so reverting config always rebinds even if best-effort rollback fails.
+		s.srvMu.Lock()
+		s.boundSpec = listenerSpec{}
+		s.srvMu.Unlock()
+
+		if len(removeBefore) == 0 {
+			return
+		}
+		rollbackTargets := make([]listenerTarget, 0, len(removeBefore))
+		for _, ml := range removeBefore {
+			rollbackTargets = append(rollbackTargets, listenerTarget{
+				key:   ml.key,
+				proto: ml.proto,
+				addr:  ml.addr,
+				port:  ml.port,
+			})
+		}
+		restored, rerr := s.bindTargets(rollbackTargets)
+		if rerr != nil {
+			s.logger.Warn("failed to restore previous dns listeners after rebind error", "err", rerr)
+			return
+		}
+		if aerr := s.activateManagedListeners(restored); aerr != nil {
+			s.logger.Warn("failed to activate restored dns listeners after rebind error", "err", aerr)
+			return
+		}
+		s.srvMu.Lock()
+		s.boundSpec = prevSpec
+		s.srvMu.Unlock()
+	}
+
 	// Bind and start new listeners before shutting down non-conflicting old listeners
 	if len(toAdd) > 0 {
 		added, err := s.bindTargets(toAdd)
 		if err != nil {
 			s.logger.Warn("failed to rebind dns listeners", "err", err)
+			rollbackRemoved()
 			return err
 		}
 		if err := s.activateManagedListeners(added); err != nil {
+			rollbackRemoved()
 			return err
 		}
 	}
@@ -619,6 +657,9 @@ func (s *Server) Stop(ctx context.Context) error {
 		close(s.stopCh)
 	}
 	s.wg.Wait()
+	if prev := s.forwarder.Load(); prev != nil {
+		prev.Close()
+	}
 	s.tlsMgr.Close()
 	return nil
 }
@@ -772,7 +813,9 @@ func (s *Server) reloadAll(ctx context.Context, fetchBlocklists bool) error {
 	if err != nil {
 		return err
 	}
-	s.forwarder.Store(fwd)
+	if prev := s.forwarder.Swap(fwd); prev != nil {
+		prev.Close()
+	}
 	s.cache.Store(NewResponseCache(st.DNS.CacheSize, st.DNS.CacheMinTTL, st.DNS.CacheMaxTTL))
 
 	eng, _ := s.blocklists.Build(ctx, st.DNS.Blocklists, s.collectAllUserRules(st), fetchBlocklists)
@@ -791,7 +834,7 @@ func (s *Server) collectAllUserRules(st *model.DesiredState) []string {
 			if r == "" {
 				continue
 			}
-			if !strings.Contains(r, "$client=") {
+			if !strings.Contains(r, "$client=") && !strings.Contains(r, ",client=") {
 				if strings.Contains(r, "$") {
 					r = r + ",client='" + d.Hostname + "'"
 				} else {
@@ -944,11 +987,32 @@ func (s *Server) handleQuery(ctx context.Context, req *mdns.Msg, clientIP, proto
 		resp.Ns = authority
 		resp.Rcode = rcode
 		res.Action = "local"
-		res.RCode = mdns.RcodeToString[rcode]
+
+		// If a custom CNAME points to an external domain for an A/AAAA query, chase it upstream
+		// so stub resolvers receive the final A/AAAA answer alongside the CNAME record.
+		if target, needChase := z.NeedsUpstreamCNAMEChase(q, answers, rcode); needChase {
+			fwd := s.forwarder.Load()
+			if fwd.HasUpstreams() {
+				targetQ := mdns.Question{Name: target, Qtype: q.Qtype, Qclass: q.Qclass}
+				upMsg, upAddr, _, upErr := s.resolveExternal(ctx, targetQ)
+				if upErr == nil && upMsg != nil {
+					resp.Authoritative = false
+					resp.Answer = append(resp.Answer, upMsg.Answer...)
+					if upMsg.Rcode != mdns.RcodeSuccess {
+						resp.Rcode = upMsg.Rcode
+						resp.Ns = upMsg.Ns
+					}
+					res.Upstream = upAddr
+					s.learnIPDomains(domain, upMsg.Answer)
+				}
+			}
+		}
+
+		res.RCode = mdns.RcodeToString[resp.Rcode]
 		if res.RCode == "" {
 			res.RCode = "NOERROR"
 		}
-		res.Answers = formatRRs(answers)
+		res.Answers = formatRRs(resp.Answer)
 		res.LatencyMs = elapsedMs(start)
 		if recordStats {
 			s.recordQuery(st, client, q, proto, res, start)
@@ -976,48 +1040,40 @@ func (s *Server) handleQuery(ctx context.Context, req *mdns.Msg, clientIP, proto
 		}
 	}
 
-	// 3. Cache lookup
-	cache := s.cache.Load()
-	if cached, ok := cache.Get(q); ok {
-		cached.SetReply(req)
-		cached.RecursionAvailable = true
+	// 3 & 4. Cache lookup and bounded upstream resolution with detached singleflight deduplication
+	upMsg, upAddr, fromCache, err := s.resolveExternal(ctx, q)
+	if fromCache && upMsg != nil {
+		rcode := upMsg.Rcode
+		upMsg.SetReply(req)
+		upMsg.Rcode = rcode
+		upMsg.RecursionAvailable = true
 		res.Action = "cached"
-		res.RCode = mdns.RcodeToString[cached.Rcode]
-		res.Answers = formatRRs(cached.Answer)
+		res.RCode = mdns.RcodeToString[upMsg.Rcode]
+		res.Answers = formatRRs(upMsg.Answer)
 		res.LatencyMs = elapsedMs(start)
 		if recordStats {
 			s.recordQuery(st, client, q, proto, res, start)
 		}
-		return cached, res
+		return upMsg, res
 	}
-
-	// 4. Bounded upstream resolution with singleflight deduplication
-	select {
-	case s.upstreamSem <- struct{}{}:
-		defer func() { <-s.upstreamSem }()
-	default:
-		resp.Rcode = mdns.RcodeServerFailure
-		res.Action = "error"
-		res.RCode = "SERVFAIL"
-		res.LatencyMs = elapsedMs(start)
-		if recordStats {
-			s.recordQuery(st, client, q, proto, res, start)
-		}
-		return resp, res
-	}
-
-	fwd := s.forwarder.Load()
-	upMsg, upAddr, err := cache.Do(q, func() (*mdns.Msg, string, error) {
-		upReq := new(mdns.Msg)
-		upReq.SetQuestion(q.Name, q.Qtype)
-		upReq.RecursionDesired = true
-		m, a, e := fwd.Exchange(ctx, upReq)
-		if e == nil && m != nil {
-			cache.Set(q, m)
-		}
-		return m, a, e
-	})
 	if err != nil || upMsg == nil {
+		if upMsg != nil {
+			rcode := upMsg.Rcode
+			upMsg.SetReply(req)
+			upMsg.Rcode = rcode
+			upMsg.RecursionAvailable = true
+			res.Action = "error"
+			res.RCode = mdns.RcodeToString[upMsg.Rcode]
+			if res.RCode == "" {
+				res.RCode = "SERVFAIL"
+			}
+			res.Upstream = upAddr
+			res.LatencyMs = elapsedMs(start)
+			if recordStats {
+				s.recordQuery(st, client, q, proto, res, start)
+			}
+			return upMsg, res
+		}
 		resp.Rcode = mdns.RcodeServerFailure
 		res.Action = "error"
 		res.RCode = "SERVFAIL"
@@ -1029,7 +1085,9 @@ func (s *Server) handleQuery(ctx context.Context, req *mdns.Msg, clientIP, proto
 		return resp, res
 	}
 
+	rcode := upMsg.Rcode
 	upMsg.SetReply(req)
+	upMsg.Rcode = rcode
 	upMsg.RecursionAvailable = true
 	s.learnIPDomains(domain, upMsg.Answer)
 
@@ -1042,6 +1100,39 @@ func (s *Server) handleQuery(ctx context.Context, req *mdns.Msg, clientIP, proto
 		s.recordQuery(st, client, q, proto, res, start)
 	}
 	return upMsg, res
+}
+
+var errUpstreamBusy = errors.New("upstream concurrency limit reached")
+
+func (s *Server) resolveExternal(ctx context.Context, q mdns.Question) (*mdns.Msg, string, bool, error) {
+	cache := s.cache.Load()
+	if cached, ok := cache.Get(q); ok {
+		return cached, "", true, nil
+	}
+
+	fwd := s.forwarder.Load()
+	upMsg, upAddr, err := cache.DoContext(ctx, q, func() (*mdns.Msg, string, error) {
+		select {
+		case s.upstreamSem <- struct{}{}:
+			defer func() { <-s.upstreamSem }()
+		default:
+			return nil, "", errUpstreamBusy
+		}
+		// Detach from the initiating client's cancellation so coalesced singleflight waiters
+		// are not poisoned if one client (e.g. DoH) disconnects early, while keeping a strict timeout.
+		sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), fwd.TotalTimeout())
+		defer sfCancel()
+
+		upReq := new(mdns.Msg)
+		upReq.SetQuestion(q.Name, q.Qtype)
+		upReq.RecursionDesired = true
+		m, a, e := fwd.Exchange(sfCtx, upReq)
+		if e == nil && m != nil {
+			cache.Set(q, m)
+		}
+		return m, a, e
+	})
+	return upMsg, upAddr, false, err
 }
 
 func (s *Server) shouldFilter(st *model.DesiredState, client ClientContext) bool {
@@ -1131,12 +1222,42 @@ func (s *Server) learnIPDomains(domain string, answers []mdns.RR) {
 	s.dynMu.Unlock()
 }
 
+const (
+	maxRLBuckets      = 10000
+	rlBucketStaleTTL  = 5 * time.Minute
+	maxTrackedCounter = 10000
+)
+
 func (s *Server) allowRate(clientIP string, limitPerSec int) bool {
 	now := time.Now()
 	s.rlMu.Lock()
 	defer s.rlMu.Unlock()
 	b, ok := s.rlBuckets[clientIP]
 	if !ok {
+		if len(s.rlBuckets) >= maxRLBuckets {
+			// Evict stale client buckets first.
+			for k, v := range s.rlBuckets {
+				if now.Sub(v.last) > rlBucketStaleTTL {
+					delete(s.rlBuckets, k)
+				}
+			}
+			// If still at capacity, evict the oldest half to bound memory strictly.
+			if len(s.rlBuckets) >= maxRLBuckets {
+				type entry struct {
+					k    string
+					last time.Time
+				}
+				all := make([]entry, 0, len(s.rlBuckets))
+				for k, v := range s.rlBuckets {
+					all = append(all, entry{k: k, last: v.last})
+				}
+				sort.Slice(all, func(i, j int) bool { return all[i].last.Before(all[j].last) })
+				drop := len(all) / 2
+				for i := 0; i < drop; i++ {
+					delete(s.rlBuckets, all[i].k)
+				}
+			}
+		}
 		b = &clientBucket{tokens: float64(limitPerSec), last: now}
 		s.rlBuckets[clientIP] = b
 	}
@@ -1151,6 +1272,17 @@ func (s *Server) allowRate(clientIP string, limitPerSec int) bool {
 	}
 	b.tokens -= 1.0
 	return true
+}
+
+func incrementBoundedCounter(m map[string]uint64, key string, maxSize int) {
+	if _, exists := m[key]; !exists && len(m) >= maxSize {
+		keep := topN(m, maxSize/2)
+		clear(m)
+		for _, rc := range keep {
+			m[rc.Key] = rc.Count
+		}
+	}
+	m[key]++
 }
 
 func (s *Server) recordQuery(st *model.DesiredState, client ClientContext, q mdns.Question, proto string, res TestResult, start time.Time) {
@@ -1179,11 +1311,11 @@ func (s *Server) recordQuery(st *model.DesiredState, client ClientContext, q mdn
 		clientKey = client.IP
 	}
 	s.statsMu.Lock()
-	s.topDomains[res.Domain]++
+	incrementBoundedCounter(s.topDomains, res.Domain, maxTrackedCounter)
 	if res.Action == "blocked" {
-		s.topBlocked[res.Domain]++
+		incrementBoundedCounter(s.topBlocked, res.Domain, maxTrackedCounter)
 	}
-	s.topClients[clientKey]++
+	incrementBoundedCounter(s.topClients, clientKey, maxTrackedCounter)
 	s.updateDeviceStatLocked(client.DeviceID, client.IP, client.Hostname, res.Action, start.UTC())
 	s.statsMu.Unlock()
 
@@ -1248,9 +1380,9 @@ func (s *Server) hydrateStats(ctx context.Context) {
 				s.errorQueries.Add(1)
 			}
 			if e.Domain != "" {
-				s.topDomains[e.Domain]++
+				incrementBoundedCounter(s.topDomains, e.Domain, maxTrackedCounter)
 				if e.Action == "blocked" {
-					s.topBlocked[e.Domain]++
+					incrementBoundedCounter(s.topBlocked, e.Domain, maxTrackedCounter)
 				}
 			}
 			deviceID := e.DeviceID

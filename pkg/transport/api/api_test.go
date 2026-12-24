@@ -1112,3 +1112,123 @@ func TestOpenAPISpecAndDocsEndpoints(t *testing.T) {
 		t.Fatalf("offline OpenAPI mismatch: version=%q paths=%d want=%d", offlineDoc.OpenAPI, len(offlineDoc.Paths), len(doc.Paths))
 	}
 }
+
+func TestSecurityCSWSHCSRFSNMPRedactionLastAdminAndYAMLAuth(t *testing.T) {
+	ctx := context.Background()
+	ts, _, reg, authSvc, _ := newTestAPI(t)
+
+	adminUser, err := authSvc.BootstrapAdmin(ctx, "admin", "supersecretpassword")
+	if err != nil {
+		t.Fatalf("bootstrap admin: %v", err)
+	}
+	adminTok, _, err := authSvc.CreateAPIToken(ctx, "admin-tok", auth.ScopeAdmin, "admin", nil)
+	if err != nil {
+		t.Fatalf("admin token: %v", err)
+	}
+	roTok, _, err := authSvc.CreateAPIToken(ctx, "ro-tok", auth.ScopeReadOnly, "admin", nil)
+	if err != nil {
+		t.Fatalf("ro token: %v", err)
+	}
+
+	// Seed an infra node with SNMP secrets.
+	_, err = reg.Mutate(ctx, "admin", "seed snmp node", func(st *model.DesiredState) error {
+		st.Topology.InfraNodes = []model.InfraNode{{
+			ID:             "sw-1",
+			Name:           "Core Switch",
+			Kind:           "switch",
+			ManagementIP:   "192.168.1.2",
+			SNMPEnabled:    true,
+			SNMPVersion:    "3",
+			SNMPCommunity:  "topsecret-comm",
+			SNMPv3AuthPass: "topsecret-auth",
+			SNMPv3PrivPass: "topsecret-priv",
+		}}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed snmp node: %v", err)
+	}
+
+	// 1. SNMP credentials must be redacted for readonly scope (JSON, YAML, and topology config), visible to admin.
+	for _, ep := range []string{"/api/v1/state", "/api/v1/state?format=yaml", "/api/v1/topology/config"} {
+		roResp := doReq(t, "GET", ts.URL+ep, roTok, "", nil)
+		roBody, _ := io.ReadAll(roResp.Body)
+		_ = roResp.Body.Close()
+		if roResp.StatusCode != http.StatusOK {
+			t.Fatalf("readonly GET %s status=%d", ep, roResp.StatusCode)
+		}
+		for _, secret := range []string{"topsecret-comm", "topsecret-auth", "topsecret-priv"} {
+			if strings.Contains(string(roBody), secret) {
+				t.Errorf("readonly GET %s leaked secret %q", ep, secret)
+			}
+		}
+
+		admResp := doReq(t, "GET", ts.URL+ep, adminTok, "", nil)
+		admBody, _ := io.ReadAll(admResp.Body)
+		_ = admResp.Body.Close()
+		if admResp.StatusCode != http.StatusOK || !strings.Contains(string(admBody), "topsecret-comm") {
+			t.Errorf("admin GET %s missing expected SNMP field (status=%d)", ep, admResp.StatusCode)
+		}
+	}
+
+	// 2. Unauthenticated malformed PUT /api/v1/state must return 401 before parsing YAML/JSON.
+	resp := doReq(t, "PUT", ts.URL+"/api/v1/state", "", "application/json", []byte("{not-json"))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated malformed PUT /api/v1/state status=%d, want 401", resp.StatusCode)
+	}
+
+	// 3. Deleting the last admin user must be rejected with 409 Conflict.
+	resp = doReq(t, "DELETE", ts.URL+"/api/v1/auth/users/"+adminUser.ID, adminTok, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("delete last admin status=%d, want 409", resp.StatusCode)
+	}
+
+	// 4. Session-cookie CSRF protection & CSWSH Origin check on /api/v1/ws.
+	rawSess, _, err := authSvc.Login(ctx, "127.0.0.1", "admin", "supersecretpassword")
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: auth.SessionCookieName, Value: rawSess}
+
+	// Cross-origin session POST must fail with 403.
+	csrfReq, _ := http.NewRequest("POST", ts.URL+"/api/v1/system/compact", nil)
+	csrfReq.AddCookie(sessCookie)
+	csrfReq.Header.Set("Origin", "http://evil.local")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("csrf req: %v", err)
+	}
+	_ = csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin session POST status=%d, want 403", csrfResp.StatusCode)
+	}
+
+	// Same-site subdomain Sec-Fetch-Site must also fail with 403.
+	sfsReq, _ := http.NewRequest("POST", ts.URL+"/api/v1/system/compact", nil)
+	sfsReq.AddCookie(sessCookie)
+	sfsReq.Header.Set("Sec-Fetch-Site", "same-site")
+	sfsResp, err := http.DefaultClient.Do(sfsReq)
+	if err != nil {
+		t.Fatalf("sfs req: %v", err)
+	}
+	_ = sfsResp.Body.Close()
+	if sfsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("same-site Sec-Fetch-Site session POST status=%d, want 403", sfsResp.StatusCode)
+	}
+
+	// Cross-origin WebSocket upgrade must be rejected (403).
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
+	badHeaders := http.Header{
+		"Origin": {"http://evil.local"},
+		"Cookie": {sessCookie.String()},
+	}
+	_, badWSResp, err := websocket.DefaultDialer.Dial(wsURL, badHeaders)
+	if err == nil {
+		t.Fatalf("expected cross-origin WS upgrade to fail")
+	}
+	if badWSResp != nil && badWSResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin WS status=%d, want 403", badWSResp.StatusCode)
+	}
+}

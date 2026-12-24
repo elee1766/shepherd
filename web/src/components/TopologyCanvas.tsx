@@ -28,16 +28,35 @@ const KIND_ACCENT: Record<string, number> = {
   network: 0x6366f1,
   switch: 0x10b981,
   ap: 0x8b5cf6,
+  device: 0x64748b,
   client: 0x64748b,
+  unknown: 0xf59e0b,
   discovered: 0xf59e0b,
 }
 
 const EDGE_COLOR: Record<string, number> = {
   wan: 0x0ea5e9,
+  interface: 0x6366f1,
   uplink: 0x2e85ff,
+  wired: 0x10b981,
   ethernet: 0x10b981,
   wifi: 0x8b5cf6,
+  manual: 0xf59e0b,
   inferred: 0x64748b,
+}
+
+interface AnimatedEdge {
+  x0: number
+  y0: number
+  cx1: number
+  cy1: number
+  cx2: number
+  cy2: number
+  x1: number
+  y1: number
+  color: number
+  speed: number
+  phase: number
 }
 
 function layoutTopology(
@@ -54,7 +73,9 @@ function layoutTopology(
 
   const visibleNodes = allNodes.filter((n) => {
     if (showOffline) return true
-    if (n.kind === 'client' || n.kind === 'discovered') return n.online
+    if (n.kind === 'device' || n.kind === 'unknown' || n.kind === 'client' || n.kind === 'discovered') {
+      return n.online
+    }
     return true
   })
   const visibleIds = new Set(visibleNodes.map((n) => n.id))
@@ -192,13 +213,43 @@ export function TopologyCanvas({
   const theme = useAtomValue(themeAtom)
   const { ref: sizeRef, width } = useElementSize<HTMLDivElement>()
   const mountRef = useRef<HTMLDivElement | null>(null)
+  const appRef = useRef<Application | null>(null)
   const worldRef = useRef<Container | null>(null)
+  const sceneRef = useRef<Container | null>(null)
+  const particleLayerRef = useRef<Graphics | null>(null)
+  const animEdgesRef = useRef<AnimatedEdge[]>([])
   const viewTransformRef = useRef({ x: 80, y: 80, scale: 1 })
   const [orientation, setOrientation] = useState<'horizontal' | 'vertical'>('horizontal')
   const [showOffline, setShowOffline] = useState(true)
   const [animateFlow, setAnimateFlow] = useState(true)
   const [zoomPct, setZoomPct] = useState(100)
   const [rendererKind, setRendererKind] = useState<string>('')
+  const [appReady, setAppReady] = useState(false)
+
+  const onSelectNodeRef = useRef(onSelectNode)
+  const animateFlowRef = useRef(animateFlow)
+  const widthRef = useRef(width)
+  const heightRef = useRef(height)
+  const themeRef = useRef(theme)
+  const hasAutoFitRef = useRef(false)
+  const prevOrientationRef = useRef(orientation)
+
+  useEffect(() => {
+    onSelectNodeRef.current = onSelectNode
+  }, [onSelectNode])
+
+  useEffect(() => {
+    animateFlowRef.current = animateFlow
+  }, [animateFlow])
+
+  useEffect(() => {
+    widthRef.current = width
+    heightRef.current = height
+  }, [width, height])
+
+  useEffect(() => {
+    themeRef.current = theme
+  }, [theme])
 
   const layout = useMemo(
     () => layoutTopology(graph, orientation, showOffline),
@@ -247,43 +298,51 @@ export function TopologyCanvas({
     [width, height, applyTransform],
   )
 
+  // Initialize ONE PixiJS v8 Application per mount, guarding against React 19 StrictMode unmount races.
   useEffect(() => {
     const mount = mountRef.current
-    if (!mount || width < 40) return
+    if (!mount) return
 
     let destroyed = false
+    let initialized = false
+    let cleanupEvents: (() => void) | undefined
     const app = new Application()
-    const isDark = theme === 'dark'
+
+    const destroyApp = () => {
+      try {
+        app.destroy(
+          { removeView: true },
+          { children: true, texture: true, textureSource: true, context: true },
+        )
+      } catch {
+        // ignore if renderer context was already torn down
+      }
+    }
 
     const init = async () => {
+      const initOpts = {
+        width: Math.max(300, Math.floor(widthRef.current || mount.clientWidth || 640)),
+        height: heightRef.current,
+        backgroundColor: themeRef.current === 'dark' ? 0x131518 : 0xf5f6f8,
+        antialias: true,
+        autoDensity: true,
+        resolution: Math.min(2, window.devicePixelRatio || 1),
+      }
       try {
-        await app.init({
-          width: Math.floor(width),
-          height,
-          backgroundColor: isDark ? 0x131518 : 0xf5f6f8,
-          antialias: true,
-          autoDensity: true,
-          resolution: Math.min(2, window.devicePixelRatio || 1),
-          preference: 'webgl',
-        })
+        await app.init({ ...initOpts, preference: 'webgl' })
       } catch {
+        if (destroyed) return
         // Fallback cleanly to Canvas 2D renderer if WebGL is disabled (e.g., headless software envs)
-        await app.init({
-          width: Math.floor(width),
-          height,
-          backgroundColor: isDark ? 0x131518 : 0xf5f6f8,
-          antialias: true,
-          autoDensity: true,
-          resolution: Math.min(2, window.devicePixelRatio || 1),
-          preference: 'canvas',
-        })
+        await app.init({ ...initOpts, preference: 'canvas' })
       }
 
+      initialized = true
       if (destroyed) {
-        app.destroy(true)
+        destroyApp()
         return
       }
 
+      appRef.current = app
       setRendererKind(app.renderer.name)
       mount.innerHTML = ''
       mount.appendChild(app.canvas)
@@ -291,172 +350,29 @@ export function TopologyCanvas({
       app.canvas.style.cursor = 'grab'
 
       const world = new Container()
-      worldRef.current = world
+      const scene = new Container()
+      world.addChild(scene)
       app.stage.addChild(world)
-
-      // Subtle UniFi dot grid background (drawn in world space)
-      const gridG = new Graphics()
-      const dotColor = isDark ? 0x262b33 : 0xd9dee7
-      const { minX, minY, maxX, maxY } = layout.bounds
-      const pad = 600
-      const step = 32
-      for (let gx = Math.floor((minX - pad) / step) * step; gx <= maxX + pad; gx += step) {
-        for (let gy = Math.floor((minY - pad) / step) * step; gy <= maxY + pad; gy += step) {
-          gridG.circle(gx, gy, 1).fill({ color: dotColor, alpha: 0.7 })
-        }
-      }
-      world.addChild(gridG)
-
-      const edgeLayer = new Graphics()
-      const particleLayer = new Graphics()
-      const labelLayer = new Container()
-      const nodeLayer = new Container()
-      world.addChild(edgeLayer, particleLayer, labelLayer, nodeLayer)
-
-      interface AnimatedEdge {
-        x0: number
-        y0: number
-        cx1: number
-        cy1: number
-        cx2: number
-        cy2: number
-        x1: number
-        y1: number
-        color: number
-        speed: number
-        phase: number
-      }
-      const animEdges: AnimatedEdge[] = []
-
-      const labelStyle = new TextStyle({
-        fontFamily: 'Inter, system-ui, sans-serif',
-        fontSize: 10,
-        fontWeight: '500',
-        fill: isDark ? 0x8f98a6 : 0x5c6470,
-      })
-
-      for (let i = 0; i < layout.edges.length; i++) {
-        const { edge, from, to } = layout.edges[i]
-        const x0 = orientation === 'horizontal' ? from.x + NODE_W / 2 : from.x
-        const y0 = orientation === 'horizontal' ? from.y : from.y + NODE_H / 2
-        const x1 = orientation === 'horizontal' ? to.x - NODE_W / 2 : to.x
-        const y1 = orientation === 'horizontal' ? to.y : to.y - NODE_H / 2
-
-        const cx1 = orientation === 'horizontal' ? x0 + (x1 - x0) * 0.5 : x0
-        const cy1 = orientation === 'horizontal' ? y0 : y0 + (y1 - y0) * 0.5
-        const cx2 = orientation === 'horizontal' ? x0 + (x1 - x0) * 0.5 : x1
-        const cy2 = orientation === 'horizontal' ? y1 : y0 + (y1 - y0) * 0.5
-
-        const color = EDGE_COLOR[edge.kind] ?? (isDark ? 0x4b5563 : 0x94a3b8)
-        const isHighlighted = selectedId === edge.source || selectedId === edge.target
-        edgeLayer
-          .moveTo(x0, y0)
-          .bezierCurveTo(cx1, cy1, cx2, cy2, x1, y1)
-          .stroke({
-            color,
-            width: isHighlighted ? 2.4 : 1.5,
-            alpha: to.node.online ? (isHighlighted ? 0.95 : 0.65) : 0.25,
-          })
-
-        const caption = [edge.port, edge.speed_mbps ? `${edge.speed_mbps}M` : '', edge.ssid]
-          .filter(Boolean)
-          .join(' · ')
-        if (caption) {
-          const [mx, my] = cubicPoint(0.5, x0, y0, cx1, cy1, cx2, cy2, x1, y1)
-          const txt = new Text({ text: caption, style: labelStyle })
-          txt.anchor.set(0.5, 0.5)
-          txt.position.set(mx, my - 9)
-          labelLayer.addChild(txt)
-        }
-
-        if (animateFlow && to.node.online) {
-          const totalBps = (to.node.rx_bps ?? 0) + (to.node.tx_bps ?? 0)
-          const speed = totalBps > 0 ? Math.min(0.65, 0.16 + Math.log10(totalBps + 10) * 0.06) : 0.14
-          animEdges.push({ x0, y0, cx1, cy1, cx2, cy2, x1, y1, color, speed, phase: (i * 0.31) % 1 })
-        }
-      }
-
-      const titleStyle = new TextStyle({
-        fontFamily: 'Inter, system-ui, sans-serif',
-        fontSize: 12,
-        fontWeight: '600',
-        fill: isDark ? 0xf1f3f6 : 0x1b1f24,
-      })
-      const subStyle = new TextStyle({
-        fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-        fontSize: 10,
-        fill: isDark ? 0x8f98a6 : 0x5c6470,
-      })
-
-      for (const p of layout.nodes) {
-        const { node, x, y } = p
-        const card = new Container()
-        card.position.set(x - NODE_W / 2, y - NODE_H / 2)
-        card.eventMode = 'static'
-        card.cursor = 'pointer'
-
-        const accent = KIND_ACCENT[node.kind] ?? 0x64748b
-        const isSelected = selectedId === node.id
-        const bg = new Graphics()
-
-        const drawCard = (hover: boolean) => {
-          bg.clear()
-          if (isSelected) {
-            bg.roundRect(-3, -3, NODE_W + 6, NODE_H + 6, 11).stroke({ color: 0x2e85ff, width: 2, alpha: 0.9 })
-          }
-          bg.roundRect(0, 0, NODE_W, NODE_H, 8)
-            .fill({ color: isDark ? (hover ? 0x23272e : 0x1b1e23) : hover ? 0xf8fafc : 0xffffff })
-            .stroke({
-              color: isSelected ? 0x2e85ff : isDark ? 0x2e343d : 0xdce1e9,
-              width: 1,
-            })
-          // UniFi kind indicator strip on left edge
-          bg.roundRect(0, 8, 3.5, NODE_H - 16, 2).fill({ color: accent, alpha: node.online ? 1 : 0.4 })
-          // Online status dot
-          bg.circle(NODE_W - 13, 14, 3.5).fill({ color: node.online ? 0x22c55e : 0x6b7280 })
-        }
-
-        drawCard(false)
-        card.addChild(bg)
-
-        const rawLabel = node.name || node.id
-        const shortLabel = rawLabel.length > 18 ? `${rawLabel.slice(0, 17)}…` : rawLabel
-        const title = new Text({ text: shortLabel, style: titleStyle })
-        title.position.set(12, 9)
-        card.addChild(title)
-
-        const totalBps = (node.rx_bps ?? 0) + (node.tx_bps ?? 0)
-        const subText = node.ip || (totalBps > 0 ? formatBps(totalBps) : node.kind.toUpperCase())
-        const sub = new Text({ text: subText.slice(0, 22), style: subStyle })
-        sub.position.set(12, 29)
-        card.addChild(sub)
-
-        card.on('pointerover', () => drawCard(true))
-        card.on('pointerout', () => drawCard(false))
-        card.on('pointertap', (e) => {
-          e.stopPropagation()
-          onSelectNode(node)
-        })
-
-        nodeLayer.addChild(card)
-      }
-
-      // Fit initially
-      fitView()
+      worldRef.current = world
+      sceneRef.current = scene
+      applyTransform()
 
       // Animate live traffic pulses along active links
       let elapsed = 0
-      if (animateFlow && animEdges.length > 0) {
-        app.ticker.add((ticker) => {
-          elapsed += ticker.deltaMS / 1000
-          particleLayer.clear()
-          for (const ae of animEdges) {
-            const t = (elapsed * ae.speed + ae.phase) % 1
-            const [px, py] = cubicPoint(t, ae.x0, ae.y0, ae.cx1, ae.cy1, ae.cx2, ae.cy2, ae.x1, ae.y1)
-            particleLayer.circle(px, py, 2.8).fill({ color: ae.color, alpha: 0.92 })
-          }
-        })
-      }
+      app.ticker.add((ticker) => {
+        const particleLayer = particleLayerRef.current
+        if (!particleLayer || particleLayer.destroyed) return
+        particleLayer.clear()
+        if (!animateFlowRef.current) return
+        const animEdges = animEdgesRef.current
+        if (animEdges.length === 0) return
+        elapsed += ticker.deltaMS / 1000
+        for (const ae of animEdges) {
+          const t = (elapsed * ae.speed + ae.phase) % 1
+          const [px, py] = cubicPoint(t, ae.x0, ae.y0, ae.cx1, ae.cy1, ae.cx2, ae.cy2, ae.x1, ae.y1)
+          particleLayer.circle(px, py, 2.8).fill({ color: ae.color, alpha: 0.92 })
+        }
+      })
 
       // Pointer drag pan + wheel zoom directly on the canvas
       let dragging = false
@@ -503,41 +419,213 @@ export function TopologyCanvas({
       window.addEventListener('pointerup', onUp)
       app.canvas.addEventListener('wheel', onWheel, { passive: false })
 
-      return () => {
+      cleanupEvents = () => {
         app.canvas.removeEventListener('pointerdown', onDown)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         app.canvas.removeEventListener('wheel', onWheel)
       }
+
+      setAppReady(true)
     }
 
-    let cleanupEvents: (() => void) | undefined
-    void init().then((fn) => {
-      cleanupEvents = fn
+    void init().catch(() => {
+      if (destroyed && initialized) {
+        destroyApp()
+      }
     })
 
     return () => {
       destroyed = true
       cleanupEvents?.()
+      appRef.current = null
       worldRef.current = null
-      try {
-        app.destroy(true)
-      } catch {
-        // ignore if destroyed before init completed
+      sceneRef.current = null
+      particleLayerRef.current = null
+      animEdgesRef.current = []
+      if (initialized) {
+        destroyApp()
       }
     }
-  }, [
-    layout,
-    selectedId,
-    theme,
-    width,
-    height,
-    orientation,
-    animateFlow,
-    onSelectNode,
-    fitView,
-    applyTransform,
-  ])
+  }, [applyTransform])
+
+  // Resize renderer without tearing down the WebGL context
+  useEffect(() => {
+    if (!appReady || !appRef.current || width < 40) return
+    appRef.current.renderer.resize(Math.floor(width), height)
+  }, [appReady, width, height])
+
+  // Auto-fit only on initial non-empty graph load or explicit orientation change
+  useEffect(() => {
+    if (!appReady || width < 40) return
+    const orientationChanged = prevOrientationRef.current !== orientation
+    if (orientationChanged) {
+      prevOrientationRef.current = orientation
+      if (layout.nodes.length > 0) {
+        hasAutoFitRef.current = true
+        fitView()
+      }
+      return
+    }
+    if (!hasAutoFitRef.current && layout.nodes.length > 0) {
+      hasAutoFitRef.current = true
+      fitView()
+    }
+  }, [appReady, width, orientation, layout.nodes.length, fitView])
+
+  // Redraw scene graph without recreating PixiJS Application or resetting pan/zoom
+  useEffect(() => {
+    const app = appRef.current
+    const scene = sceneRef.current
+    if (!appReady || !app || !scene) return
+
+    const isDark = theme === 'dark'
+    app.renderer.background.color = isDark ? 0x131518 : 0xf5f6f8
+
+    particleLayerRef.current = null
+    animEdgesRef.current = []
+    const oldChildren = scene.removeChildren()
+    for (const child of oldChildren) {
+      child.destroy({ children: true, texture: true, textureSource: true })
+    }
+
+    // Subtle UniFi dot grid background (drawn in world space)
+    const gridG = new Graphics()
+    const dotColor = isDark ? 0x262b33 : 0xd9dee7
+    const { minX, minY, maxX, maxY } = layout.bounds
+    const pad = 600
+    const step = 32
+    for (let gx = Math.floor((minX - pad) / step) * step; gx <= maxX + pad; gx += step) {
+      for (let gy = Math.floor((minY - pad) / step) * step; gy <= maxY + pad; gy += step) {
+        gridG.circle(gx, gy, 1).fill({ color: dotColor, alpha: 0.7 })
+      }
+    }
+    scene.addChild(gridG)
+
+    const edgeLayer = new Graphics()
+    const particleLayer = new Graphics()
+    const labelLayer = new Container()
+    const nodeLayer = new Container()
+    scene.addChild(edgeLayer, particleLayer, labelLayer, nodeLayer)
+
+    const animEdges: AnimatedEdge[] = []
+
+    const labelStyle = new TextStyle({
+      fontFamily: 'Inter, system-ui, sans-serif',
+      fontSize: 10,
+      fontWeight: '500',
+      fill: isDark ? 0x8f98a6 : 0x5c6470,
+    })
+
+    for (let i = 0; i < layout.edges.length; i++) {
+      const { edge, from, to } = layout.edges[i]
+      const x0 = orientation === 'horizontal' ? from.x + NODE_W / 2 : from.x
+      const y0 = orientation === 'horizontal' ? from.y : from.y + NODE_H / 2
+      const x1 = orientation === 'horizontal' ? to.x - NODE_W / 2 : to.x
+      const y1 = orientation === 'horizontal' ? to.y : to.y - NODE_H / 2
+
+      const cx1 = orientation === 'horizontal' ? x0 + (x1 - x0) * 0.5 : x0
+      const cy1 = orientation === 'horizontal' ? y0 : y0 + (y1 - y0) * 0.5
+      const cx2 = orientation === 'horizontal' ? x0 + (x1 - x0) * 0.5 : x1
+      const cy2 = orientation === 'horizontal' ? y1 : y0 + (y1 - y0) * 0.5
+
+      const color = EDGE_COLOR[edge.kind] ?? (isDark ? 0x4b5563 : 0x94a3b8)
+      const isHighlighted = selectedId === edge.source || selectedId === edge.target
+      edgeLayer
+        .moveTo(x0, y0)
+        .bezierCurveTo(cx1, cy1, cx2, cy2, x1, y1)
+        .stroke({
+          color,
+          width: isHighlighted ? 2.4 : 1.5,
+          alpha: to.node.online ? (isHighlighted ? 0.95 : 0.65) : 0.25,
+        })
+
+      const caption = [edge.port, edge.speed_mbps ? `${edge.speed_mbps}M` : '', edge.ssid]
+        .filter(Boolean)
+        .join(' · ')
+      if (caption) {
+        const [mx, my] = cubicPoint(0.5, x0, y0, cx1, cy1, cx2, cy2, x1, y1)
+        const txt = new Text({ text: caption, style: labelStyle })
+        txt.anchor.set(0.5, 0.5)
+        txt.position.set(mx, my - 9)
+        labelLayer.addChild(txt)
+      }
+
+      if (animateFlow && to.node.online) {
+        const totalBps = (to.node.rx_bps ?? 0) + (to.node.tx_bps ?? 0)
+        const speed = totalBps > 0 ? Math.min(0.65, 0.16 + Math.log10(totalBps + 10) * 0.06) : 0.14
+        animEdges.push({ x0, y0, cx1, cy1, cx2, cy2, x1, y1, color, speed, phase: (i * 0.31) % 1 })
+      }
+    }
+
+    const titleStyle = new TextStyle({
+      fontFamily: 'Inter, system-ui, sans-serif',
+      fontSize: 12,
+      fontWeight: '600',
+      fill: isDark ? 0xf1f3f6 : 0x1b1f24,
+    })
+    const subStyle = new TextStyle({
+      fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+      fontSize: 10,
+      fill: isDark ? 0x8f98a6 : 0x5c6470,
+    })
+
+    for (const p of layout.nodes) {
+      const { node, x, y } = p
+      const card = new Container()
+      card.position.set(x - NODE_W / 2, y - NODE_H / 2)
+      card.eventMode = 'static'
+      card.cursor = 'pointer'
+
+      const accent = KIND_ACCENT[node.kind] ?? 0x64748b
+      const isSelected = selectedId === node.id
+      const bg = new Graphics()
+
+      const drawCard = (hover: boolean) => {
+        bg.clear()
+        if (isSelected) {
+          bg.roundRect(-3, -3, NODE_W + 6, NODE_H + 6, 11).stroke({ color: 0x2e85ff, width: 2, alpha: 0.9 })
+        }
+        bg.roundRect(0, 0, NODE_W, NODE_H, 8)
+          .fill({ color: isDark ? (hover ? 0x23272e : 0x1b1e23) : hover ? 0xf8fafc : 0xffffff })
+          .stroke({
+            color: isSelected ? 0x2e85ff : isDark ? 0x2e343d : 0xdce1e9,
+            width: 1,
+          })
+        // UniFi kind indicator strip on left edge
+        bg.roundRect(0, 8, 3.5, NODE_H - 16, 2).fill({ color: accent, alpha: node.online ? 1 : 0.4 })
+        // Online status dot
+        bg.circle(NODE_W - 13, 14, 3.5).fill({ color: node.online ? 0x22c55e : 0x6b7280 })
+      }
+
+      drawCard(false)
+      card.addChild(bg)
+
+      const rawLabel = node.name || node.id
+      const shortLabel = rawLabel.length > 18 ? `${rawLabel.slice(0, 17)}…` : rawLabel
+      const title = new Text({ text: shortLabel, style: titleStyle })
+      title.position.set(12, 9)
+      card.addChild(title)
+
+      const totalBps = (node.rx_bps ?? 0) + (node.tx_bps ?? 0)
+      const subText = node.ip || (totalBps > 0 ? formatBps(totalBps) : node.kind.toUpperCase())
+      const sub = new Text({ text: subText.slice(0, 22), style: subStyle })
+      sub.position.set(12, 29)
+      card.addChild(sub)
+
+      card.on('pointerover', () => drawCard(true))
+      card.on('pointerout', () => drawCard(false))
+      card.on('pointertap', (e) => {
+        e.stopPropagation()
+        onSelectNodeRef.current(node)
+      })
+
+      nodeLayer.addChild(card)
+    }
+
+    particleLayerRef.current = particleLayer
+    animEdgesRef.current = animEdges
+  }, [appReady, layout, selectedId, theme, orientation, animateFlow])
 
   return (
     <div

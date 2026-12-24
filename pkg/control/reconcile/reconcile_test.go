@@ -827,3 +827,236 @@ func TestBackgroundStartReactsToProposalCreated(t *testing.T) {
 		t.Fatalf("timed out waiting for background reconciler to process proposal.created")
 	}
 }
+
+func TestInvalidAndSupersededProposalsDoNotBlockValidReplacement(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	// Seed an existing device so we can test both invalid and superseded conflicts.
+	_, err := h.reg.Mutate(ctx, "admin", "seed existing device", func(st *model.DesiredState) error {
+		st.Reconcile.Enabled = true
+		st.Reconcile.DefaultAction = model.ReconcileActionAutoApply
+		st.Reconcile.MinAutoApplyConfidence = 0.5
+		st.Devices = append(st.Devices, model.Device{
+			ID:       "dev-existing",
+			Hostname: "existing",
+			MACs:     []string{"aa:bb:cc:dd:ee:10"},
+			Notes:    "v1",
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.10"},
+			},
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	// 1. Invalid proposal (bad MAC) targeting hostname "nas" + IP .50 alongside a valid replacement.
+	pBad, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDevice,
+		Payload: mustJSON(t, model.Device{
+			Hostname: "nas",
+			MACs:     []string{"not-a-valid-mac"},
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.50"},
+			},
+		}),
+		Confidence: 0.9,
+	}, "agent-bad")
+	if err != nil {
+		t.Fatalf("submit pBad: %v", err)
+	}
+	pGood, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDevice,
+		Payload: mustJSON(t, model.Device{
+			Hostname: "nas",
+			MACs:     []string{"aa:bb:cc:dd:ee:50"},
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.50"},
+			},
+		}),
+		Confidence: 0.9,
+	}, "agent-good")
+	if err != nil {
+		t.Fatalf("submit pGood: %v", err)
+	}
+
+	// 2. Valid update submitted BEFORE a no-op superseded proposal touching the same device.
+	pUpdate, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDevice,
+		Payload: mustJSON(t, model.Device{
+			ID:       "dev-existing",
+			Hostname: "existing",
+			MACs:     []string{"aa:bb:cc:dd:ee:10"},
+			Notes:    "v2",
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.10"},
+			},
+		}),
+		Confidence: 0.9,
+	}, "agent-update")
+	if err != nil {
+		t.Fatalf("submit pUpdate: %v", err)
+	}
+	pNoop, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDevice,
+		Payload: mustJSON(t, model.Device{
+			ID:       "dev-existing",
+			Hostname: "existing",
+			MACs:     []string{"aa:bb:cc:dd:ee:10"},
+			Notes:    "v1",
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.10"},
+			},
+		}),
+		Confidence: 0.9,
+	}, "agent-noop")
+	if err != nil {
+		t.Fatalf("submit pNoop: %v", err)
+	}
+
+	s, err := h.eng.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if s.Invalid != 1 || s.Superseded != 1 || s.Applied != 2 || s.Conflicted != 0 {
+		t.Fatalf("unexpected summary: %+v (want invalid=1 superseded=1 applied=2 conflicted=0)", s)
+	}
+
+	gotBad, _ := h.stores.Config.GetProposal(ctx, pBad.ID)
+	gotGood, _ := h.stores.Config.GetProposal(ctx, pGood.ID)
+	gotUpdate, _ := h.stores.Config.GetProposal(ctx, pUpdate.ID)
+	gotNoop, _ := h.stores.Config.GetProposal(ctx, pNoop.ID)
+
+	if gotBad.Status != model.ProposalStatusInvalid {
+		t.Errorf("pBad status = %q, want invalid", gotBad.Status)
+	}
+	if gotGood.Status != model.ProposalStatusApplied {
+		t.Errorf("pGood status = %q, want applied (must not be blocked by invalid proposal)", gotGood.Status)
+	}
+	if gotNoop.Status != model.ProposalStatusSuperseded {
+		t.Errorf("pNoop status = %q, want superseded", gotNoop.Status)
+	}
+	if gotUpdate.Status != model.ProposalStatusApplied {
+		t.Errorf("pUpdate status = %q, want applied (must not be blocked by superseded proposal)", gotUpdate.Status)
+	}
+}
+
+func TestEnrichedConflictKeysOnRenameUpsert(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	_, err := h.reg.Mutate(ctx, "admin", "seed device and dns record", func(st *model.DesiredState) error {
+		st.Devices = append(st.Devices, model.Device{
+			ID:       "dev-1",
+			Hostname: "old-box",
+			MACs:     []string{"aa:bb:cc:dd:ee:01"},
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.50"},
+			},
+		})
+		st.DNS.CustomRecords = append(st.DNS.CustomRecords, model.DNSRecord{
+			ID:      "rec-1",
+			Domain:  "old.a",
+			Type:    "A",
+			Value:   "192.168.0.50",
+			TTL:     60,
+			Enabled: true,
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	// Proposal 1 renames dev-1 away from "old-box" and changes its MAC/IP.
+	pRenameDev, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDevice,
+		Payload: mustJSON(t, model.Device{
+			ID:       "dev-1",
+			Hostname: "new-box",
+			MACs:     []string{"aa:bb:cc:dd:ee:99"},
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.51"},
+			},
+		}),
+		Confidence: 0.9,
+	}, "agent-1")
+	if err != nil {
+		t.Fatalf("submit pRenameDev: %v", err)
+	}
+	// Proposal 2 deletes dev-1 via another proposal or modifies a different device using old-box's MAC/hostname?
+	// Note: a new device taking old-box would fail live validation against dev-1, whereas a second update touching
+	// dev-1 by old hostname+MAC (no ID) or delete_device(dev-1) or two valid proposals sharing old keys conflicts!
+	// Even better: Proposal 2 updates dev-1 without specifying ID (matching old hostname + old MAC).
+	pTouchOldDev, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDevice,
+		Payload: mustJSON(t, model.Device{
+			Hostname: "old-box",
+			MACs:     []string{"aa:bb:cc:dd:ee:01"},
+			Notes:    "updated note",
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.50"},
+			},
+		}),
+		Confidence: 0.9,
+	}, "agent-2")
+	if err != nil {
+		t.Fatalf("submit pTouchOldDev: %v", err)
+	}
+
+	// Proposal 3 renames DNS record rec-1 from old.a to new.a.
+	pRenameDNS, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDNSRecord,
+		Payload: mustJSON(t, model.DNSRecord{
+			ID:      "rec-1",
+			Domain:  "new.a",
+			Type:    "A",
+			Value:   "192.168.0.51",
+			TTL:     60,
+			Enabled: true,
+		}),
+		Confidence: 0.9,
+	}, "agent-1")
+	if err != nil {
+		t.Fatalf("submit pRenameDNS: %v", err)
+	}
+	// Proposal 4 updates old.a/A without specifying ID.
+	pTouchOldDNS, err := h.eng.SubmitProposal(ctx, model.Proposal{
+		Kind: model.ProposalUpsertDNSRecord,
+		Payload: mustJSON(t, model.DNSRecord{
+			Domain:  "old.a",
+			Type:    "A",
+			Value:   "192.168.0.99",
+			TTL:     60,
+			Enabled: true,
+		}),
+		Confidence: 0.9,
+	}, "agent-2")
+	if err != nil {
+		t.Fatalf("submit pTouchOldDNS: %v", err)
+	}
+
+	s, err := h.eng.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if s.Conflicted != 4 {
+		t.Fatalf("expected all 4 rename/old-target proposals conflicted, got %+v", s)
+	}
+
+	for _, pair := range [][2]string{
+		{pRenameDev.ID, pTouchOldDev.ID},
+		{pRenameDNS.ID, pTouchOldDNS.ID},
+	} {
+		a, _ := h.stores.Config.GetProposal(ctx, pair[0])
+		b, _ := h.stores.Config.GetProposal(ctx, pair[1])
+		if a.Status != model.ProposalStatusConflicted || !slices.Contains(a.ConflictsWith, pair[1]) {
+			t.Errorf("expected %s conflicted with %s, got status=%q conflicts=%v", pair[0], pair[1], a.Status, a.ConflictsWith)
+		}
+		if b.Status != model.ProposalStatusConflicted || !slices.Contains(b.ConflictsWith, pair[0]) {
+			t.Errorf("expected %s conflicted with %s, got status=%q conflicts=%v", pair[1], pair[0], b.Status, b.ConflictsWith)
+		}
+	}
+}

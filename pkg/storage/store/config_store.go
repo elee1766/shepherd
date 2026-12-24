@@ -13,7 +13,11 @@ import (
 	"github.com/elee1766/shepherd/pkg/model"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound            = errors.New("not found")
+	ErrAlreadyBootstrapped = errors.New("already bootstrapped")
+	ErrLastAdmin           = errors.New("cannot delete last admin user")
+)
 
 // ConfigStore manages config.db: desired state, revisions, auth users/sessions/tokens, and audit log.
 type ConfigStore struct {
@@ -24,19 +28,36 @@ type ConfigStore struct {
 func (s *ConfigStore) Close() error { return s.db.Close() }
 func (s *ConfigStore) Path() string { return s.path }
 
-// BackupTo creates a clean, consistent online SQLite backup at dstPath using VACUUM INTO.
+// BackupTo creates a clean, consistent online SQLite backup at dstPath using VACUUM INTO
+// a temporary file in the destination directory and atomically renaming it into place.
 func (s *ConfigStore) BackupTo(ctx context.Context, dstPath string) error {
 	if dstPath == "" {
 		return errors.New("backup destination path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create backup dir: %w", err)
 	}
-	if err := os.Remove(dstPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("prepare backup destination: %w", err)
+	tmpFile, err := os.CreateTemp(dir, ".shepherd-backup-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp backup path: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, dstPath); err != nil {
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("prepare temp backup path: %w", err)
+	}
+	// SQLite VACUUM INTO requires the destination file not to exist yet.
+	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear temp backup path: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("sqlite vacuum into: %w", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("finalize backup: %w", err)
 	}
 	return nil
 }
@@ -74,7 +95,7 @@ func (s *ConfigStore) SaveDesiredState(ctx context.Context, st *model.DesiredSta
 		return nil, err
 	}
 	now := time.Now().UTC()
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatSQLiteTime(now)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -199,9 +220,47 @@ func (s *ConfigStore) CountUsers(ctx context.Context) (int, error) {
 func (s *ConfigStore) CreateUser(ctx context.Context, u model.User) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)`,
-		u.ID, u.Username, u.PasswordHash, u.Role, u.CreatedAt.UTC().Format(time.RFC3339Nano),
+		u.ID, u.Username, u.PasswordHash, u.Role, formatSQLiteTime(u.CreatedAt),
 	)
 	return err
+}
+
+// BootstrapAdminUser atomically creates the initial admin user if and only if no users exist yet.
+func (s *ConfigStore) BootstrapAdminUser(ctx context.Context, u model.User) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var count int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(1) FROM users`).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAlreadyBootstrapped
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)`,
+		u.ID, u.Username, u.PasswordHash, u.Role, formatSQLiteTime(u.CreatedAt),
+	); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *ConfigStore) GetUserByUsername(ctx context.Context, username string) (*model.User, error) {
@@ -267,11 +326,60 @@ func (s *ConfigStore) DeleteUser(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteUserSafe atomically deletes a user unless doing so would leave zero admin users.
+func (s *ConfigStore) DeleteUserSafe(ctx context.Context, id string) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var role string
+	err = conn.QueryRowContext(ctx, `SELECT role FROM users WHERE id = ?`, id).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if role == "admin" {
+		var adminCount int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE role = 'admin'`).Scan(&adminCount); err != nil {
+			return err
+		}
+		if adminCount <= 1 {
+			return ErrLastAdmin
+		}
+	}
+	res, err := conn.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 func (s *ConfigStore) CreateSession(ctx context.Context, tokenHash, userID string, expiresAt time.Time) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := formatSQLiteTime(time.Now())
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-		tokenHash, userID, now, expiresAt.UTC().Format(time.RFC3339Nano),
+		tokenHash, userID, now, formatSQLiteTime(expiresAt),
 	)
 	return err
 }
@@ -291,7 +399,7 @@ func (s *ConfigStore) GetSessionUser(ctx context.Context, tokenHash string) (*mo
 		return nil, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, expStr)
-	if err == nil && time.Now().UTC().After(exp) {
+	if err != nil || time.Now().UTC().After(exp) {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
 		return nil, ErrNotFound
 	}
@@ -307,11 +415,11 @@ func (s *ConfigStore) DeleteSession(ctx context.Context, tokenHash string) error
 func (s *ConfigStore) CreateAPIToken(ctx context.Context, t model.APIToken) error {
 	var exp any
 	if t.ExpiresAt != nil {
-		exp = t.ExpiresAt.UTC().Format(time.RFC3339Nano)
+		exp = formatSQLiteTime(*t.ExpiresAt)
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO api_tokens (id, name, prefix, token_hash, scope, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Name, t.Prefix, t.TokenHash, t.Scope, t.CreatedBy, t.CreatedAt.UTC().Format(time.RFC3339Nano), exp,
+		t.ID, t.Name, t.Prefix, t.TokenHash, t.Scope, t.CreatedBy, formatSQLiteTime(t.CreatedAt), exp,
 	)
 	return err
 }
@@ -337,14 +445,13 @@ func (s *ConfigStore) GetAPITokenByHash(ctx context.Context, tokenHash string) (
 		}
 	}
 	if expStr.Valid {
-		if v, e := time.Parse(time.RFC3339Nano, expStr.String); e == nil {
-			t.ExpiresAt = &v
-			if time.Now().UTC().After(v) {
-				return nil, ErrNotFound
-			}
+		v, e := time.Parse(time.RFC3339Nano, expStr.String)
+		if e != nil || time.Now().UTC().After(v) {
+			return nil, ErrNotFound
 		}
+		t.ExpiresAt = &v
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), t.ID)
+	_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, formatSQLiteTime(time.Now()), t.ID)
 	return &t, nil
 }
 
@@ -393,7 +500,7 @@ func (s *ConfigStore) DeleteAPIToken(ctx context.Context, id string) error {
 func (s *ConfigStore) AppendAudit(ctx context.Context, actor, action, target, detail string) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO audit_log (created_at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)`,
-		time.Now().UTC().Format(time.RFC3339Nano), actor, action, target, detail,
+		formatSQLiteTime(time.Now()), actor, action, target, detail,
 	)
 	return err
 }

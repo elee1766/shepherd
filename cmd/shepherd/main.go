@@ -19,6 +19,7 @@ func runDaemon(ctx context.Context, opts cli.ServeOptions) error {
 		Version:            opts.Version,
 		DataDir:            opts.DataDir,
 		ListenAddr:         opts.ListenAddr,
+		PidFile:            opts.PidFile,
 		SecureCookies:      opts.SecureCookies,
 		DisableDataplane:   opts.DisableDataplane,
 		TrustedProxyCIDR:   opts.TrustedProxyCIDR,

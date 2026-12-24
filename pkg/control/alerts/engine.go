@@ -225,8 +225,10 @@ func (e *Engine) seedActiveFromStore(ctx context.Context) {
 			continue
 		}
 		k := alertKey{rule: a.Rule, entityKey: a.EntityKey}
-		if _, exists := e.active[k]; !exists {
-			e.active[k] = a
+		if isStatefulRule(a.Rule) {
+			if _, exists := e.active[k]; !exists {
+				e.active[k] = a
+			}
 		}
 		if prev, ok := e.lastFired[k]; !ok || a.CreatedAt.After(prev) {
 			e.lastFired[k] = a.CreatedAt
@@ -530,12 +532,34 @@ func (e *Engine) handleBlocklistReloaded(ctx context.Context, cfg model.AlertsCo
 	}
 }
 
+func isStatefulRule(rule string) bool {
+	switch rule {
+	case RuleWANDown,
+		RuleWANHighLatency,
+		RuleDHCPPoolHigh,
+		RuleDBQuotaWarning,
+		RuleDNSUpstreamDown,
+		RuleWatchedDeviceOffline,
+		RuleBlocklistRefreshFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) trigger(ctx context.Context, cfg model.AlertsConfig, rule, severity, title, message, entityKey, deviceID string) {
 	now := e.nowFn().UTC()
 	key := alertKey{rule: rule, entityKey: entityKey}
 	cooldown := time.Duration(cfg.CooldownSec) * time.Second
+	stateful := isStatefulRule(rule)
 
 	e.mu.Lock()
+	if stateful {
+		if _, alreadyActive := e.active[key]; alreadyActive {
+			e.mu.Unlock()
+			return
+		}
+	}
 	if cooldown > 0 {
 		if last, ok := e.lastFired[key]; ok && now.Sub(last) < cooldown {
 			e.mu.Unlock()
@@ -554,7 +578,9 @@ func (e *Engine) trigger(ctx context.Context, cfg model.AlertsConfig, rule, seve
 		CreatedAt: now,
 	}
 	e.lastFired[key] = now
-	e.active[key] = rec
+	if stateful {
+		e.active[key] = rec
+	}
 	e.mu.Unlock()
 
 	if e.stores != nil && e.stores.Telemetry != nil {
@@ -587,6 +613,8 @@ func (e *Engine) resolve(ctx context.Context, rule, entityKey string) {
 		return
 	}
 	delete(e.active, key)
+	// Anchor cooldown to resolution so flapping conditions stay quiet for CooldownSec after recovery.
+	e.lastFired[key] = now
 	e.mu.Unlock()
 
 	if e.stores != nil && e.stores.Telemetry != nil {

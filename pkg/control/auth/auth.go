@@ -77,14 +77,16 @@ type Options struct {
 }
 
 type Service struct {
-	cfg           *store.ConfigStore
-	sessionTTL    time.Duration
-	secureCookies bool
+	cfg            *store.ConfigStore
+	sessionTTL     time.Duration
+	secureCookies  bool
 	trustedProxies []netip.Prefix
-	proxyHeader   string
+	proxyHeader    string
 
-	rlMu      sync.Mutex
-	failures  map[string][]time.Time
+	bootstrapMu sync.Mutex
+
+	rlMu     sync.Mutex
+	failures map[string][]time.Time
 }
 
 func NewService(cfg *store.ConfigStore, opts Options) *Service {
@@ -114,14 +116,34 @@ func (s *Service) NeedsSetup(ctx context.Context) (bool, error) {
 }
 
 func (s *Service) BootstrapAdmin(ctx context.Context, username, password string) (*model.User, error) {
-	n, err := s.cfg.CountUsers(ctx)
+	s.bootstrapMu.Lock()
+	defer s.bootstrapMu.Unlock()
+
+	username = strings.TrimSpace(username)
+	if len(username) < 1 || len(username) > 64 {
+		return nil, fmt.Errorf("username must be 1..64 characters")
+	}
+	if len(password) < 8 {
+		return nil, fmt.Errorf("password must be at least 8 characters")
+	}
+	hash, err := HashPassword(password)
 	if err != nil {
 		return nil, err
 	}
-	if n > 0 {
-		return nil, ErrAlreadyInitialized
+	u := model.User{
+		ID:           uuid.NewString(),
+		Username:     username,
+		PasswordHash: hash,
+		Role:         ScopeAdmin,
+		CreatedAt:    time.Now().UTC(),
 	}
-	return s.CreateUser(ctx, username, password, ScopeAdmin)
+	if err := s.cfg.BootstrapAdminUser(ctx, u); err != nil {
+		if errors.Is(err, store.ErrAlreadyBootstrapped) {
+			return nil, ErrAlreadyInitialized
+		}
+		return nil, err
+	}
+	return &u, nil
 }
 
 func (s *Service) CreateUser(ctx context.Context, username, password, role string) (*model.User, error) {
@@ -220,7 +242,7 @@ func (s *Service) BuildSessionCookie(rawToken string) http.Cookie {
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   s.secureCookies,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(s.sessionTTL.Seconds()),
 	}
 }
@@ -232,7 +254,7 @@ func (s *Service) BuildClearSessionCookie() http.Cookie {
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   s.secureCookies,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	}
 }
@@ -308,6 +330,7 @@ func (s *Service) isTrustedProxy(remoteAddr string) bool {
 	if err != nil {
 		return false
 	}
+	ip = ip.Unmap()
 	for _, pfx := range s.trustedProxies {
 		if pfx.Contains(ip) {
 			return true
@@ -326,7 +349,11 @@ func (s *Service) allowLoginAttempt(clientIP string) bool {
 			recent = append(recent, ts)
 		}
 	}
-	s.failures[clientIP] = recent
+	if len(recent) == 0 {
+		delete(s.failures, clientIP)
+	} else {
+		s.failures[clientIP] = recent
+	}
 	return len(recent) < 10
 }
 
@@ -356,11 +383,11 @@ func VerifyPassword(password, encoded string) bool {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	if err != nil || len(salt) == 0 {
 		return false
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	if err != nil || len(expected) == 0 {
 		return false
 	}
 	actual := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, uint32(len(expected)))

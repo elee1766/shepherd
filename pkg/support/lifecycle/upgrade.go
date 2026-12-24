@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,9 +50,10 @@ type HandoffPayload struct {
 // InheritedFDMeta describes a single listener file descriptor inherited by a child process.
 type InheritedFDMeta struct {
 	FD            int    `json:"fd"`
-	Network       string `json:"network"`        // "tcp", "udp", "unix"
-	RequestedAddr string `json:"requested_addr"` // address requested by caller
-	LocalAddr     string `json:"local_addr"`     // actual bound address
+	Network       string `json:"network"`             // "tcp", "udp", "udp4", "udp6", "unix"
+	Interface     string `json:"interface,omitempty"` // bound network interface for SO_BINDTODEVICE
+	RequestedAddr string `json:"requested_addr"`      // address requested by caller
+	LocalAddr     string `json:"local_addr"`          // actual bound address
 }
 
 // UpgradeStatus reports the live upgrade manager status for the REST API and CLI.
@@ -78,6 +80,7 @@ type Options struct {
 	Stderr       io.Writer
 	ReadyTimeout time.Duration
 	DrainTimeout time.Duration
+	PidFile      string
 	Logger       *slog.Logger
 
 	// Ephemeral is optional; when provided, active DNSPause TTL overrides are automatically
@@ -96,10 +99,56 @@ type Options struct {
 }
 
 type managedSocket struct {
+	id            uint64
 	network       string
+	iface         string
 	requestedAddr string
 	localAddr     string
 	sock          any // net.Listener or net.PacketConn
+}
+
+type managedTCPListener struct {
+	*net.TCPListener
+	once    sync.Once
+	onClose func()
+}
+
+func (l *managedTCPListener) Close() error {
+	l.once.Do(l.onClose)
+	return l.TCPListener.Close()
+}
+
+type managedGenericListener struct {
+	net.Listener
+	once    sync.Once
+	onClose func()
+}
+
+func (l *managedGenericListener) Close() error {
+	l.once.Do(l.onClose)
+	return l.Listener.Close()
+}
+
+type managedUDPConn struct {
+	*net.UDPConn
+	once    sync.Once
+	onClose func()
+}
+
+func (c *managedUDPConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.UDPConn.Close()
+}
+
+type managedGenericPacketConn struct {
+	net.PacketConn
+	once    sync.Once
+	onClose func()
+}
+
+func (c *managedGenericPacketConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.PacketConn.Close()
 }
 
 type inheritedEntry struct {
@@ -120,6 +169,7 @@ type UpgradeManager struct {
 	inheritedPayload *HandoffPayload
 	inheritedFDs     []*inheritedEntry
 	readyPipe        *os.File
+	nextSocketID     uint64
 	listeners        []managedSocket
 	childPID         int
 	lastError        string
@@ -271,7 +321,11 @@ func (m *UpgradeManager) Status() UpgradeStatus {
 	defer m.mu.Unlock()
 	listeners := make([]string, 0, len(m.listeners))
 	for _, l := range m.listeners {
-		listeners = append(listeners, fmt.Sprintf("%s://%s", l.network, l.localAddr))
+		if l.iface != "" {
+			listeners = append(listeners, fmt.Sprintf("%s://%s@%s", l.network, l.localAddr, l.iface))
+		} else {
+			listeners = append(listeners, fmt.Sprintf("%s://%s", l.network, l.localAddr))
+		}
 	}
 	st := UpgradeStatus{
 		Version:   m.opts.Version,
@@ -296,61 +350,117 @@ func (m *UpgradeManager) Status() UpgradeStatus {
 // ListenTCP inherits a matching TCP listener from the parent if available, or binds a fresh
 // SO_REUSEPORT TCP listener and registers it for future upgrades.
 func (m *UpgradeManager) ListenTCP(ctx context.Context, addr string) (net.Listener, error) {
-	if f, meta := m.claimInherited("tcp", addr); f != nil {
+	if f, meta := m.claimInherited("tcp", "", addr); f != nil {
 		ln, err := net.FileListener(f)
 		_ = f.Close()
 		if err != nil {
 			return nil, fmt.Errorf("inherit tcp listener %s: %w", addr, err)
 		}
-		m.recordSocket("tcp", meta.RequestedAddr, ln.Addr().String(), ln)
-		return ln, nil
+		id := m.recordSocket("tcp", "", meta.RequestedAddr, ln.Addr().String(), ln)
+		return m.wrapListener(id, ln), nil
 	}
 	ln, err := ListenTCPWithReusePort(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	m.recordSocket("tcp", addr, ln.Addr().String(), ln)
-	return ln, nil
+	id := m.recordSocket("tcp", "", addr, ln.Addr().String(), ln)
+	return m.wrapListener(id, ln), nil
 }
 
 // ListenUDP inherits a matching UDP PacketConn from the parent if available, or binds a fresh
 // SO_REUSEPORT UDP PacketConn and registers it for future upgrades.
 func (m *UpgradeManager) ListenUDP(ctx context.Context, addr string) (net.PacketConn, error) {
-	if f, meta := m.claimInherited("udp", addr); f != nil {
+	if f, meta := m.claimInherited("udp", "", addr); f != nil {
 		pc, err := net.FilePacketConn(f)
 		_ = f.Close()
 		if err != nil {
 			return nil, fmt.Errorf("inherit udp listener %s: %w", addr, err)
 		}
-		m.recordSocket("udp", meta.RequestedAddr, pc.LocalAddr().String(), pc)
-		return pc, nil
+		id := m.recordSocket("udp", "", meta.RequestedAddr, pc.LocalAddr().String(), pc)
+		return m.wrapPacketConn(id, pc), nil
 	}
 	pc, err := ListenUDPWithReusePort(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	m.recordSocket("udp", addr, pc.LocalAddr().String(), pc)
-	return pc, nil
+	id := m.recordSocket("udp", "", addr, pc.LocalAddr().String(), pc)
+	return m.wrapPacketConn(id, pc), nil
 }
 
-func (m *UpgradeManager) recordSocket(network, requestedAddr, localAddr string, sock any) {
+// ListenUDPOnInterface inherits a matching interface-scoped UDP PacketConn from the parent if
+// available, or binds a fresh UDP PacketConn with SO_REUSEADDR, SO_REUSEPORT, SO_BROADCAST (IPv4),
+// optional IPV6_V6ONLY, and optional SO_BINDTODEVICE, and registers it for future upgrades.
+func (m *UpgradeManager) ListenUDPOnInterface(ctx context.Context, network, iface, addr string, v6Only bool) (net.PacketConn, error) {
+	if network == "" {
+		network = "udp"
+	}
+	if f, meta := m.claimInherited(network, iface, addr); f != nil {
+		pc, err := net.FilePacketConn(f)
+		_ = f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("inherit %s listener %s (iface %s): %w", network, addr, iface, err)
+		}
+		id := m.recordSocket(network, iface, meta.RequestedAddr, pc.LocalAddr().String(), pc)
+		return m.wrapPacketConn(id, pc), nil
+	}
+	pc, err := ListenUDPOnInterfaceWithReusePort(ctx, network, iface, addr, v6Only)
+	if err != nil {
+		return nil, err
+	}
+	id := m.recordSocket(network, iface, addr, pc.LocalAddr().String(), pc)
+	return m.wrapPacketConn(id, pc), nil
+}
+
+func (m *UpgradeManager) wrapListener(id uint64, ln net.Listener) net.Listener {
+	onClose := func() { m.unregisterSocket(id) }
+	if tcpLn, ok := ln.(*net.TCPListener); ok {
+		return &managedTCPListener{TCPListener: tcpLn, onClose: onClose}
+	}
+	return &managedGenericListener{Listener: ln, onClose: onClose}
+}
+
+func (m *UpgradeManager) wrapPacketConn(id uint64, pc net.PacketConn) net.PacketConn {
+	onClose := func() { m.unregisterSocket(id) }
+	if udpConn, ok := pc.(*net.UDPConn); ok {
+		return &managedUDPConn{UDPConn: udpConn, onClose: onClose}
+	}
+	return &managedGenericPacketConn{PacketConn: pc, onClose: onClose}
+}
+
+func (m *UpgradeManager) recordSocket(network, iface, requestedAddr, localAddr string, sock any) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.nextSocketID++
+	id := m.nextSocketID
 	m.listeners = append(m.listeners, managedSocket{
+		id:            id,
 		network:       network,
+		iface:         iface,
 		requestedAddr: requestedAddr,
 		localAddr:     localAddr,
 		sock:          sock,
 	})
+	return id
 }
 
-func (m *UpgradeManager) claimInherited(network, addr string) (*os.File, InheritedFDMeta) {
+func (m *UpgradeManager) unregisterSocket(id uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, s := range m.listeners {
+		if s.id == id {
+			m.listeners = append(m.listeners[:i], m.listeners[i+1:]...)
+			return
+		}
+	}
+}
+
+func (m *UpgradeManager) claimInherited(network, iface, addr string) (*os.File, InheritedFDMeta) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Pass 1: exact match on LocalAddr or RequestedAddr
+	// Pass 1: exact match on (network, iface) and LocalAddr or RequestedAddr
 	for _, entry := range m.inheritedFDs {
-		if entry.used || entry.meta.Network != network {
+		if entry.used || entry.meta.Network != network || entry.meta.Interface != iface {
 			continue
 		}
 		if entry.meta.LocalAddr == addr || entry.meta.RequestedAddr == addr {
@@ -363,7 +473,7 @@ func (m *UpgradeManager) claimInherited(network, addr string) (*os.File, Inherit
 	reqHost, reqPort, err := net.SplitHostPort(addr)
 	if err == nil {
 		for _, entry := range m.inheritedFDs {
-			if entry.used || entry.meta.Network != network {
+			if entry.used || entry.meta.Network != network || entry.meta.Interface != iface {
 				continue
 			}
 			locHost, locPort, lerr := net.SplitHostPort(entry.meta.LocalAddr)
@@ -404,10 +514,20 @@ func (m *UpgradeManager) takeReadyAndUnused() (*os.File, []*os.File) {
 
 // MarkReady signals the parent process that this child has bound all listeners, passed its
 // readiness self-check, and is actively serving traffic. Any unclaimed inherited FDs are closed.
+// If Options.PidFile is set, it atomically updates the pidfile with os.Getpid().
 func (m *UpgradeManager) MarkReady() error {
 	pipe, unused := m.takeReadyAndUnused()
 	for _, f := range unused {
 		_ = f.Close()
+	}
+
+	if pidFile := strings.TrimSpace(m.opts.PidFile); pidFile != "" {
+		if err := writePidFileAtomic(pidFile, os.Getpid()); err != nil {
+			if pipe != nil {
+				_ = pipe.Close()
+			}
+			return err
+		}
 	}
 
 	if pipe == nil {
@@ -419,6 +539,44 @@ func (m *UpgradeManager) MarkReady() error {
 		return fmt.Errorf("write READY signal to parent: %w", err)
 	}
 	return closeErr
+}
+
+func writePidFileAtomic(path string, pid int) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create pidfile dir %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".shepherd-pid-*")
+	if err != nil {
+		return fmt.Errorf("create temp pidfile: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := fmt.Fprintf(tmp, "%d\n", pid); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp pidfile: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp pidfile: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp pidfile: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp pidfile: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename pidfile %q: %w", path, err)
+	}
+	cleanup = false
+	return nil
 }
 
 // Close releases any unclaimed inherited FDs or open readiness pipe.
@@ -509,15 +667,21 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 	defer func() {
 		closeDups()
 	}()
-	for i, s := range sockets {
+	for _, s := range sockets {
 		f, err := dupSocketFile(s.sock)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
+				m.unregisterSocket(s.id)
+				continue
+			}
 			return fail(fmt.Errorf("dup listener %s://%s: %w", s.network, s.localAddr, err))
 		}
+		fdNum := 5 + len(dupFiles) // 3=handoffR, 4=readyW, 5+idx=listeners
 		dupFiles = append(dupFiles, f)
 		fdMetas = append(fdMetas, InheritedFDMeta{
-			FD:            5 + i, // 3=handoffR, 4=readyW, 5+i=listeners
+			FD:            fdNum,
 			Network:       s.network,
+			Interface:     s.iface,
 			RequestedAddr: s.requestedAddr,
 			LocalAddr:     s.localAddr,
 		})

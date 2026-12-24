@@ -10,6 +10,7 @@ import (
 
 	"github.com/elee1766/shepherd/pkg/control/auth"
 	"github.com/elee1766/shepherd/pkg/model"
+	"github.com/elee1766/shepherd/pkg/storage/store"
 )
 
 type HealthResponse struct {
@@ -235,7 +236,10 @@ func (s *Server) registerAuthRoutes() {
 		Security:    authSecurity,
 		Middlewares: s.requireScope(auth.ScopeAdmin),
 	}, func(ctx context.Context, in *PathIDInput) (*struct{ Body DeletedResponse }, error) {
-		if err := s.deps.Stores.Config.DeleteUser(ctx, in.ID); err != nil {
+		if err := s.deps.Stores.Config.DeleteUserSafe(ctx, in.ID); err != nil {
+			if errors.Is(err, store.ErrLastAdmin) {
+				return nil, huma.Error409Conflict(err.Error())
+			}
 			return nil, mutationErr(err)
 		}
 		_ = s.deps.Stores.Config.AppendAudit(ctx, actorFromCtx(ctx), "user.delete", in.ID, "")

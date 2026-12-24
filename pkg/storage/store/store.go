@@ -8,10 +8,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 )
+
+// sqliteTimeFormat uses fixed-width 9-digit fractional UTC timestamps so SQLite
+// lexicographical ORDER BY matches chronological order even for sub-second timestamps.
+const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatSQLiteTime(t time.Time) string {
+	return t.UTC().Format(sqliteTimeFormat)
+}
 
 //go:embed migrations/config/*.sql
 var configMigrationsFS embed.FS

@@ -69,6 +69,7 @@ func (s *Server) registerStateRoutes() {
 		Body           StateResponse
 	}, error) {
 		st, revID := s.deps.Registry.State()
+		st = redactStateForContext(ctx, st)
 		return &struct {
 			RevisionHeader string `header:"X-Shepherd-Revision"`
 			Body           StateResponse
@@ -185,7 +186,7 @@ func (s *Server) registerStateRoutes() {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
 		return &struct{ Body RevisionDetailResponse }{
-			Body: RevisionDetailResponse{Revision: rev, State: st},
+			Body: RevisionDetailResponse{Revision: rev, State: redactStateForContext(ctx, st)},
 		}, nil
 	})
 
@@ -242,6 +243,8 @@ func (s *Server) registerStateRoutes() {
 			fromState = otherState
 		}
 
+		fromState = redactStateForContext(ctx, fromState)
+		targetState = redactStateForContext(ctx, targetState)
 		diff := registry.Diff(fromState, targetState)
 		fromYAML, err := yaml.Marshal(fromState)
 		if err != nil {

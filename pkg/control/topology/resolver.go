@@ -653,7 +653,9 @@ func (r *graphResolver) resolveInfraHierarchy() {
 			}
 		}
 
-		// Promote an unplaced top-level switch so downstream APs can hang off it via LLDP.
+		// Promote an unplaced top-level switch first so downstream APs can hang off it via LLDP;
+		// once no unplaced rootless switches remain, promote any other unplaced rootless infra node
+		// so children with explicit ParentNodeID pointing to it aren't reparented to the router in Step 4c.
 		if !progress {
 			for _, in := range r.sortedInfra {
 				if placedInfra[in.ID] || in.ParentNodeID != "" {
@@ -661,6 +663,20 @@ func (r *graphResolver) resolveInfraHierarchy() {
 				}
 				if normalizeInfraKind(in.Kind) == NodeKindSwitch {
 					placeToRouter(in)
+					if placedInfra[in.ID] {
+						progress = true
+						break
+					}
+				}
+			}
+		}
+		if !progress {
+			for _, in := range r.sortedInfra {
+				if placedInfra[in.ID] || in.ParentNodeID != "" {
+					continue
+				}
+				placeToRouter(in)
+				if placedInfra[in.ID] {
 					progress = true
 					break
 				}
@@ -816,7 +832,9 @@ func (r *graphResolver) buildClientNodes() {
 
 	for _, disc := range r.in.discovered {
 		if disc.DeviceID != "" {
-			continue
+			if _, exists := r.devByID[disc.DeviceID]; exists {
+				continue
+			}
 		}
 		r.ensureClientNode(disc.MAC)
 	}
@@ -1063,7 +1081,9 @@ func (r *graphResolver) attachSNMPFDBClients() {
 			rxBps, txBps := nd.RxBps, nd.TxBps
 			if rxBps == 0 && txBps == 0 {
 				if rt, ok := r.in.rates[fmt.Sprintf("%s:%d", in.ID, fdb.IfIndex)]; ok {
-					rxBps, txBps = rt.rxBps, rt.txBps
+					// Switch port InOctets (rt.rxBps) is client upload (TX);
+					// switch port OutOctets (rt.txBps) is client download (RX).
+					rxBps, txBps = rt.txBps, rt.rxBps
 				}
 			}
 

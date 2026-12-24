@@ -152,6 +152,7 @@ func newUpgradeManager(
 ) (*lifecycle.UpgradeManager, error) {
 	upgMgr, err := lifecycle.NewUpgradeManager(lifecycle.Options{
 		Version:   opts.Version,
+		PidFile:   opts.PidFile,
 		Logger:    logger,
 		Ephemeral: reg.Ephemeral(),
 		OnDrain:   drainer.Drain,
@@ -232,7 +233,7 @@ func newDHCP4Server(
 	d4 := dhcp4.NewServer(reg, stores, evBus, disc, logger)
 	d4.SetConflictChecker(dhcp4.NewLinuxARPConflictChecker())
 	d4.SetPacketListener(func(lctx context.Context, iface, addr string) (net.PacketConn, error) {
-		return upgMgr.ListenUDP(lctx, addr)
+		return upgMgr.ListenUDPOnInterface(lctx, "udp4", iface, addr, false)
 	})
 	return d4
 }
@@ -247,7 +248,7 @@ func newDHCP6Server(
 ) *dhcp6.Server {
 	d6 := dhcp6.NewServer(reg, stores, evBus, disc, logger)
 	d6.SetPacketListener(func(lctx context.Context, iface, addr string) (net.PacketConn, error) {
-		return upgMgr.ListenUDP(lctx, addr)
+		return upgMgr.ListenUDPOnInterface(lctx, "udp6", iface, addr, true)
 	})
 	return d6
 }
@@ -425,18 +426,35 @@ func bindDNSListeners(
 		addrs = []string{"0.0.0.0"}
 	}
 	var dnsLns sdns.Listeners
+	closeAll := func() {
+		for _, pc := range dnsLns.UDP {
+			_ = pc.Close()
+		}
+		for _, ln := range dnsLns.TCP {
+			_ = ln.Close()
+		}
+		for _, ln := range dnsLns.DoT {
+			_ = ln.Close()
+		}
+	}
+
+	var bindErrs []error
 	for _, host := range addrs {
 		addr := net.JoinHostPort(host, strconv.Itoa(st.DNS.Port))
 		pc, err := upgMgr.ListenUDP(bindCtx, addr)
 		if err != nil {
-			return fmt.Errorf("dns udp %s: %w", addr, err)
+			bindErrs = append(bindErrs, fmt.Errorf("dns udp %s: %w", addr, err))
+			logger.Warn("dns udp listen failed", "addr", addr, "err", err)
+			continue
 		}
-		dnsLns.UDP = append(dnsLns.UDP, pc)
-
 		tln, err := upgMgr.ListenTCP(bindCtx, addr)
 		if err != nil {
-			return fmt.Errorf("dns tcp %s: %w", addr, err)
+			_ = pc.Close()
+			bindErrs = append(bindErrs, fmt.Errorf("dns tcp %s: %w", addr, err))
+			logger.Warn("dns tcp listen failed", "addr", addr, "err", err)
+			continue
 		}
+		dnsLns.UDP = append(dnsLns.UDP, pc)
 		dnsLns.TCP = append(dnsLns.TCP, tln)
 
 		if st.DNS.DoTEnabled {
@@ -449,7 +467,15 @@ func bindDNSListeners(
 			}
 		}
 	}
-	return dnsSrv.StartWithListeners(runCtx, dnsLns)
+	if len(dnsLns.UDP) == 0 && len(dnsLns.TCP) == 0 {
+		closeAll()
+		return errors.Join(bindErrs...)
+	}
+	if err := dnsSrv.StartWithListeners(runCtx, dnsLns); err != nil {
+		closeAll()
+		return err
+	}
+	return nil
 }
 
 // --- Telemetry Module ---
@@ -634,6 +660,7 @@ func newAlertsEngine(
 	lc fx.Lifecycle,
 	reg *registry.Manager,
 	stores *store.Stores,
+	tsdb *metrics.TSDB,
 	evBus *bus.Bus,
 	d4 *dhcp4.Server,
 	logger *slog.Logger,
@@ -643,6 +670,16 @@ func newAlertsEngine(
 		Stores:   stores,
 		Bus:      evBus,
 		Logger:   logger,
+		DBSizeFunc: func() int64 {
+			var total int64
+			if stores != nil && stores.Telemetry != nil {
+				total += stores.Telemetry.SizeBytes()
+			}
+			if tsdb != nil {
+				total += tsdb.DiskUsageBytes()
+			}
+			return total
+		},
 		DHCPPoolsFunc: func() []alerts.DHCPPoolUsage {
 			pools := d4.PoolUtilization()
 			out := make([]alerts.DHCPPoolUsage, 0, len(pools))

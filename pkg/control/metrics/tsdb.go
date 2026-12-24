@@ -28,12 +28,14 @@ const (
 	SeriesDeviceRxBps     = "device_rx_bps"
 	SeriesDeviceTxBps     = "device_tx_bps"
 	SeriesDNSQPS          = "dns_qps"
+	SeriesDNSBlockedQPS   = "dns_blocked_qps"
 	SeriesDNSBlockedPct   = "dns_blocked_pct"
 	SeriesDNSCacheHitPct  = "dns_cache_hit_pct"
 	SeriesDNSErrorPct     = "dns_error_pct"
 	SeriesDNSLatencyMs    = "dns_latency_ms"
 	SeriesDHCPPoolPct     = "dhcp_pool_pct"
 	SeriesWANLatencyMs    = "wan_latency_ms"
+	SeriesWANUp           = "wan_up"
 	SeriesHostCPUPct      = "host_cpu_pct"
 	SeriesHostMemPct      = "host_mem_pct"
 	SeriesHostTempC       = "host_temp_c"
@@ -78,6 +80,10 @@ type TSDB struct {
 	started bool
 	stopCh  chan struct{}
 	wg      sync.WaitGroup
+
+	rollupMu     sync.Mutex
+	lastRollup1m time.Time // exclusive upper bound of rolled 10s->1m buckets
+	lastRollup1h time.Time // exclusive upper bound of rolled 1m->1h buckets
 }
 
 // NewTSDB creates a metrics TSDB controller backed by an embedded tsdb.Engine.
@@ -116,6 +122,7 @@ type SampleSnapshot struct {
 	WANRxBps     float64
 	WANTxBps     float64
 	WANLatencyMs *float64
+	WANUp        *float64
 
 	IfaceRxBps     map[string]float64
 	IfaceTxBps     map[string]float64
@@ -126,6 +133,7 @@ type SampleSnapshot struct {
 	DeviceTxBps map[string]float64
 
 	DNSQPS         *float64
+	DNSBlockedQPS  *float64
 	DNSBlockedPct  *float64
 	DNSCacheHitPct *float64
 	DNSErrorPct    *float64
@@ -177,6 +185,11 @@ func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
 			Timestamp: ts, Series: SeriesWANLatencyMs, Label: wanLabel, Value: *snap.WANLatencyMs,
 		})
 	}
+	if snap.WANUp != nil {
+		points = append(points, model.MetricPoint{
+			Timestamp: ts, Series: SeriesWANUp, Label: wanLabel, Value: *snap.WANUp,
+		})
+	}
 	for iface, bps := range snap.IfaceRxBps {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesIfaceRxBps, Label: iface, Value: bps})
 	}
@@ -197,6 +210,9 @@ func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
 	}
 	if snap.DNSQPS != nil {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSQPS, Label: "", Value: *snap.DNSQPS})
+	}
+	if snap.DNSBlockedQPS != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSBlockedQPS, Label: "", Value: *snap.DNSBlockedQPS})
 	}
 	if snap.DNSBlockedPct != nil {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSBlockedPct, Label: "", Value: *snap.DNSBlockedPct})
@@ -284,17 +300,48 @@ func (t *TSDB) RunRollup(_ context.Context, now time.Time) error {
 	if t == nil || t.engine == nil {
 		return nil
 	}
+	t.rollupMu.Lock()
+	defer t.rollupMu.Unlock()
+
 	now = now.UTC()
 
-	// Roll 10s -> 1m across the 1m retention window so older-than-24h 10s points
-	// are preserved in 1m before being pruned from 10s.
-	if err := t.engine.Rollup(Resolution10s, Resolution1m, 60, now.Add(-t.retention1m), now); err != nil {
-		return err
+	// Seed high-water bucket watermarks lazily from existing 1m/1h data so restarts
+	// do not re-roll previously downsampled windows.
+	if t.lastRollup1m.IsZero() {
+		if maxTS, ok := t.engine.MaxTimestamp(Resolution1m); ok {
+			t.lastRollup1m = maxTS.UTC().Truncate(time.Minute).Add(time.Minute)
+		}
 	}
-	// Roll 1m -> 1h across the 1h retention window so older-than-7d 1m points
-	// are preserved in 1h before being pruned from 1m.
-	if err := t.engine.Rollup(Resolution1m, Resolution1h, 3600, now.Add(-t.retention1h), now); err != nil {
-		return err
+	if t.lastRollup1h.IsZero() {
+		if maxTS, ok := t.engine.MaxTimestamp(Resolution1h); ok {
+			t.lastRollup1h = maxTS.UTC().Truncate(time.Hour).Add(time.Hour)
+		}
+	}
+
+	// Roll 10s -> 1m only for newly completed 1m buckets since lastRollup1m.
+	end1m := now.Truncate(time.Minute)
+	from1m := now.Add(-t.retention1m)
+	if !t.lastRollup1m.IsZero() && t.lastRollup1m.After(from1m) {
+		from1m = t.lastRollup1m
+	}
+	if from1m.Before(end1m) {
+		if err := t.engine.Rollup(Resolution10s, Resolution1m, 60, from1m, end1m.Add(-time.Second)); err != nil {
+			return err
+		}
+		t.lastRollup1m = end1m
+	}
+
+	// Roll 1m -> 1h only for newly completed 1h buckets since lastRollup1h.
+	end1h := now.Truncate(time.Hour)
+	from1h := now.Add(-t.retention1h)
+	if !t.lastRollup1h.IsZero() && t.lastRollup1h.After(from1h) {
+		from1h = t.lastRollup1h
+	}
+	if from1h.Before(end1h) {
+		if err := t.engine.Rollup(Resolution1m, Resolution1h, 3600, from1h, end1h.Add(-time.Second)); err != nil {
+			return err
+		}
+		t.lastRollup1h = end1h
 	}
 
 	if err := t.engine.Flush(false); err != nil {

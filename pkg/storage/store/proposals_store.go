@@ -19,10 +19,10 @@ func (s *ConfigStore) CreateProposal(ctx context.Context, p model.Proposal) erro
 	confJSON, _ := json.Marshal(nonNilStrings(p.ConflictsWith))
 	var recAt, resAt any
 	if p.ReconciledAt != nil {
-		recAt = p.ReconciledAt.UTC().Format(time.RFC3339Nano)
+		recAt = formatSQLiteTime(*p.ReconciledAt)
 	}
 	if p.ResolvedAt != nil {
-		resAt = p.ResolvedAt.UTC().Format(time.RFC3339Nano)
+		resAt = formatSQLiteTime(*p.ResolvedAt)
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO proposals (
@@ -35,7 +35,7 @@ func (s *ConfigStore) CreateProposal(ctx context.Context, p model.Proposal) erro
 		p.ID, p.Kind, p.TargetKey, string(p.Payload), p.Summary, p.Rationale, p.Confidence,
 		p.ProposedBy, p.FlagID, p.Status, string(valJSON), string(confJSON),
 		p.DiffSummary, p.AppliedRevisionID, p.ReviewedBy, p.ReviewNote,
-		p.CreatedAt.UTC().Format(time.RFC3339Nano), p.UpdatedAt.UTC().Format(time.RFC3339Nano), recAt, resAt,
+		formatSQLiteTime(p.CreatedAt), formatSQLiteTime(p.UpdatedAt), recAt, resAt,
 	)
 	return err
 }
@@ -45,10 +45,10 @@ func (s *ConfigStore) UpdateProposal(ctx context.Context, p model.Proposal) erro
 	confJSON, _ := json.Marshal(nonNilStrings(p.ConflictsWith))
 	var recAt, resAt any
 	if p.ReconciledAt != nil {
-		recAt = p.ReconciledAt.UTC().Format(time.RFC3339Nano)
+		recAt = formatSQLiteTime(*p.ReconciledAt)
 	}
 	if p.ResolvedAt != nil {
-		resAt = p.ResolvedAt.UTC().Format(time.RFC3339Nano)
+		resAt = formatSQLiteTime(*p.ResolvedAt)
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE proposals SET
@@ -61,7 +61,7 @@ func (s *ConfigStore) UpdateProposal(ctx context.Context, p model.Proposal) erro
 		p.TargetKey, string(p.Payload), p.Summary, p.Rationale, p.Confidence,
 		p.FlagID, p.Status, string(valJSON), string(confJSON),
 		p.DiffSummary, p.AppliedRevisionID, p.ReviewedBy, p.ReviewNote,
-		p.UpdatedAt.UTC().Format(time.RFC3339Nano), recAt, resAt, p.ID,
+		formatSQLiteTime(p.UpdatedAt), recAt, resAt, p.ID,
 	)
 	if err != nil {
 		return err
@@ -178,7 +178,7 @@ func scanProposal(sc rowScanner) (model.Proposal, error) {
 func (s *ConfigStore) CreateDataFlag(ctx context.Context, f model.DataFlag) error {
 	var resAt any
 	if f.ResolvedAt != nil {
-		resAt = f.ResolvedAt.UTC().Format(time.RFC3339Nano)
+		resAt = formatSQLiteTime(*f.ResolvedAt)
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO data_flags (
@@ -188,7 +188,7 @@ func (s *ConfigStore) CreateDataFlag(ctx context.Context, f model.DataFlag) erro
 	`,
 		f.ID, f.TargetKind, f.TargetID, f.Field, f.Reason, f.Note, f.ReportedBy, f.Status,
 		f.LinkedProposalID, f.ResolvedBy, f.ResolutionNote,
-		f.CreatedAt.UTC().Format(time.RFC3339Nano), f.UpdatedAt.UTC().Format(time.RFC3339Nano), resAt,
+		formatSQLiteTime(f.CreatedAt), formatSQLiteTime(f.UpdatedAt), resAt,
 	)
 	return err
 }
@@ -196,7 +196,7 @@ func (s *ConfigStore) CreateDataFlag(ctx context.Context, f model.DataFlag) erro
 func (s *ConfigStore) UpdateDataFlag(ctx context.Context, f model.DataFlag) error {
 	var resAt any
 	if f.ResolvedAt != nil {
-		resAt = f.ResolvedAt.UTC().Format(time.RFC3339Nano)
+		resAt = formatSQLiteTime(*f.ResolvedAt)
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE data_flags SET
@@ -205,7 +205,7 @@ func (s *ConfigStore) UpdateDataFlag(ctx context.Context, f model.DataFlag) erro
 		WHERE id = ?
 	`,
 		f.Status, f.LinkedProposalID, f.ResolvedBy, f.ResolutionNote,
-		f.UpdatedAt.UTC().Format(time.RFC3339Nano), resAt, f.ID,
+		formatSQLiteTime(f.UpdatedAt), resAt, f.ID,
 	)
 	if err != nil {
 		return err

@@ -79,7 +79,7 @@ type Collector struct {
 	idleTTL time.Duration
 	logger  *slog.Logger
 
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	started     bool
 	objs        *trafficObjects
 	ifaces      map[string]ifaceLinks
@@ -229,8 +229,8 @@ func (c *Collector) attachedNamesLocked() []string {
 
 // Status returns the current eBPF collector attachment status.
 func (c *Collector) Status() Status {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return Status{
 		Active:          c.started && len(c.ifaces) > 0,
 		Interfaces:      c.attachedNamesLocked(),
@@ -246,13 +246,12 @@ func (c *Collector) ReadFlows(ctx context.Context) ([]FlowEntry, error) {
 		return nil, err
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if !c.started || c.objs == nil {
-		c.mu.Unlock()
 		return nil, nil
 	}
 	flowMap := c.objs.FlowStats
-	c.mu.Unlock()
 
 	nowMono := monotonicNowNs()
 	idleNs := uint64(c.idleTTL.Nanoseconds())
@@ -301,14 +300,13 @@ func (c *Collector) ReadDrops(ctx context.Context) ([]DropStat, error) {
 		return nil, err
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if !c.started || c.objs == nil || c.dropLink == nil {
-		c.mu.Unlock()
 		return nil, nil
 	}
 	dropMap := c.objs.DropReasons
 	names := c.dropReasons
-	c.mu.Unlock()
 
 	out := make([]DropStat, 0, 16)
 	var reason uint32

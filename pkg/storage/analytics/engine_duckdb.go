@@ -96,13 +96,19 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		streamActive:     make(map[string]bool, 3),
 	}
 
+	var absConfigDBPath string
 	if opts.ConfigDBPath != "" {
-		if _, statErr := os.Stat(opts.ConfigDBPath); statErr == nil {
-			attachSQL := fmt.Sprintf("ATTACH '%s' AS cfg (TYPE sqlite, READ_ONLY)", escapeSQLString(filepath.ToSlash(opts.ConfigDBPath)))
+		cfgPath := opts.ConfigDBPath
+		if p, err := filepath.Abs(cfgPath); err == nil {
+			cfgPath = p
+		}
+		if _, statErr := os.Stat(cfgPath); statErr == nil {
+			attachSQL := fmt.Sprintf("ATTACH '%s' AS cfg (TYPE sqlite, READ_ONLY)", escapeSQLString(filepath.ToSlash(cfgPath)))
 			if _, attachErr := db.ExecContext(ctx, attachSQL); attachErr != nil {
 				opts.Logger.Debug("analytics: sqlite extension unavailable for config.db attach", "err", attachErr)
 			} else {
 				eng.configDBAttached = true
+				absConfigDBPath = cfgPath
 			}
 		}
 	}
@@ -110,6 +116,36 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 	if err := eng.RefreshViews(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+
+	// Restrict DuckDB filesystem access strictly to the eventlog directory (and optional
+	// attached config.db) before locking configuration so user SQL cannot read arbitrary
+	// host files (e.g. read_text('/etc/shadow')).
+	eventLogDir := opts.EventLog.Dir()
+	if absDir, err := filepath.Abs(eventLogDir); err == nil {
+		eventLogDir = absDir
+	}
+	allowDirSQL := fmt.Sprintf("SET allowed_directories = ['%s']", escapeSQLString(filepath.ToSlash(eventLogDir)))
+	if _, err := db.ExecContext(ctx, allowDirSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("analytics: set allowed_directories: %w", err)
+	}
+	if eng.configDBAttached && absConfigDBPath != "" {
+		slashCfg := filepath.ToSlash(absConfigDBPath)
+		allowPathsSQL := fmt.Sprintf(
+			"SET allowed_paths = ['%s', '%s', '%s']",
+			escapeSQLString(slashCfg),
+			escapeSQLString(slashCfg+"-wal"),
+			escapeSQLString(slashCfg+"-shm"),
+		)
+		if _, err := db.ExecContext(ctx, allowPathsSQL); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("analytics: set allowed_paths: %w", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, "SET enable_external_access = false"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("analytics: disable external access: %w", err)
 	}
 
 	if _, err := db.ExecContext(ctx, "SET lock_configuration = true"); err != nil {
@@ -150,7 +186,11 @@ func (e *Engine) syncViewsLocked(ctx context.Context, force bool) error {
 		}
 		var ddl string
 		if hasFiles {
-			glob := escapeSQLString(e.eventLog.ParquetGlob(v.stream))
+			glob := e.eventLog.ParquetGlob(v.stream)
+			if absGlob, err := filepath.Abs(glob); err == nil {
+				glob = filepath.ToSlash(absGlob)
+			}
+			glob = escapeSQLString(glob)
 			ddl = fmt.Sprintf(
 				"CREATE OR REPLACE VIEW %s AS SELECT * FROM read_parquet('%s', hive_partitioning=true, union_by_name=true)",
 				v.view, glob,

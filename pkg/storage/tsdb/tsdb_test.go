@@ -1,10 +1,15 @@
 package tsdb
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -313,5 +318,184 @@ func TestWALCrashRecoveryRollupRetentionAndMaxBytesCap(t *testing.T) {
 	}
 	if evicted == 0 || eng2.DiskUsageBytes() > beforeBytes/2 {
 		t.Fatalf("EnforceMaxBytes failed: before=%d after=%d evicted=%d", beforeBytes, eng2.DiskUsageBytes(), evicted)
+	}
+}
+
+func TestWALTornTailTruncatesAndSurvivesSecondCrash(t *testing.T) {
+	dir := t.TempDir()
+	eng1, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	if err := eng1.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: t0, Series: "wan_rx_bps", Label: "eth1", Value: 100},
+	}); err != nil {
+		t.Fatalf("Insert 1: %v", err)
+	}
+
+	// Simulate first crash with torn garbage bytes at tail of WAL (do not call Close).
+	walPath := filepath.Join(dir, Resolution10s, "head.wal")
+	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open wal: %v", err)
+	}
+	_, _ = f.Write([]byte{0xba, 0xad, 0xf0, 0x0d, 0x20, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03})
+	_ = f.Close()
+
+	// Reopen: torn tail must be truncated before opening for append.
+	eng2, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	// Write a second point AFTER recovery, then simulate a SECOND crash (no Close).
+	if err := eng2.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: t0.Add(10 * time.Second), Series: "wan_rx_bps", Label: "eth1", Value: 200},
+	}); err != nil {
+		t.Fatalf("Insert 2: %v", err)
+	}
+
+	// Reopen a third time: BOTH the pre-crash and post-recovery points must survive!
+	eng3, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	defer eng3.Close()
+
+	pts, err := eng3.Query(Resolution10s, "wan_rx_bps", "eth1", t0.Add(-time.Minute), t0.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Query after second crash: %v", err)
+	}
+	if len(pts) != 2 || pts[0].Value != 100 || pts[1].Value != 200 {
+		t.Fatalf("expected [100, 200] after second crash, got %+v", pts)
+	}
+}
+
+func TestSeqSeededOnReopenDoesNotOverwriteBlocks(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+
+	eng1, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	if err := eng1.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: t0, Series: "s1", Label: "a", Value: 1},
+	}); err != nil {
+		t.Fatalf("Insert 1: %v", err)
+	}
+	if err := eng1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Reopen and flush another block with identical MinTS/MaxTS: must get seq=2, not overwrite seq=1.
+	eng2, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	if err := eng2.Insert(Resolution10s, []model.MetricPoint{
+		{Timestamp: t0, Series: "s2", Label: "b", Value: 2},
+	}); err != nil {
+		t.Fatalf("Insert 2: %v", err)
+	}
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+
+	eng3, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	defer eng3.Close()
+
+	p1, err := eng3.Query(Resolution10s, "s1", "a", t0.Add(-time.Minute), t0.Add(time.Minute))
+	if err != nil || len(p1) != 1 || p1[0].Value != 1 {
+		t.Fatalf("original block was overwritten or lost: pts=%+v err=%v", p1, err)
+	}
+	p2, err := eng3.Query(Resolution10s, "s2", "b", t0.Add(-time.Minute), t0.Add(time.Minute))
+	if err != nil || len(p2) != 1 || p2[0].Value != 2 {
+		t.Fatalf("second block missing: pts=%+v err=%v", p2, err)
+	}
+}
+
+func TestConcurrentQueryAndEnforceMaxBytesNoDeadlockOrNotExist(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{
+		PartitionSeconds: map[string]int64{
+			Resolution10s: 60,
+			Resolution1m:  60,
+			Resolution1h:  60,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 40; i++ {
+		ts := base.Add(time.Duration(i) * time.Minute)
+		pt := []model.MetricPoint{{Timestamp: ts, Series: "wan_rx_bps", Label: "eth1", Value: float64(i)}}
+		_ = eng.Insert(Resolution10s, pt)
+		_ = eng.Insert(Resolution1m, pt)
+	}
+	if err := eng.Flush(true); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 30; i++ {
+				if _, err := eng.Query(Resolution10s, "wan_rx_bps", "eth1", base, base.Add(time.Hour)); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				if _, err := eng.EnforceMaxBytes(1); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent query/evict failed: %v", err)
+	}
+}
+
+func TestReadLenStringAndOpenBlockMetaOverflowBounds(t *testing.T) {
+	// readLenString must reject truncated payloads instead of returning NUL-padded strings.
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(10))
+	buf.WriteString("abc")
+	if _, err := readLenString(bytes.NewReader(buf.Bytes())); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF for truncated length-prefixed string, got %v", err)
+	}
+
+	// openBlockMeta must reject high-bit uint64 tocOffset that would wrap negative as int64.
+	badPath := filepath.Join(t.TempDir(), "bad.tsb")
+	var hdr [blockHeaderSize]byte
+	copy(hdr[0:5], blockMagic[:])
+	binary.LittleEndian.PutUint64(hdr[33:41], ^uint64(15)) // wraps negative in signed int64
+	binary.LittleEndian.PutUint32(hdr[41:45], 16)
+	if err := os.WriteFile(badPath, hdr[:], 0o644); err != nil {
+		t.Fatalf("write bad block: %v", err)
+	}
+	if _, err := openBlockMeta(badPath); err == nil {
+		t.Fatalf("expected openBlockMeta to reject overflowing tocOffset")
 	}
 }

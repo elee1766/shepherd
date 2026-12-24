@@ -3,10 +3,12 @@ package monitor_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,34 +28,56 @@ import (
 type scriptedFlows struct {
 	mu      sync.Mutex
 	entries []monitor.FlowSnapshot
+	err     error
 }
 
 func (s *scriptedFlows) Set(entries []monitor.FlowSnapshot) {
 	s.mu.Lock()
 	s.entries = append([]monitor.FlowSnapshot(nil), entries...)
+	s.err = nil
+	s.mu.Unlock()
+}
+
+func (s *scriptedFlows) SetError(err error) {
+	s.mu.Lock()
+	s.err = err
 	s.mu.Unlock()
 }
 
 func (s *scriptedFlows) ReadFlows(ctx context.Context) ([]monitor.FlowSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
 	return append([]monitor.FlowSnapshot(nil), s.entries...), nil
 }
 
 type scriptedDrops struct {
 	mu    sync.Mutex
 	drops []monitor.KernelDropStat
+	err   error
 }
 
 func (s *scriptedDrops) Set(drops []monitor.KernelDropStat) {
 	s.mu.Lock()
 	s.drops = append([]monitor.KernelDropStat(nil), drops...)
+	s.err = nil
+	s.mu.Unlock()
+}
+
+func (s *scriptedDrops) SetError(err error) {
+	s.mu.Lock()
+	s.err = err
 	s.mu.Unlock()
 }
 
 func (s *scriptedDrops) ReadDrops(ctx context.Context) ([]monitor.KernelDropStat, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
 	return append([]monitor.KernelDropStat(nil), s.drops...), nil
 }
 
@@ -764,5 +788,268 @@ func TestConntrackPressureAndEBPFErrorWarnings(t *testing.T) {
 	}
 	if !strings.Contains(string(rawJSON), `"ebpf_active":false`) || !strings.Contains(string(rawJSON), `"conntrack_pct":90`) {
 		t.Errorf("overview JSON missing expected fields: %s", string(rawJSON))
+	}
+}
+
+func TestReciprocalLANToLANFlowDeduplication(t *testing.T) {
+	ctx := context.Background()
+	st, reg, evBus := setupMonitorEnv(t)
+
+	flows := &scriptedFlows{}
+	svc := monitor.NewService(monitor.Options{
+		Registry: reg,
+		Stores:   st,
+		Bus:      evBus,
+		Flows:    flows,
+		Host:     &scriptedHost{},
+		WAN:      &scriptedWAN{},
+		LocalAddrsFunc: func() ([]netip.Addr, error) {
+			return nil, nil
+		},
+	})
+
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	flows.Set([]monitor.FlowSnapshot{
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "192.168.1.50", DstPort: 443,
+			TxBytes: 1000, TxPackets: 5,
+			RxBytes: 4000, RxPackets: 10,
+		},
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.50", SrcPort: 443,
+			DstIP: "192.168.1.10", DstPort: 50000,
+			TxBytes: 4000, TxPackets: 10,
+			RxBytes: 1000, RxPackets: 5,
+		},
+	})
+	if err := svc.SampleTraffic(ctx, t0); err != nil {
+		t.Fatalf("SampleTraffic t0: %v", err)
+	}
+
+	t1 := t0.Add(10 * time.Second)
+	flows.Set([]monitor.FlowSnapshot{
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "192.168.1.50", DstPort: 443,
+			TxBytes: 3000, TxPackets: 15, // +2000 bytes -> 1600 bps
+			RxBytes: 14000, RxPackets: 35, // +10000 bytes -> 8000 bps
+		},
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.50", SrcPort: 443,
+			DstIP: "192.168.1.10", DstPort: 50000,
+			TxBytes: 14000, TxPackets: 35, // +10000 bytes -> 8000 bps
+			RxBytes: 3000, RxPackets: 15, // +2000 bytes -> 1600 bps
+		},
+	})
+	if err := svc.SampleTraffic(ctx, t1); err != nil {
+		t.Fatalf("SampleTraffic t1: %v", err)
+	}
+
+	byID := make(map[string]monitor.DeviceTrafficStats)
+	for _, d := range svc.DeviceStats() {
+		byID[d.DeviceID] = d
+	}
+
+	desk := byID["dev-desktop"]
+	if math.Abs(desk.RxBps-8000) > 1e-6 || math.Abs(desk.TxBps-1600) > 1e-6 {
+		t.Errorf("desktop bps = (rx=%v, tx=%v), want (8000, 1600)", desk.RxBps, desk.TxBps)
+	}
+	if desk.TotalRxBytes != 14000 || desk.TotalTxBytes != 3000 {
+		t.Errorf("desktop totals = (rx=%d, tx=%d), want (14000, 3000)", desk.TotalRxBytes, desk.TotalTxBytes)
+	}
+	if gotFlows := svc.DeviceFlows("dev-desktop"); len(gotFlows) != 1 {
+		t.Errorf("desktop flows = %d, want 1 (deduplicated): %+v", len(gotFlows), gotFlows)
+	}
+
+	phone := byID["dev-phone"]
+	if math.Abs(phone.RxBps-1600) > 1e-6 || math.Abs(phone.TxBps-8000) > 1e-6 {
+		t.Errorf("phone bps = (rx=%v, tx=%v), want (1600, 8000)", phone.RxBps, phone.TxBps)
+	}
+	if phone.TotalRxBytes != 3000 || phone.TotalTxBytes != 14000 {
+		t.Errorf("phone totals = (rx=%d, tx=%d), want (3000, 14000)", phone.TotalRxBytes, phone.TotalTxBytes)
+	}
+	if gotFlows := svc.DeviceFlows("dev-phone"); len(gotFlows) != 1 {
+		t.Errorf("phone flows = %d, want 1 (deduplicated): %+v", len(gotFlows), gotFlows)
+	}
+
+	ov := svc.Overview()
+	if len(ov.Protocols) != 1 || ov.Protocols[0].Protocol != "HTTPS" {
+		t.Fatalf("protocols = %+v, want single HTTPS entry", ov.Protocols)
+	}
+	if ov.Protocols[0].Flows != 1 {
+		t.Errorf("HTTPS flow count = %d, want 1 (reciprocal deduplicated)", ov.Protocols[0].Flows)
+	}
+	if gotTotalBytes := ov.Protocols[0].RxBytes + ov.Protocols[0].TxBytes; gotTotalBytes != 17000 {
+		t.Errorf("HTTPS total bytes = %d, want 17000", gotTotalBytes)
+	}
+	if gotTotalBps := ov.Protocols[0].RxBps + ov.Protocols[0].TxBps; math.Abs(gotTotalBps-9600) > 1e-6 {
+		t.Errorf("HTTPS total bps = %v, want 9600", gotTotalBps)
+	}
+}
+
+func TestTransientFlowAndDropReadErrorsPreserveBaselines(t *testing.T) {
+	ctx := context.Background()
+	st, reg, evBus := setupMonitorEnv(t)
+
+	flows := &scriptedFlows{}
+	drops := &scriptedDrops{}
+	svc := monitor.NewService(monitor.Options{
+		Registry: reg,
+		Stores:   st,
+		Bus:      evBus,
+		Flows:    flows,
+		Drops:    drops,
+		Host:     &scriptedHost{},
+		WAN:      &scriptedWAN{},
+		LocalAddrsFunc: func() ([]netip.Addr, error) {
+			return nil, nil
+		},
+	})
+
+	t0 := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
+
+	// Sample 1: baseline
+	flows.Set([]monitor.FlowSnapshot{
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "142.250.72.14", DstPort: 443,
+			RxBytes: 10000, TxBytes: 2000,
+		},
+	})
+	drops.Set([]monitor.KernelDropStat{{Reason: "netfilter_drop", Count: 100}})
+	if err := svc.SampleTraffic(ctx, t0); err != nil {
+		t.Fatalf("SampleTraffic t0: %v", err)
+	}
+
+	// Sample 2 (+10s): normal increment
+	t1 := t0.Add(10 * time.Second)
+	flows.Set([]monitor.FlowSnapshot{
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "142.250.72.14", DstPort: 443,
+			RxBytes: 20000, TxBytes: 4000, // +10000 rx, +2000 tx
+		},
+	})
+	drops.Set([]monitor.KernelDropStat{{Reason: "netfilter_drop", Count: 120}})
+	if err := svc.SampleTraffic(ctx, t1); err != nil {
+		t.Fatalf("SampleTraffic t1: %v", err)
+	}
+
+	// Sample 3 (+20s): transient read failures for both flows and drops
+	t2 := t0.Add(20 * time.Second)
+	flows.SetError(errors.New("ebpf map temporarily unavailable"))
+	drops.SetError(errors.New("ebpf drop map temporarily unavailable"))
+	if err := svc.SampleTraffic(ctx, t2); err != nil {
+		t.Fatalf("SampleTraffic t2: %v", err)
+	}
+
+	// Flows, protocols, and kernel drops must be preserved on read error (not wiped).
+	if got := svc.DeviceFlows("dev-desktop"); len(got) != 1 {
+		t.Fatalf("expected preserved device flows on ReadFlows error, got %+v", got)
+	}
+	ovErr := svc.Overview()
+	if len(ovErr.Protocols) != 1 || ovErr.Protocols[0].Protocol != "HTTPS" {
+		t.Fatalf("expected preserved protocols on ReadFlows error, got %+v", ovErr.Protocols)
+	}
+	if len(ovErr.Host.KernelDrops) != 1 || ovErr.Host.KernelDrops[0].Count != 120 {
+		t.Fatalf("expected preserved kernel drops on ReadDrops error, got %+v", ovErr.Host.KernelDrops)
+	}
+
+	// Sample 4 (+30s, 20s since last successful read at t1): readers recover.
+	t3 := t0.Add(30 * time.Second)
+	flows.Set([]monitor.FlowSnapshot{
+		{
+			Family: 4, Protocol: 6,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "142.250.72.14", DstPort: 443,
+			RxBytes: 40000, TxBytes: 8000, // +20000 rx over 20s = 8000 bps, +4000 tx over 20s = 1600 bps
+		},
+	})
+	drops.Set([]monitor.KernelDropStat{{Reason: "netfilter_drop", Count: 160}}) // +40 over 20s = 2.0/s
+	if err := svc.SampleTraffic(ctx, t3); err != nil {
+		t.Fatalf("SampleTraffic t3: %v", err)
+	}
+
+	var desk monitor.DeviceTrafficStats
+	for _, d := range svc.DeviceStats() {
+		if d.DeviceID == "dev-desktop" {
+			desk = d
+			break
+		}
+	}
+	if desk.TotalRxBytes != 40000 || desk.TotalTxBytes != 8000 {
+		t.Errorf("desktop totals after recovery = (rx=%d, tx=%d), want (40000, 8000) without counter-reset double count", desk.TotalRxBytes, desk.TotalTxBytes)
+	}
+	if math.Abs(desk.RxBps-8000) > 1e-6 || math.Abs(desk.TxBps-1600) > 1e-6 {
+		t.Errorf("desktop bps after recovery = (rx=%v, tx=%v), want (8000, 1600)", desk.RxBps, desk.TxBps)
+	}
+	ovRec := svc.Overview()
+	if len(ovRec.Host.KernelDrops) != 1 || math.Abs(ovRec.Host.KernelDrops[0].DropsPS-2.0) > 1e-6 {
+		t.Errorf("kernel drops after recovery = %+v, want DropsPS=2.0", ovRec.Host.KernelDrops)
+	}
+}
+
+func TestRouterLocalAddrsExcludedFromPhantomLANDevices(t *testing.T) {
+	ctx := context.Background()
+	st, reg, evBus := setupMonitorEnv(t)
+
+	_, err := reg.Mutate(ctx, "test", "set dhcpv6 dns server", func(ds *model.DesiredState) error {
+		ds.Networks[0].DHCPv6DNSServer = "2001:db8:1::53"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("set dhcpv6 dns server: %v", err)
+	}
+
+	flows := &scriptedFlows{}
+	svc := monitor.NewService(monitor.Options{
+		Registry: reg,
+		Stores:   st,
+		Bus:      evBus,
+		Flows:    flows,
+		Host:     &scriptedHost{},
+		WAN:      &scriptedWAN{},
+		LocalAddrsFunc: func() ([]netip.Addr, error) {
+			return []netip.Addr{
+				netip.MustParseAddr("192.168.1.2"),
+				netip.MustParseAddr("2001:db8:1::1"),
+			}, nil
+		},
+	})
+
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	flows.Set([]monitor.FlowSnapshot{
+		// Client talking to router IPv4 gateway & local interface IPv4
+		{Family: 4, Protocol: 6, SrcIP: "192.168.1.10", SrcPort: 50001, DstIP: "192.168.1.1", DstPort: 80, RxBytes: 500, TxBytes: 200},
+		{Family: 4, Protocol: 6, SrcIP: "192.168.1.10", SrcPort: 50002, DstIP: "192.168.1.2", DstPort: 22, RxBytes: 500, TxBytes: 200},
+		// Client talking to router local IPv6 address & DHCPv6 DNS server
+		{Family: 6, Protocol: 17, SrcIP: "2001:db8:1::50", SrcPort: 50003, DstIP: "2001:db8:1::1", DstPort: 53, RxBytes: 500, TxBytes: 200},
+		{Family: 6, Protocol: 17, SrcIP: "2001:db8:1::50", SrcPort: 50004, DstIP: "2001:db8:1::53", DstPort: 53, RxBytes: 500, TxBytes: 200},
+		// Unregistered non-local LAN IPv6 client talking to external IPv6 endpoint
+		{Family: 6, Protocol: 6, SrcIP: "2001:db8:1::99", SrcPort: 50005, DstIP: "2606:4700::1", DstPort: 443, RxBytes: 4000, TxBytes: 1000},
+	})
+	if err := svc.SampleTraffic(ctx, t0); err != nil {
+		t.Fatalf("SampleTraffic: %v", err)
+	}
+
+	byID := make(map[string]monitor.DeviceTrafficStats)
+	for _, d := range svc.DeviceStats() {
+		byID[d.DeviceID] = d
+	}
+
+	for _, routerIP := range []string{"192.168.1.1", "192.168.1.2", "2001:db8:1::1", "2001:db8:1::53"} {
+		if _, exists := byID[routerIP]; exists {
+			t.Errorf("router address %q created phantom LAN device in DeviceStats: %+v", routerIP, byID[routerIP])
+		}
+	}
+	if _, exists := byID["2001:db8:1::99"]; !exists {
+		t.Errorf("expected non-local LAN IPv6 client 2001:db8:1::99 to be tracked in DeviceStats")
 	}
 }

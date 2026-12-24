@@ -11,7 +11,8 @@ SHEPHERD_DATA_DIR="/var/lib/shepherd"
 # Bind to loopback when fronting with Caddy (see Caddyfile.snippet).
 SHEPHERD_LISTEN="127.0.0.1:8080"
 
-# Unprivileged service account (must have cap_net_bind_service,cap_net_raw,cap_net_admin
+# Unprivileged service account (must have
+# cap_net_bind_service,cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon+ep
 # via setcap on SHEPHERD_BIN and/or OpenRC ambient capabilities).
 # Add `shepherd` to the `caddy` group if sharing Caddy's TLS certs for LAN DoT (:853).
 SHEPHERD_USER="shepherd"
@@ -26,7 +27,7 @@ SHEPHERD_TRUSTED_PROXY="127.0.0.1/8,::1/128"
 # Optional trusted-proxy auth header (leave empty to use Shepherd's built-in login)
 SHEPHERD_TRUSTED_PROXY_HEADER=""
 
-# Log files (friendly to logrotate with copytruncate or postrotate `rc-service shepherd reload`)
+# Log files (copytruncate is required for logrotate because SIGUSR2 child inherits open stdout/stderr FDs)
 SHEPHERD_LOG_FILE="/var/log/shepherd/shepherd.log"
 SHEPHERD_ERR_FILE="/var/log/shepherd/shepherd.err"
 SHEPHERD_PIDFILE="/run/shepherd/shepherd.pid"

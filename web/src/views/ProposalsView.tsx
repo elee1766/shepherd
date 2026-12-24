@@ -111,7 +111,7 @@ const PROPOSAL_KINDS: {
     label: 'Upsert DNS Record',
     description: 'Create or modify a custom local DNS record',
     samplePayload:
-      '{\n  "id": "rec-example",\n  "name": "app.lan",\n  "type": "A",\n  "value": "192.168.1.50"\n}',
+      '{\n  "id": "rec-example",\n  "domain": "app.lan",\n  "type": "A",\n  "value": "192.168.1.50"\n}',
   },
   {
     kind: 'delete_dns_record',
@@ -176,7 +176,7 @@ const PROPOSAL_KINDS: {
     kind: 'upsert_device_link',
     label: 'Upsert Device Link',
     description: 'Create or modify a manual device-to-infrastructure link',
-    samplePayload: '{\n  "device_id": "dev-example",\n  "node_id": "sw-core",\n  "port": "eth1"\n}',
+    samplePayload: '{\n  "device_id": "dev-example",\n  "infra_node_id": "sw-core",\n  "port": "eth1"\n}',
   },
   {
     kind: 'delete_device_link',

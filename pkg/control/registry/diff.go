@@ -42,8 +42,18 @@ func Diff(cur, target *model.DesiredState) StateDiff {
 	diffByKey(&changes, "network", c.Networks, t.Networks, func(n model.Network) string { return n.ID })
 	diffByKey(&changes, "group", c.Groups, t.Groups, func(g model.DeviceGroup) string { return g.Name })
 	diffByKey(&changes, "device", c.Devices, t.Devices, func(d model.Device) string { return d.Hostname })
-	diffByKey(&changes, "dns_record", c.DNS.CustomRecords, t.DNS.CustomRecords, func(r model.DNSRecord) string { return r.Domain + "/" + r.Type })
-	diffByKey(&changes, "blocklist", c.DNS.Blocklists, t.DNS.Blocklists, func(b model.Blocklist) string { return b.Name })
+	diffByKey(&changes, "dns_record", c.DNS.CustomRecords, t.DNS.CustomRecords, func(r model.DNSRecord) string {
+		if id := strings.TrimSpace(r.ID); id != "" {
+			return id
+		}
+		return r.Domain + "/" + r.Type + "/" + r.Value
+	})
+	diffByKey(&changes, "blocklist", c.DNS.Blocklists, t.DNS.Blocklists, func(b model.Blocklist) string {
+		if id := strings.TrimSpace(b.ID); id != "" {
+			return id
+		}
+		return b.URL + "/" + b.Name
+	})
 	diffByKey(&changes, "infra_node", c.Topology.InfraNodes, t.Topology.InfraNodes, func(n model.InfraNode) string { return n.ID })
 
 	// Compare remaining DNS fields excluding records & blocklists

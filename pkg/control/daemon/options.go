@@ -14,6 +14,7 @@ type Options struct {
 	Version            string
 	DataDir            string
 	ListenAddr         string
+	PidFile            string
 	SecureCookies      bool
 	DisableDataplane   bool
 	TrustedProxyCIDR   string

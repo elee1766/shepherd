@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
@@ -245,7 +246,8 @@ func openBlockMeta(path string) (*blockMeta, error) {
 	tocOffset := binary.LittleEndian.Uint64(hdr[33:41])
 	tocLen := binary.LittleEndian.Uint32(hdr[41:45])
 
-	if int64(tocOffset)+int64(tocLen) > fi.Size() {
+	fileSize := uint64(fi.Size())
+	if tocOffset < blockHeaderSize || tocOffset > fileSize || uint64(tocLen) > fileSize-tocOffset {
 		return nil, fmt.Errorf("tsdb: corrupt TOC bounds in %s", path)
 	}
 	tocComp := make([]byte, tocLen)
@@ -329,6 +331,10 @@ func queryBlock(bm *blockMeta, series, label string, fromTS, toTS int64) (map[se
 				return nil, fmt.Errorf("tsdb: invalid frame index %d", sm.FrameIdx)
 			}
 			fm := bm.Frames[sm.FrameIdx]
+			fileSize := uint64(bm.SizeBytes)
+			if fm.Offset < blockHeaderSize || fm.Offset > fileSize || uint64(fm.Length) > fileSize-fm.Offset {
+				return nil, fmt.Errorf("tsdb: corrupt frame bounds for frame %d", sm.FrameIdx)
+			}
 			comp := make([]byte, fm.Length)
 			if _, err := f.ReadAt(comp, int64(fm.Offset)); err != nil {
 				return nil, err
@@ -399,6 +405,9 @@ func decodeTOC(raw []byte) ([]blockFrameMeta, []blockSeriesMeta, error) {
 	if err := binary.Read(r, binary.LittleEndian, &frameCount); err != nil {
 		return nil, nil, err
 	}
+	if uint64(frameCount)*12 > uint64(r.Len()) {
+		return nil, nil, errors.New("tsdb: corrupt TOC frame count")
+	}
 	frames := make([]blockFrameMeta, frameCount)
 	for i := range frames {
 		if err := binary.Read(r, binary.LittleEndian, &frames[i].Offset); err != nil {
@@ -411,6 +420,9 @@ func decodeTOC(raw []byte) ([]blockFrameMeta, []blockSeriesMeta, error) {
 	var seriesCount uint32
 	if err := binary.Read(r, binary.LittleEndian, &seriesCount); err != nil {
 		return nil, nil, err
+	}
+	if uint64(seriesCount)*44 > uint64(r.Len()) {
+		return nil, nil, errors.New("tsdb: corrupt TOC series count")
 	}
 	series := make([]blockSeriesMeta, seriesCount)
 	for i := range series {
@@ -466,7 +478,7 @@ func readLenString(r *bytes.Reader) (string, error) {
 		return "", nil
 	}
 	buf := make([]byte, n)
-	if _, err := r.Read(buf); err != nil {
+	if _, err := io.ReadFull(r, buf); err != nil {
 		return "", err
 	}
 	return string(buf), nil

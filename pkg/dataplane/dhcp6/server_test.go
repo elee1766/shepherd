@@ -342,3 +342,99 @@ func TestDHCPv6RevokeLeaseAndExpirationReaper(t *testing.T) {
 		}
 	}
 }
+
+func TestDHCPv6ProtocolHardeningReservedIIDOverflowClientAndServerID(t *testing.T) {
+	eth3Net := model.Network{
+		ID:               "lan",
+		Name:             "LAN",
+		Interface:        "eth3",
+		Enabled:          true,
+		IPv4CIDR:         "192.168.0.0/24",
+		IPv4Gateway:      "192.168.0.1",
+		IPv6Mode:         "static",
+		IPv6Prefix:       "2001:db8:42::/64",
+		DHCPv6Enabled:    true,
+		DHCPv6PoolStart:  "::ffff:ffff:ffff:fffe",
+		DHCPv6PoolEnd:    "::ffff:ffff:ffff:ffff",
+		LeaseDurationSec: 3600,
+	}
+
+	ctx, reg, _, _, srv := newDHCP6TestEnv(t, []model.Network{eth3Net})
+	srv.SetActivePrefix("lan", "eth3", netip.MustParsePrefix("2001:db8:42::/64"))
+
+	// Reserve ::ffff:ffff:ffff:fffe for another device so dynamic pool MUST skip it.
+	st, _ := reg.State()
+	st.Devices = []model.Device{
+		{
+			ID:           "dev-res",
+			Hostname:     "reserved6",
+			MACs:         []string{"02:cc:00:00:00:01"},
+			Reservations: []model.Reservation{{NetworkID: "lan", IPv6InterfaceID: "::ffff:ffff:ffff:fffe"}},
+		},
+	}
+	if _, _, _, err := reg.Apply(ctx, st, "test", "add v6 reservation"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dynamic client gets ::ffff:ffff:ffff:ffff (skipping reserved ::fffe).
+	mac1, _ := net.ParseMAC("02:dd:00:00:00:01")
+	sol1, _ := dhcpv6.NewSolicit(mac1)
+	adv1 := srv.HandlePacket(ctx, "eth3", "fe80::1", sol1)
+	adv1Inner, _ := adv1.GetInnerMessage()
+	got1 := adv1Inner.Options.OneIANA().Options.Addresses()[0].IPv6Addr.String()
+	if got1 != "2001:db8:42:0:ffff:ffff:ffff:ffff" {
+		t.Fatalf("expected 2001:db8:42:0:ffff:ffff:ffff:ffff (skipping reserved IID), got %s", got1)
+	}
+	req1, _ := dhcpv6.NewRequestFromAdvertise(adv1Inner)
+	rep1 := srv.HandlePacket(ctx, "eth3", "fe80::1", req1)
+	if rep1 == nil || rep1.Type() != dhcpv6.MessageTypeReply {
+		t.Fatalf("expected REPLY, got %+v", rep1)
+	}
+
+	// 2. Second client hits exhausted pool ending at MaxUint64 -> MUST return NoAddrsAvail without infinite loop!
+	mac2, _ := net.ParseMAC("02:dd:00:00:00:02")
+	sol2, _ := dhcpv6.NewSolicit(mac2)
+	adv2 := srv.HandlePacket(ctx, "eth3", "fe80::2", sol2)
+	adv2Inner, _ := adv2.GetInnerMessage()
+	if stOpt := adv2Inner.Options.Status(); stOpt == nil || stOpt.StatusCode != 2 {
+		t.Fatalf("expected NoAddrsAvail status on MaxUint64 pool exhaustion, got %+v", adv2Inner)
+	}
+
+	// 3. Stateful Solicit without ClientID must be rejected.
+	noClientSol, _ := dhcpv6.NewMessage()
+	noClientSol.MessageType = dhcpv6.MessageTypeSolicit
+	noClientSol.AddOption(&dhcpv6.OptIANA{IaId: [4]byte{1, 2, 3, 4}})
+	if resp := srv.HandlePacket(ctx, "eth3", "fe80::3", noClientSol); resp != nil {
+		t.Fatalf("expected nil for Solicit without ClientID, got %+v", resp)
+	}
+
+	// 4. Request with wrong ServerID must be rejected.
+	badSrvReq, _ := dhcpv6.NewMessage()
+	badSrvReq.MessageType = dhcpv6.MessageTypeRequest
+	badSrvReq.AddOption(dhcpv6.OptClientID(&dhcpv6.DUIDLL{HWType: 1, LinkLayerAddr: mac1}))
+	badSrvReq.AddOption(dhcpv6.OptServerID(&dhcpv6.DUIDLL{HWType: 1, LinkLayerAddr: net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01}}))
+	badSrvReq.AddOption(&dhcpv6.OptIANA{IaId: [4]byte{1, 2, 3, 4}})
+	if resp := srv.HandlePacket(ctx, "eth3", "fe80::1", badSrvReq); resp != nil {
+		t.Fatalf("expected nil for Request with mismatched ServerID, got %+v", resp)
+	}
+
+	// 5. Release from a DIFFERENT client DUID must NOT delete client 1's lease!
+	spoofRel, _ := dhcpv6.NewMessage()
+	spoofRel.MessageType = dhcpv6.MessageTypeRelease
+	spoofRel.AddOption(dhcpv6.OptClientID(&dhcpv6.DUIDLL{HWType: 1, LinkLayerAddr: mac2}))
+	spoofRel.AddOption(dhcpv6.OptServerID(srv.serverDUID))
+	spoofRel.AddOption(&dhcpv6.OptIANA{
+		IaId: [4]byte{1, 2, 3, 4},
+		Options: dhcpv6.IdentityOptions{
+			Options: []dhcpv6.Option{&dhcpv6.OptIAAddress{IPv6Addr: net.ParseIP(got1)}},
+		},
+	})
+	_ = srv.HandlePacket(ctx, "eth3", "fe80::2", spoofRel)
+
+	srv.mu.Lock()
+	_, stillExists := srv.leases[got1]
+	srv.mu.Unlock()
+	if !stillExists {
+		t.Fatalf("spoofed Release from another DUID deleted %s lease", got1)
+	}
+}

@@ -1,14 +1,17 @@
 package dhcp6
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,8 +308,13 @@ func (s *Server) reconcile(ctx context.Context) {
 	// Bind listeners for newly added or enabled interfaces
 	addr := net.JoinHostPort("::", strconv.Itoa(dhcpv6.DefaultServerPort))
 	for iface := range desired {
-		if _, exists := s.listeners[iface]; exists {
-			continue
+		if existing, exists := s.listeners[iface]; exists {
+			select {
+			case <-existing.done:
+				delete(s.listeners, iface)
+			default:
+				continue
+			}
 		}
 		pc, err := s.openPacketConn(ctx, iface, addr)
 		if err != nil {
@@ -322,8 +330,7 @@ func (s *Server) reconcile(ctx context.Context) {
 		s.wg.Add(1)
 		go func(l *ifaceListener) {
 			defer s.wg.Done()
-			defer close(l.done)
-			s.serveConn(ctx, l.iface, l.conn)
+			s.serveConn(ctx, l)
 		}(ln)
 		s.logger.Info("dhcp6 listener started", "iface", iface, "addr", pc.LocalAddr().String())
 	}
@@ -396,8 +403,20 @@ func (s *Server) openPacketConn(ctx context.Context, iface, addr string) (net.Pa
 	return pc, nil
 }
 
-func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketConn) {
+func (s *Server) serveConn(ctx context.Context, l *ifaceListener) {
+	iface := l.iface
+	conn := l.conn
+	defer func() {
+		close(l.done)
+		s.reconcileMu.Lock()
+		if cur, ok := s.listeners[iface]; ok && cur == l {
+			delete(s.listeners, iface)
+		}
+		s.reconcileMu.Unlock()
+	}()
+
 	buf := make([]byte, 4096)
+	var backoff time.Duration
 	for {
 		n, peer, err := conn.ReadFrom(buf)
 		if err != nil {
@@ -408,12 +427,31 @@ func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketCon
 				return
 			default:
 			}
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EBADF) {
 				return
 			}
-			s.logger.Debug("dhcp6 read exited", "iface", iface, "err", err)
-			return
+			if backoff == 0 {
+				backoff = 50 * time.Millisecond
+			} else if backoff < time.Second {
+				backoff *= 2
+				if backoff > time.Second {
+					backoff = time.Second
+				}
+			}
+			s.logger.Warn("dhcp6 transient read error; backing off", "iface", iface, "backoff", backoff, "err", err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-s.stopCh:
+				timer.Stop()
+				return
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		backoff = 0
 		m, err := dhcpv6.FromBytes(buf[:n])
 		if err != nil {
 			s.logger.Debug("dhcp6 parse failed", "iface", iface, "err", err)
@@ -533,6 +571,10 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		duidHex = hex.EncodeToString(clientIDOpt.ToBytes())
 		mac = extractMACFromDUID(clientIDOpt)
 	}
+	// RFC 8415: stateful Solicit/Request/Renew/Rebind/Release MUST include a non-empty ClientID.
+	if duidHex == "" {
+		return nil
+	}
 	if mac == "" && peerIP != "" && s.disc != nil {
 		mac = s.disc.LookupMACByIP(peerIP)
 	}
@@ -571,6 +613,11 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		return adv
 
 	case dhcpv6.MessageTypeRequest, dhcpv6.MessageTypeRenew, dhcpv6.MessageTypeRebind:
+		if msg.Type() == dhcpv6.MessageTypeRequest || msg.Type() == dhcpv6.MessageTypeRenew {
+			if srvID := msg.Options.ServerID(); srvID == nil || !duidEqual(srvID, s.serverDUID) {
+				return nil
+			}
+		}
 		ia := msg.Options.OneIANA()
 		if ia == nil {
 			return nil
@@ -639,13 +686,19 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		return reply
 
 	case dhcpv6.MessageTypeRelease:
+		if srvID := msg.Options.ServerID(); srvID == nil || !duidEqual(srvID, s.serverDUID) {
+			return nil
+		}
 		if ia := msg.Options.OneIANA(); ia != nil {
 			for _, iaAddr := range ia.Options.Addresses() {
 				ipStr := iaAddr.IPv6Addr.String()
 				s.mu.Lock()
 				l, ok := s.leases[ipStr]
-				if ok {
+				if ok && l.DUID == duidHex {
+					l.State = "released"
 					delete(s.leases, ipStr)
+				} else {
+					ok = false
 				}
 				s.mu.Unlock()
 				if ok {
@@ -664,6 +717,13 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 	return nil
 }
 
+func duidEqual(a, b dhcpv6.DUID) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return bytes.Equal(a.ToBytes(), b.ToBytes())
+}
+
 func (s *Server) selectIPv6(netCfg model.Network, pfx netip.Prefix, duidHex, mac string, dev *model.Device, known bool) (netip.Addr, bool, bool) {
 	// 1. Static IPv6 interface ID reservation combined with active /64 prefix
 	if known && dev != nil {
@@ -671,6 +731,19 @@ func (s *Server) selectIPv6(netCfg model.Network, pfx netip.Prefix, duidHex, mac
 			if r.NetworkID == netCfg.ID && r.IPv6InterfaceID != "" {
 				if iid, ok := parseIID(r.IPv6InterfaceID); ok && iid > 1 {
 					return combinePrefixIID(pfx, iid), true, true
+				}
+			}
+		}
+	}
+
+	// Exclude statically reserved IIDs from dynamic allocation.
+	st, _ := s.reg.State()
+	reservedIIDs := make(map[uint64]struct{})
+	for _, d := range st.Devices {
+		for _, r := range d.Reservations {
+			if r.NetworkID == netCfg.ID && r.IPv6InterfaceID != "" {
+				if iid, ok := parseIID(r.IPv6InterfaceID); ok {
+					reservedIIDs[iid] = struct{}{}
 				}
 			}
 		}
@@ -689,25 +762,32 @@ func (s *Server) selectIPv6(netCfg model.Network, pfx netip.Prefix, duidHex, mac
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 2. Reuse existing active lease in the same active prefix for this DUID
+	// 2. Reuse existing active lease in the same active prefix for this DUID (if not reserved)
 	for ipStr, l := range s.leases {
 		if l.DUID == duidHex && l.NetworkID == netCfg.ID && l.State == "active" {
 			if a, err := netip.ParseAddr(ipStr); err == nil && pfx.Contains(a) {
-				return a, false, true
+				b := a.As16()
+				iid := binary.BigEndian.Uint64(b[8:16])
+				if _, isRes := reservedIIDs[iid]; !isRes {
+					return a, false, true
+				}
 			}
 		}
 	}
 
-	// 3. Allocate first free IID in [startIID, endIID] (always skipping :: and ::1)
+	// 3. Allocate first free IID in [startIID, endIID] (always skipping ::, ::1, and reserved IIDs)
 	for iid := startIID; iid <= endIID; iid++ {
-		if iid <= 1 {
-			continue
+		if iid > 1 {
+			if _, isRes := reservedIIDs[iid]; !isRes {
+				cand := combinePrefixIID(pfx, iid)
+				if l, exists := s.leases[cand.String()]; !exists || l.State != "active" || !now.Before(l.ExpiresAt) || l.DUID == duidHex {
+					return cand, false, true
+				}
+			}
 		}
-		cand := combinePrefixIID(pfx, iid)
-		if l, exists := s.leases[cand.String()]; exists && l.State == "active" && now.Before(l.ExpiresAt) && l.DUID != duidHex {
-			continue
+		if iid == math.MaxUint64 {
+			break
 		}
-		return cand, false, true
 	}
 	return netip.Addr{}, false, false
 }

@@ -113,3 +113,33 @@ networks:
 		t.Fatalf("stdout = %q, want prefix %q", stdout, "valid (")
 	}
 }
+
+func TestValidateUnwrapsExportJSONEnvelope(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "exported.json")
+	enveloped := `{
+  "revision_id": 7,
+  "state": {
+    "version": 1,
+    "system": {"hostname": "shepherd-test", "domain": "home.arpa", "timezone": "UTC"},
+    "networks": [{
+      "id": "lan",
+      "name": "LAN",
+      "interface": "eth0",
+      "ipv4_cidr": "192.168.10.1/24",
+      "dhcp4_enabled": true,
+      "dhcp4_pools": [{"name": "default", "start": "192.168.10.100", "end": "192.168.10.200"}]
+    }]
+  }
+}`
+	if err := os.WriteFile(statePath, []byte(enveloped), 0o644); err != nil {
+		t.Fatalf("write json: %v", err)
+	}
+
+	code, stdout, stderr := captureMain(t, []string{"validate", "-f", statePath}, "dev", nil)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
+	}
+	if !strings.Contains(stdout, "1 networks") {
+		t.Fatalf("expected unwrapped state with 1 network, got %q", stdout)
+	}
+}

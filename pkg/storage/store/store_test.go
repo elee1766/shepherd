@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -391,5 +393,155 @@ func TestListAlertsFilters(t *testing.T) {
 	}
 	if len(unacked) != 2 || unacked[0].ID != "a3" || unacked[1].ID != "a1" {
 		t.Fatalf("expected unacked [a3 a1], got %+v", unacked)
+	}
+}
+
+func TestSubSecondTimestampOrdering(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := openTestStores(t)
+	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC) // exact whole second (.000000000Z)
+
+	// Under variable-width RFC3339Nano, "12:00:00Z" sorted AFTER "12:00:00.5Z" because 'Z' > '.'.
+	for _, a := range []model.AlertRecord{
+		{ID: "t0", Rule: "r", Severity: "info", Title: "0ms", CreatedAt: base},
+		{ID: "t1", Rule: "r", Severity: "info", Title: "50ms", CreatedAt: base.Add(50 * time.Millisecond)},
+		{ID: "t2", Rule: "r", Severity: "info", Title: "500ms", CreatedAt: base.Add(500 * time.Millisecond)},
+	} {
+		if err := st.Telemetry.InsertAlert(ctx, a); err != nil {
+			t.Fatalf("InsertAlert %s: %v", a.ID, err)
+		}
+	}
+	got, err := st.Telemetry.ListAlerts(ctx, 10, false)
+	if err != nil {
+		t.Fatalf("ListAlerts: %v", err)
+	}
+	if len(got) != 3 || got[0].ID != "t2" || got[1].ID != "t1" || got[2].ID != "t0" {
+		t.Fatalf("expected chronological DESC [t2 t1 t0], got %+v", got)
+	}
+}
+
+func TestBackupToAtomicPreservesExistingBackupOnError(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := openTestStores(t)
+	if err := st.Config.AppendAudit(ctx, "admin", "test", "cfg", "v1"); err != nil {
+		t.Fatalf("AppendAudit: %v", err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "backup.db")
+	if err := st.Config.BackupTo(ctx, dst); err != nil {
+		t.Fatalf("BackupTo: %v", err)
+	}
+	origBytes, err := os.ReadFile(dst)
+	if err != nil || len(origBytes) == 0 {
+		t.Fatalf("expected non-empty backup file: len=%d err=%v", len(origBytes), err)
+	}
+
+	// Failed backup (cancelled context) must NOT destroy the existing good backup.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := st.Config.BackupTo(cancelCtx, dst); err == nil {
+		t.Fatalf("expected cancelled BackupTo to fail")
+	}
+	afterBytes, err := os.ReadFile(dst)
+	if err != nil || len(afterBytes) != len(origBytes) {
+		t.Fatalf("existing backup was clobbered on failed BackupTo: before=%d after=%d err=%v", len(origBytes), len(afterBytes), err)
+	}
+}
+
+func TestBootstrapAdminDeleteUserSafeAndUnlinkDiscovered(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := openTestStores(t)
+	now := time.Now().UTC()
+
+	// Concurrent BootstrapAdminUser: exactly one succeeds, all others get ErrAlreadyBootstrapped.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	already := 0
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			err := st.Config.BootstrapAdminUser(ctx, model.User{
+				ID:           "admin-" + string(rune('a'+idx)),
+				Username:     "admin-" + string(rune('a'+idx)),
+				PasswordHash: "hash",
+				Role:         "admin",
+				CreatedAt:    now,
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				succeeded++
+			} else if errors.Is(err, ErrAlreadyBootstrapped) {
+				already++
+			} else {
+				t.Errorf("unexpected bootstrap err: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if succeeded != 1 || already != 5 {
+		t.Fatalf("expected 1 success and 5 ErrAlreadyBootstrapped, got %d/%d", succeeded, already)
+	}
+
+	users, err := st.Config.ListUsers(ctx)
+	if err != nil || len(users) != 1 {
+		t.Fatalf("ListUsers: len=%d err=%v", len(users), err)
+	}
+	firstAdminID := users[0].ID
+
+	// Deleting missing user returns ErrNotFound.
+	if err := st.Config.DeleteUserSafe(ctx, "does-not-exist"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Deleting the sole admin returns ErrLastAdmin.
+	if err := st.Config.DeleteUserSafe(ctx, firstAdminID); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("expected ErrLastAdmin, got %v", err)
+	}
+
+	// Add a readonly user and verify deleting it succeeds while sole admin remains protected.
+	if err := st.Config.CreateUser(ctx, model.User{
+		ID: "ro-1", Username: "viewer", PasswordHash: "hash", Role: "readonly", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateUser readonly: %v", err)
+	}
+	if err := st.Config.DeleteUserSafe(ctx, "ro-1"); err != nil {
+		t.Fatalf("DeleteUserSafe readonly: %v", err)
+	}
+
+	// Add a second admin and verify deleting the first admin now succeeds, then the second is protected.
+	if err := st.Config.CreateUser(ctx, model.User{
+		ID: "admin-2", Username: "admin2", PasswordHash: "hash", Role: "admin", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateUser admin-2: %v", err)
+	}
+	if err := st.Config.DeleteUserSafe(ctx, firstAdminID); err != nil {
+		t.Fatalf("DeleteUserSafe first admin with backup admin present: %v", err)
+	}
+	if err := st.Config.DeleteUserSafe(ctx, "admin-2"); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("expected ErrLastAdmin on remaining admin-2, got %v", err)
+	}
+
+	// UnlinkDiscoveredDevice clears device_id only for rows linked to that device.
+	for _, d := range []model.DiscoveredDevice{
+		{MAC: "aa:bb:cc:dd:ee:01", DeviceID: "dev-1", FirstSeen: now, LastSeen: now},
+		{MAC: "aa:bb:cc:dd:ee:02", DeviceID: "dev-2", FirstSeen: now, LastSeen: now},
+	} {
+		if err := st.Telemetry.UpsertDiscovered(ctx, d); err != nil {
+			t.Fatalf("UpsertDiscovered: %v", err)
+		}
+	}
+	if err := st.Telemetry.UnlinkDiscoveredDevice(ctx, "dev-1"); err != nil {
+		t.Fatalf("UnlinkDiscoveredDevice: %v", err)
+	}
+	d1, err := st.Telemetry.GetDiscovered(ctx, "aa:bb:cc:dd:ee:01")
+	if err != nil || d1.DeviceID != "" {
+		t.Fatalf("expected dev-1 unlinked, got %+v err=%v", d1, err)
+	}
+	d2, err := st.Telemetry.GetDiscovered(ctx, "aa:bb:cc:dd:ee:02")
+	if err != nil || d2.DeviceID != "dev-2" {
+		t.Fatalf("expected dev-2 untouched, got %+v err=%v", d2, err)
 	}
 }

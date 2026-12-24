@@ -56,7 +56,7 @@ type QueryActionFilter = 'all' | 'blocked' | 'allowed' | 'local' | 'cached'
 
 const VALID_TABS: readonly DNSTab[] = ['overview', 'queries', 'blocklists', 'records', 'settings']
 const ACTION_FILTERS: readonly QueryActionFilter[] = ['all', 'blocked', 'allowed', 'local', 'cached']
-const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX', 'PTR'] as const
+const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'] as const
 const TEST_QTYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'HTTPS', 'MX', 'PTR', 'SRV', 'NS'] as const
 
 function isValidTab(value?: string): value is DNSTab {

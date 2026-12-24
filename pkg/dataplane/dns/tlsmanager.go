@@ -37,7 +37,8 @@ type TLSManager struct {
 	dataDir string
 	logger  *slog.Logger
 
-	mu                   sync.RWMutex
+	applyMu sync.Mutex
+	mu      sync.RWMutex
 	cfg                  model.TLSConfig
 	initialized          bool
 	cert                 atomic.Pointer[tls.Certificate]
@@ -137,6 +138,9 @@ func (m *TLSManager) SetACMEHTTPClient(c *http.Client) {
 
 // ApplyConfig reconfigures the certificate source atomically.
 func (m *TLSManager) ApplyConfig(cfg model.TLSConfig) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
 	cfg.Mode = strings.TrimSpace(cfg.Mode)
 	if cfg.Mode == "" {
 		cfg.Mode = "self-signed"
@@ -174,6 +178,11 @@ func (m *TLSManager) ApplyConfig(cfg model.TLSConfig) error {
 func (m *TLSManager) commitMode(cfg model.TLSConfig) (context.Context, context.CancelFunc) {
 	modeCtx, modeCancel := context.WithCancel(context.Background())
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		modeCancel()
+		return modeCtx, modeCancel
+	}
 	prevCancel := m.modeCancel
 	m.modeCancel = modeCancel
 	m.cfg = cfg
@@ -336,45 +345,40 @@ func (m *TLSManager) applyACMEDNS01(
 	}
 
 	modeCtx, _ := m.commitMode(cfg)
-	m.cert.Store(nil)
-	m.mu.Lock()
-	m.dns01Mgr = mgr
-	m.source = "acme-dns01"
-	m.mu.Unlock()
+	if modeCtx.Err() != nil {
+		return nil
+	}
 
-	// 1. Load existing valid certificate from disk immediately if available.
+	// 1. Load existing valid certificate from disk immediately if available; otherwise serve
+	// a self-signed fallback cert immediately until asynchronous ACME issuance completes.
 	var activeLeaf *x509.Certificate
 	if cachedCert, leaf, err := mgr.LoadCachedCert(); err == nil {
 		m.cert.Store(cachedCert)
 		activeLeaf = leaf
 		m.mu.Lock()
+		m.dns01Mgr = mgr
+		m.source = "acme-dns01"
 		m.loadedAt = time.Now().UTC()
+		m.lastErr = ""
+		m.mu.Unlock()
+	} else {
+		fallbackCert, fbErr := m.loadOrCreateSelfSigned(cfg.ServerName)
+		m.mu.Lock()
+		m.dns01Mgr = mgr
+		if fbErr == nil && fallbackCert != nil {
+			m.cert.Store(fallbackCert)
+			m.source = "self-signed"
+			m.loadedAt = time.Now().UTC()
+		} else {
+			m.cert.Store(nil)
+			m.source = "acme-dns01"
+		}
 		m.lastErr = ""
 		m.mu.Unlock()
 	}
 
-	// 2. Issue or renew immediately if no valid cert exists or < renewBefore remains.
-	if activeLeaf == nil || mgr.NeedsRenewal(activeLeaf) {
-		issueCtx, cancel := context.WithTimeout(modeCtx, 2*time.Minute)
-		issuedCert, leaf, err := mgr.ObtainCertificate(issueCtx)
-		cancel()
-		if err != nil {
-			m.logger.Warn("acme dns-01 certificate issuance failed", "domains", cfg.ACMEDomains, "err", err)
-			m.mu.Lock()
-			m.lastErr = err.Error()
-			m.mu.Unlock()
-		} else {
-			m.cert.Store(issuedCert)
-			activeLeaf = leaf
-			m.mu.Lock()
-			m.loadedAt = time.Now().UTC()
-			m.lastErr = ""
-			m.mu.Unlock()
-			m.logger.Info("issued ACME DNS-01 certificate", "subject", leaf.Subject.CommonName, "not_after", leaf.NotAfter)
-		}
-	}
-
-	// 3. Start background renewal loop.
+	// 2. Run initial issuance (if needed) and periodic renewal asynchronously so ApplyConfig
+	// never blocks startup or the event bus loop.
 	m.startDNS01RenewalLoop(modeCtx, mgr, activeLeaf, renewInterval)
 	return nil
 }
@@ -385,7 +389,7 @@ func (m *TLSManager) startDNS01RenewalLoop(modeCtx context.Context, mgr *ACMEDNS
 	}
 
 	m.mu.Lock()
-	if m.stopped {
+	if m.stopped || modeCtx.Err() != nil {
 		m.mu.Unlock()
 		return
 	}
@@ -394,10 +398,48 @@ func (m *TLSManager) startDNS01RenewalLoop(modeCtx context.Context, mgr *ACMEDNS
 
 	go func() {
 		defer m.wg.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 
 		leaf := initialLeaf
+		obtainOnce := func() {
+			issueCtx, cancel := context.WithTimeout(modeCtx, 2*time.Minute)
+			newCert, newLeaf, err := mgr.ObtainCertificate(issueCtx)
+			cancel()
+			if err != nil {
+				if modeCtx.Err() != nil {
+					return
+				}
+				m.logger.Warn("acme dns-01 certificate issuance/renewal failed", "err", err)
+				m.mu.Lock()
+				if m.dns01Mgr == mgr && modeCtx.Err() == nil && !m.stopped {
+					m.lastErr = err.Error()
+				}
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Lock()
+			if m.dns01Mgr == mgr && modeCtx.Err() == nil && !m.stopped {
+				m.cert.Store(newCert)
+				m.source = "acme-dns01"
+				m.loadedAt = time.Now().UTC()
+				m.lastErr = ""
+				leaf = newLeaf
+			}
+			m.mu.Unlock()
+			m.logger.Info("issued/renewed ACME DNS-01 certificate", "subject", newLeaf.Subject.CommonName, "not_after", newLeaf.NotAfter)
+		}
+
+		// Perform initial issuance or urgent renewal immediately in the background.
+		if leaf == nil || mgr.NeedsRenewal(leaf) {
+			obtainOnce()
+		}
+
+		retryInterval := interval
+		if leaf == nil && retryInterval > 5*time.Minute {
+			retryInterval = 5 * time.Minute
+		}
+		ticker := time.NewTicker(retryInterval)
+		defer ticker.Stop()
+
 		for {
 			select {
 			case <-m.stopCh:
@@ -408,24 +450,12 @@ func (m *TLSManager) startDNS01RenewalLoop(modeCtx context.Context, mgr *ACMEDNS
 				if leaf != nil && !mgr.NeedsRenewal(leaf) {
 					continue
 				}
-				issueCtx, cancel := context.WithTimeout(modeCtx, 2*time.Minute)
-				newCert, newLeaf, err := mgr.ObtainCertificate(issueCtx)
-				cancel()
-				if err != nil {
-					m.logger.Warn("acme dns-01 background renewal failed", "err", err)
-					m.mu.Lock()
-					m.lastErr = err.Error()
-					m.mu.Unlock()
-					continue
+				hadLeaf := leaf != nil
+				obtainOnce()
+				if !hadLeaf && leaf != nil && retryInterval != interval {
+					retryInterval = interval
+					ticker.Reset(interval)
 				}
-				m.cert.Store(newCert)
-				leaf = newLeaf
-				m.mu.Lock()
-				m.source = "acme-dns01"
-				m.loadedAt = time.Now().UTC()
-				m.lastErr = ""
-				m.mu.Unlock()
-				m.logger.Info("renewed ACME DNS-01 certificate", "subject", newLeaf.Subject.CommonName, "not_after", newLeaf.NotAfter)
 			}
 		}
 	}()
@@ -507,11 +537,13 @@ func (m *TLSManager) loadFromFiles(certFile, keyFile string) error {
 	if err != nil {
 		return err
 	}
-	m.cert.Store(&c)
 	m.mu.Lock()
-	m.source = "file"
-	m.loadedAt = time.Now().UTC()
-	m.lastErr = ""
+	if m.cfg.Mode == "file" && !m.stopped {
+		m.cert.Store(&c)
+		m.source = "file"
+		m.loadedAt = time.Now().UTC()
+		m.lastErr = ""
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -568,10 +600,15 @@ func (m *TLSManager) startFileWatcher(modeCtx context.Context, certFile, keyFile
 					continue
 				}
 				time.Sleep(50 * time.Millisecond)
+				if modeCtx.Err() != nil {
+					return
+				}
 				if err := m.loadFromFiles(certFile, keyFile); err != nil {
 					m.logger.Warn("failed to hot-reload TLS certificate from disk", "cert", certFile, "err", err)
 					m.mu.Lock()
-					m.lastErr = err.Error()
+					if modeCtx.Err() == nil && !m.stopped {
+						m.lastErr = err.Error()
+					}
 					m.mu.Unlock()
 					continue
 				}

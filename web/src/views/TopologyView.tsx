@@ -85,7 +85,7 @@ function extractClientDeviceId(node: GraphNode): string | null {
   if (typeof metaDevId === 'string' && metaDevId.trim()) {
     return metaDevId.trim()
   }
-  if (node.kind === 'client') {
+  if (node.kind === 'client' || node.kind === 'device') {
     return node.id
   }
   return null

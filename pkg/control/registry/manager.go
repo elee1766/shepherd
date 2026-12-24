@@ -88,6 +88,7 @@ func (m *Manager) Apply(ctx context.Context, candidate *model.DesiredState, acto
 	m.state = next
 	m.revisionID = rev.ID
 
+	m.unlinkRemovedDevices(ctx, prev, next)
 	m.emitStateEvents(prev, next, rev.ID, false)
 	return rev, diff, true, nil
 }
@@ -116,6 +117,7 @@ func (m *Manager) Rollback(ctx context.Context, targetRevID int64, actor string)
 	m.state = next
 	m.revisionID = rev.ID
 
+	m.unlinkRemovedDevices(ctx, prev, next)
 	m.emitStateEvents(prev, next, rev.ID, true)
 	return rev, diff, nil
 }
@@ -144,8 +146,24 @@ func (m *Manager) Mutate(ctx context.Context, actor, summary string, fn func(st 
 	m.state = next
 	m.revisionID = rev.ID
 
+	m.unlinkRemovedDevices(ctx, prev, next)
 	m.emitStateEvents(prev, next, rev.ID, false)
 	return rev, nil
+}
+
+func (m *Manager) unlinkRemovedDevices(ctx context.Context, prev, next *model.DesiredState) {
+	if m.stores == nil || m.stores.Telemetry == nil || prev == nil || next == nil {
+		return
+	}
+	nextIDs := make(map[string]struct{}, len(next.Devices))
+	for _, d := range next.Devices {
+		nextIDs[d.ID] = struct{}{}
+	}
+	for _, d := range prev.Devices {
+		if _, ok := nextIDs[d.ID]; !ok {
+			_ = m.stores.Telemetry.UnlinkDiscoveredDevice(ctx, d.ID)
+		}
+	}
 }
 
 // UpsertDevice creates or updates a known device by ID.

@@ -290,3 +290,190 @@ func TestEphemeralDNSPauseTTLAndHandoff(t *testing.T) {
 		t.Fatal("pause should have expired after TTL")
 	}
 }
+
+func TestDiffCustomRecordsAndBlocklistsByIDAndFallback(t *testing.T) {
+	base := validJellyLikeState()
+	base.DNS.CustomRecords = []model.DNSRecord{
+		{ID: "rec-1", Domain: "app.a", Type: "A", Value: "192.168.0.10", TTL: 60, Enabled: true},
+		{ID: "rec-2", Domain: "app.a", Type: "A", Value: "192.168.0.11", TTL: 60, Enabled: true},
+	}
+	base.DNS.Blocklists = []model.Blocklist{
+		{ID: "bl-1", Name: "SharedName", URL: "https://example.com/list1.txt", Enabled: true},
+		{ID: "bl-2", Name: "SharedName", URL: "https://example.com/list2.txt", Enabled: true},
+	}
+
+	// Editing one of two records sharing (Domain, Type) must produce a diff.
+	editedRec := base.Clone()
+	editedRec.DNS.CustomRecords[1].Value = "192.168.0.12"
+	diff := registry.Diff(base, editedRec)
+	if !diff.Changed {
+		t.Fatalf("expected diff when editing second record sharing domain/type")
+	}
+
+	// Deleting one of two records sharing (Domain, Type) must produce a diff.
+	deletedRec := base.Clone()
+	deletedRec.DNS.CustomRecords = deletedRec.DNS.CustomRecords[:1]
+	diff = registry.Diff(base, deletedRec)
+	if !diff.Changed {
+		t.Fatalf("expected diff when deleting second record sharing domain/type")
+	}
+
+	// Editing and deleting one of two blocklists sharing Name must produce a diff.
+	editedBL := base.Clone()
+	editedBL.DNS.Blocklists[1].Enabled = false
+	if d := registry.Diff(base, editedBL); !d.Changed {
+		t.Fatalf("expected diff when editing second blocklist sharing Name")
+	}
+	deletedBL := base.Clone()
+	deletedBL.DNS.Blocklists = deletedBL.DNS.Blocklists[:1]
+	if d := registry.Diff(base, deletedBL); !d.Changed {
+		t.Fatalf("expected diff when deleting second blocklist sharing Name")
+	}
+
+	// Composite fallback when IDs are omitted must also detect edits/removals.
+	noIDBase := base.Clone()
+	noIDBase.DNS.CustomRecords[0].ID, noIDBase.DNS.CustomRecords[1].ID = "", ""
+	noIDBase.DNS.Blocklists[0].ID, noIDBase.DNS.Blocklists[1].ID = "", ""
+	noIDDrop := noIDBase.Clone()
+	noIDDrop.DNS.CustomRecords = noIDDrop.DNS.CustomRecords[:1]
+	noIDDrop.DNS.Blocklists = noIDDrop.DNS.Blocklists[:1]
+	if d := registry.Diff(noIDBase, noIDDrop); !d.Changed || len(d.Changes) != 2 {
+		t.Fatalf("expected composite fallback diff with 2 removals, got %+v", d)
+	}
+}
+
+func TestValidationDNSIDsDoHPathAndAlertsBounds(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*model.DesiredState)
+		wantErr bool
+	}{
+		{
+			name: "valid custom DoH path and boundary alerts",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.DoHPath = "/custom/dns-query"
+				s.DNS.CustomRecords = []model.DNSRecord{
+					{ID: "r1", Domain: "app.a", Type: "A", Value: "192.168.0.10", Enabled: true},
+					{ID: "r2", Domain: "app.a", Type: "A", Value: "192.168.0.11", Enabled: true},
+				}
+				s.DNS.Blocklists = []model.Blocklist{
+					{ID: "b1", Name: "List", URL: "https://example.com/1", Enabled: true},
+					{ID: "b2", Name: "List", URL: "https://example.com/2", Enabled: true},
+				}
+				s.Alerts.CooldownSec = 0
+				s.Alerts.WANLatencyWarnMs = 0
+				s.Alerts.DHCPPoolWarnPct = 100
+				s.Alerts.DBQuotaWarnMB = 0
+			},
+			wantErr: false,
+		},
+		{
+			name: "empty custom record ID rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.CustomRecords = []model.DNSRecord{{Domain: "app.a", Type: "A", Value: "192.168.0.10"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "duplicate custom record ID rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.CustomRecords = []model.DNSRecord{
+					{ID: "dup", Domain: "a.a", Type: "A", Value: "192.168.0.10"},
+					{ID: "dup", Domain: "b.a", Type: "A", Value: "192.168.0.11"},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty blocklist ID rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{Name: "ads", URL: "https://example.com/ads"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "duplicate blocklist ID rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{
+					{ID: "bl", Name: "one", URL: "https://example.com/1"},
+					{ID: "bl", Name: "two", URL: "https://example.com/2"},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name:    "DoH path without leading slash rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "dns-query" },
+			wantErr: true,
+		},
+		{
+			name:    "DoH path root slash rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "/" },
+			wantErr: true,
+		},
+		{
+			name:    "DoH path with whitespace rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "/dns query" },
+			wantErr: true,
+		},
+		{
+			name:    "DoH path with ServeMux wildcard rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "/dns/{id}" },
+			wantErr: true,
+		},
+		{
+			name:    "DoH path colliding with /api/ rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "/api/dns-query" },
+			wantErr: true,
+		},
+		{
+			name:    "DoH path colliding with /metrics rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "/metrics" },
+			wantErr: true,
+		},
+		{
+			name:    "DoH path colliding with /.well-known/ rejected",
+			mutate:  func(s *model.DesiredState) { s.DNS.DoHPath = "/.well-known/dns" },
+			wantErr: true,
+		},
+		{
+			name:    "negative alerts cooldown rejected",
+			mutate:  func(s *model.DesiredState) { s.Alerts.CooldownSec = -1 },
+			wantErr: true,
+		},
+		{
+			name:    "negative alerts WAN latency threshold rejected",
+			mutate:  func(s *model.DesiredState) { s.Alerts.WANLatencyWarnMs = -10 },
+			wantErr: true,
+		},
+		{
+			name:    "alerts DHCP pool warn pct > 100 rejected",
+			mutate:  func(s *model.DesiredState) { s.Alerts.DHCPPoolWarnPct = 101 },
+			wantErr: true,
+		},
+		{
+			name:    "alerts DHCP pool warn pct < 0 rejected",
+			mutate:  func(s *model.DesiredState) { s.Alerts.DHCPPoolWarnPct = -1 },
+			wantErr: true,
+		},
+		{
+			name:    "negative alerts DB quota rejected",
+			mutate:  func(s *model.DesiredState) { s.Alerts.DBQuotaWarnMB = -5 },
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := validJellyLikeState()
+			tc.mutate(st)
+			errs := registry.NormalizeAndValidate(st)
+			if tc.wantErr && len(errs) == 0 {
+				t.Fatalf("expected validation error, got nil")
+			}
+			if !tc.wantErr && len(errs) > 0 {
+				t.Fatalf("unexpected validation errors: %v", errs)
+			}
+		})
+	}
+}

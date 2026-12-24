@@ -42,6 +42,56 @@ func ListenUDPWithReusePort(ctx context.Context, addr string) (net.PacketConn, e
 	return lc.ListenPacket(ctx, "udp", addr)
 }
 
+// ListenUDPOnInterfaceWithReusePort binds a UDP PacketConn with SO_REUSEADDR, SO_REUSEPORT,
+// SO_BROADCAST (for IPv4), optional IPV6_V6ONLY, and optional SO_BINDTODEVICE.
+func ListenUDPOnInterfaceWithReusePort(ctx context.Context, network, iface, addr string, v6Only bool) (net.PacketConn, error) {
+	if network == "" {
+		network = "udp"
+	}
+	lc := net.ListenConfig{
+		Control: func(netw, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				if v6Only {
+					if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1); e != nil {
+						if errno, ok := e.(unix.Errno); !ok || errno != unix.ENOPROTOOPT {
+							sockErr = fmt.Errorf("setsockopt IPV6_V6ONLY: %w", e)
+							return
+						}
+					}
+				}
+				if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); e != nil {
+					sockErr = fmt.Errorf("setsockopt SO_REUSEADDR: %w", e)
+					return
+				}
+				if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); e != nil {
+					sockErr = fmt.Errorf("setsockopt SO_REUSEPORT: %w", e)
+					return
+				}
+				if netw == "udp4" || (!v6Only && netw != "udp6") {
+					if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1); e != nil {
+						if netw == "udp4" {
+							sockErr = fmt.Errorf("setsockopt SO_BROADCAST: %w", e)
+							return
+						}
+					}
+				}
+				if iface != "" {
+					if e := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); e != nil {
+						sockErr = fmt.Errorf("setsockopt SO_BINDTODEVICE %s: %w", iface, e)
+						return
+					}
+				}
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	return lc.ListenPacket(ctx, network, addr)
+}
+
 type filer interface {
 	File() (*os.File, error)
 }

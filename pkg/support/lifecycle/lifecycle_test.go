@@ -716,3 +716,83 @@ func TestUnixSocketFDPassing(t *testing.T) {
 		t.Fatalf("inherited Accept failed: %v", err)
 	}
 }
+
+func TestUpgradeManagerCloseUnregistersPidFileAndListenUDPOnInterface(t *testing.T) {
+	ctx := context.Background()
+	pidFile := filepath.Join(t.TempDir(), "shepherd.pid")
+
+	mgr, err := NewUpgradeManager(Options{
+		Version: "test",
+		PidFile: pidFile,
+	})
+	if err != nil {
+		t.Fatalf("NewUpgradeManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tcpLn, err := mgr.ListenTCP(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	udpPC, err := mgr.ListenUDPOnInterface(ctx, "udp4", "lo", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatalf("ListenUDPOnInterface: %v", err)
+	}
+
+	if got := len(mgr.Status().Listeners); got != 2 {
+		t.Fatalf("expected 2 registered listeners, got %d: %v", got, mgr.Status().Listeners)
+	}
+
+	// Closing wrapped sockets must automatically unregister them from mgr.listeners.
+	_ = tcpLn.Close()
+	if got := len(mgr.Status().Listeners); got != 1 {
+		t.Fatalf("expected 1 listener after tcp Close, got %d: %v", got, mgr.Status().Listeners)
+	}
+	_ = udpPC.Close()
+	if got := len(mgr.Status().Listeners); got != 0 {
+		t.Fatalf("expected 0 listeners after udp Close, got %d: %v", got, mgr.Status().Listeners)
+	}
+
+	// MarkReady must atomically write current PID to Options.PidFile.
+	if err := mgr.MarkReady(); err != nil {
+		t.Fatalf("MarkReady: %v", err)
+	}
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pidfile: %v", err)
+	}
+	if strings.TrimSpace(string(rawPID)) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("pidfile = %q, want %d", strings.TrimSpace(string(rawPID)), os.Getpid())
+	}
+
+	// Verify claimInherited matches (network, iface, addr) strictly and never crosses interfaces.
+	r1, w1, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w1.Close()
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+
+	mgr.mu.Lock()
+	mgr.inheritedFDs = []*inheritedEntry{
+		{meta: InheritedFDMeta{FD: 5, Network: "udp4", Interface: "eth3", RequestedAddr: "0.0.0.0:67", LocalAddr: "0.0.0.0:67"}, file: r1},
+		{meta: InheritedFDMeta{FD: 6, Network: "udp4", Interface: "br-pan", RequestedAddr: "0.0.0.0:67", LocalAddr: "0.0.0.0:67"}, file: r2},
+	}
+	mgr.mu.Unlock()
+
+	fPan, metaPan := mgr.claimInherited("udp4", "br-pan", "0.0.0.0:67")
+	if fPan == nil || metaPan.Interface != "br-pan" || metaPan.FD != 6 {
+		t.Fatalf("expected br-pan FD 6, got file=%v meta=%+v", fPan, metaPan)
+	}
+	_ = fPan.Close()
+
+	fEth, metaEth := mgr.claimInherited("udp4", "eth3", "0.0.0.0:67")
+	if fEth == nil || metaEth.Interface != "eth3" || metaEth.FD != 5 {
+		t.Fatalf("expected eth3 FD 5, got file=%v meta=%+v", fEth, metaEth)
+	}
+	_ = fEth.Close()
+}

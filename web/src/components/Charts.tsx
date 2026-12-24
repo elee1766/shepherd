@@ -19,6 +19,19 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
+function alignedDataEqual(a: uPlot.AlignedData, b: uPlot.AlignedData): boolean {
+  if (a.length !== b.length) return false
+  for (let s = 0; s < a.length; s++) {
+    const colA = a[s]
+    const colB = b[s]
+    if (colA.length !== colB.length) return false
+    for (let i = 0; i < colA.length; i++) {
+      if (colA[i] !== colB[i]) return false
+    }
+  }
+  return true
+}
+
 /**
  * High-performance Canvas 2D time-series chart powered by uPlot.
  * Features UniFi-style hairline grid, gradient fills, hover crosshair tooltip, and drag-to-zoom.
@@ -38,7 +51,12 @@ export function TimeSeriesChart({
   const { ref: sizeRef, width } = useElementSize<HTMLDivElement>()
   const hostRef = useRef<HTMLDivElement | null>(null)
   const plotRef = useRef<uPlot | null>(null)
+  const formatValueRef = useRef(formatValue)
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+
+  useEffect(() => {
+    formatValueRef.current = formatValue
+  }, [formatValue])
 
   // Merge all series timestamps onto a single aligned uPlot column array (seconds epoch).
   const aligned = useMemo(() => {
@@ -61,9 +79,19 @@ export function TimeSeriesChart({
     return { xs, ys }
   }, [series])
 
+  const hasData = aligned !== null
+  const seriesKey = series.map((s) => `${s.name}\u0000${s.color}`).join('\u0001')
+
+  const latestRef = useRef({ aligned, series, width, height })
+  useEffect(() => {
+    latestRef.current = { aligned, series, width, height }
+  }, [aligned, series, width, height])
+
+  // Create uPlot instance only when data availability, series schema, or theme changes
   useEffect(() => {
     const host = hostRef.current
-    if (!host || !aligned || width < 40) return
+    const initial = latestRef.current
+    if (!hasData || !host || !initial.aligned) return
 
     plotRef.current?.destroy()
     host.innerHTML = ''
@@ -74,7 +102,7 @@ export function TimeSeriesChart({
 
     const uSeries: uPlot.Series[] = [
       {},
-      ...series.map((s) => ({
+      ...initial.series.map((s) => ({
         label: s.name,
         stroke: s.color,
         width: 1.75,
@@ -91,9 +119,10 @@ export function TimeSeriesChart({
       })),
     ]
 
+    const initWidth = Math.max(200, Math.floor(initial.width || host.clientWidth || 300))
     const opts: uPlot.Options = {
-      width: Math.max(200, Math.floor(width)),
-      height,
+      width: initWidth,
+      height: initial.height,
       padding: [10, 10, 0, 0],
       cursor: {
         drag: { x: true, y: false },
@@ -124,7 +153,7 @@ export function TimeSeriesChart({
           ticks: { show: false },
           font: '11px Inter, system-ui, sans-serif',
           size: 56,
-          values: (_u, splits) => splits.map((v) => (v == null ? '' : formatValue(v))),
+          values: (_u, splits) => splits.map((v) => (v == null ? '' : formatValueRef.current(v))),
         },
       ],
       series: uSeries,
@@ -138,7 +167,7 @@ export function TimeSeriesChart({
       },
     }
 
-    const data: uPlot.AlignedData = [aligned.xs, ...aligned.ys]
+    const data: uPlot.AlignedData = [initial.aligned.xs, ...initial.aligned.ys]
     const plot = new uPlot(opts, data, host)
     plotRef.current = plot
 
@@ -146,7 +175,41 @@ export function TimeSeriesChart({
       plot.destroy()
       plotRef.current = null
     }
-  }, [aligned, series, width, height, theme, formatValue])
+  }, [hasData, seriesKey, theme])
+
+  // Update uPlot data in place without recreating the chart (preserving drag-to-zoom)
+  useEffect(() => {
+    const plot = plotRef.current
+    if (!plot || !aligned) return
+    const nextData: uPlot.AlignedData = [aligned.xs, ...aligned.ys]
+    if (alignedDataEqual(plot.data, nextData)) return
+
+    const prevX = plot.data[0]
+    const prevMin = prevX.length > 0 ? prevX[0] : undefined
+    const prevMax = prevX.length > 0 ? prevX[prevX.length - 1] : undefined
+    const curMin = plot.scales.x.min
+    const curMax = plot.scales.x.max
+    const isZoomed =
+      prevMin != null &&
+      prevMax != null &&
+      curMin != null &&
+      curMax != null &&
+      (curMin > prevMin + 1 || curMax < prevMax - 1) &&
+      curMax >= aligned.xs[0] &&
+      curMin <= aligned.xs[aligned.xs.length - 1]
+
+    plot.setData(nextData, !isZoomed)
+  }, [aligned])
+
+  // Resize existing uPlot instance in place
+  useEffect(() => {
+    const plot = plotRef.current
+    if (!plot || width < 40) return
+    const nextW = Math.max(200, Math.floor(width))
+    if (plot.width !== nextW || plot.height !== height) {
+      plot.setSize({ width: nextW, height })
+    }
+  }, [hasData, width, height])
 
   const activeIdx =
     hoverIdx !== null && aligned && hoverIdx < aligned.xs.length
@@ -204,38 +267,70 @@ export function TimeSeriesChart({
 export function ISPUptimeBar({
   samples,
   segments = 48,
+  windowMs,
+  windowEndMs,
 }: {
-  samples: { x: number; latencyMs: number; up?: boolean }[]
+  samples: { x: number; latencyMs?: number; up?: boolean }[]
   segments?: number
+  windowMs?: number
+  windowEndMs?: number
 }) {
   const buckets = useMemo(() => {
-    if (samples.length === 0) {
-      return Array.from({ length: segments }, () => ({ state: 'idle' as const, label: 'No sample' }))
-    }
     const sorted = [...samples].sort((a, b) => a.x - b.x)
-    const minX = sorted[0].x
-    const maxX = sorted[sorted.length - 1].x
+    const hasWindow = typeof windowMs === 'number' && windowMs > 0
+    if (sorted.length === 0 && !hasWindow) {
+      return Array.from({ length: segments }, () => ({
+        state: 'idle' as const,
+        label: 'No sample / Offline',
+      }))
+    }
+    const maxX = hasWindow
+      ? (windowEndMs ?? (sorted.length > 0 ? sorted[sorted.length - 1].x : 0))
+      : sorted[sorted.length - 1].x
+    const hasTimestamps = !hasWindow || windowEndMs !== undefined || sorted.length > 0
+    if (!hasTimestamps) {
+      return Array.from({ length: segments }, () => ({
+        state: 'idle' as const,
+        label: 'No sample / Offline',
+      }))
+    }
+    const minX = hasWindow ? maxX - windowMs : sorted[0].x
     const span = Math.max(1, maxX - minX)
+
     return Array.from({ length: segments }, (_, i) => {
       const start = minX + (span * i) / segments
       const end = minX + (span * (i + 1)) / segments
       const inBucket = sorted.filter((p) => p.x >= start && (i === segments - 1 ? p.x <= end : p.x < end))
+      const ts = new Date(start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       if (inBucket.length === 0) {
         return {
-          state: 'ok' as const,
-          label: `${new Date(start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · Online`,
+          state: 'idle' as const,
+          label: `${ts} · No sample / Offline`,
         }
       }
-      const avgLat = inBucket.reduce((acc, p) => acc + p.latencyMs, 0) / inBucket.length
-      const hasDown = inBucket.some((p) => p.up === false || p.latencyMs < 0)
-      const state = hasDown ? ('down' as const) : avgLat >= 100 ? ('warn' as const) : ('ok' as const)
-      const ts = new Date(start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const hasDown = inBucket.some(
+        (p) => p.up === false || (typeof p.latencyMs === 'number' && p.latencyMs < 0),
+      )
+      const latPoints = inBucket.filter((p) => typeof p.latencyMs === 'number' && p.latencyMs >= 0)
+      const avgLat =
+        latPoints.length > 0
+          ? latPoints.reduce((acc, p) => acc + (p.latencyMs ?? 0), 0) / latPoints.length
+          : null
+      const state = hasDown
+        ? ('down' as const)
+        : avgLat !== null && avgLat >= 100
+          ? ('warn' as const)
+          : ('ok' as const)
       return {
         state,
-        label: hasDown ? `${ts} · Outage` : `${ts} · ${avgLat.toFixed(1)} ms`,
+        label: hasDown
+          ? `${ts} · Outage`
+          : avgLat !== null
+            ? `${ts} · ${avgLat.toFixed(1)} ms`
+            : `${ts} · Online`,
       }
     })
-  }, [samples, segments])
+  }, [samples, segments, windowMs, windowEndMs])
 
   return (
     <div className="flex h-3.5 w-full items-stretch gap-[2px]" role="img" aria-label="WAN uptime timeline">

@@ -47,6 +47,9 @@ func decodeTimestamps(src []byte, count int) ([]int64, error) {
 	if count == 0 {
 		return nil, nil
 	}
+	if count < 0 || count > len(src) {
+		return nil, errors.New("tsdb: corrupt timestamp count")
+	}
 	out := make([]int64, count)
 	off := 0
 
@@ -205,11 +208,17 @@ func decodeValues(src []byte, count int) ([]float64, error) {
 	if count == 0 {
 		return nil, nil
 	}
+	if count < 0 {
+		return nil, errors.New("tsdb: invalid negative value count")
+	}
 	if len(src) < 1 {
 		return nil, errors.New("tsdb: empty value payload")
 	}
 	mode := src[0]
 	body := src[1:]
+	if (mode == valEncDecimalDelta || mode == valEncDecimalDoD) && count > len(body)-1 {
+		return nil, errors.New("tsdb: corrupt decimal value count")
+	}
 	out := make([]float64, count)
 
 	switch mode {

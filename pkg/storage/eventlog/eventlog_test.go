@@ -290,3 +290,133 @@ func TestWALCrashRecoveryPruneAndMaxBytesCap(t *testing.T) {
 		t.Fatalf("EnforceMaxBytes failed: before=%d after=%d evicted=%d", before, eng2.DiskUsageBytes(), evicted)
 	}
 }
+
+func TestWALTornTailTruncatesAndSurvivesSecondCrash(t *testing.T) {
+	dir := t.TempDir()
+	eng1, err := Open(dir, Options{FlushRows: 1000})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	if err := eng1.AppendDNS([]model.DNSQueryEntry{
+		{ID: 1, Timestamp: t0, ClientIP: "10.0.0.1", Domain: "before-crash.test", QType: "A", Protocol: "udp", Action: "allowed", RCode: "NOERROR"},
+	}); err != nil {
+		t.Fatalf("AppendDNS 1: %v", err)
+	}
+
+	// Simulate first crash with torn garbage bytes appended to head.wal (no Close).
+	walPath := filepath.Join(dir, StreamDNS, "head.wal")
+	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open wal: %v", err)
+	}
+	_, _ = f.Write([]byte{0x12, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02})
+	_ = f.Close()
+
+	// Reopen: torn tail must be truncated and fsynced before opening for append.
+	eng2, err := Open(dir, Options{FlushRows: 1000})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+
+	// Append a second entry after torn-tail recovery, then simulate a SECOND crash (no Close).
+	if err := eng2.AppendDNS([]model.DNSQueryEntry{
+		{ID: 2, Timestamp: t0.Add(5 * time.Second), ClientIP: "10.0.0.1", Domain: "after-recovery.test", QType: "A", Protocol: "udp", Action: "allowed", RCode: "NOERROR"},
+	}); err != nil {
+		t.Fatalf("AppendDNS 2: %v", err)
+	}
+
+	// Reopen a third time: BOTH entries must survive.
+	eng3, err := Open(dir, Options{FlushRows: 1000})
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	defer eng3.Close()
+
+	got, err := eng3.TailDNS(10, DNSFilter{})
+	if err != nil {
+		t.Fatalf("TailDNS after second crash: %v", err)
+	}
+	if len(got) != 2 || got[0].Domain != "after-recovery.test" || got[1].Domain != "before-crash.test" {
+		t.Fatalf("expected both pre-crash and post-recovery entries, got %+v", got)
+	}
+}
+
+func TestSeqSeededOnReopenAndPartialFlushDoesNotDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	eng1, err := Open(dir, Options{FlushRows: 1000})
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	if err := eng1.AppendDNS([]model.DNSQueryEntry{
+		{ID: 1, Timestamp: t0, ClientIP: "10.0.0.1", Domain: "first.test", QType: "A", Protocol: "udp", Action: "allowed", RCode: "NOERROR"},
+	}); err != nil {
+		t.Fatalf("AppendDNS 1: %v", err)
+	}
+	if err := eng1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Reopen and flush another entry with identical timestamp: seq must advance, not overwrite first parquet.
+	eng2, err := Open(dir, Options{FlushRows: 1000})
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	if err := eng2.AppendDNS([]model.DNSQueryEntry{
+		{ID: 2, Timestamp: t0, ClientIP: "10.0.0.1", Domain: "second.test", QType: "A", Protocol: "udp", Action: "allowed", RCode: "NOERROR"},
+	}); err != nil {
+		t.Fatalf("AppendDNS 2: %v", err)
+	}
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+
+	eng3, err := Open(dir, Options{FlushRows: 1000})
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	defer eng3.Close()
+
+	got, err := eng3.TailDNS(10, DNSFilter{})
+	if err != nil {
+		t.Fatalf("TailDNS: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 entries across 2 distinct parquet files, got %d: %+v", len(got), got)
+	}
+
+	// Verify partial flush failure on day 2 removes day 1 from pending so retry doesn't duplicate day 1.
+	dayA := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	dayB := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	// Place a regular file at dt=2026-12-26 so MkdirAll fails on day 2 while day 1 succeeds!
+	blockerPath := filepath.Join(dir, StreamAlerts, "dt=2026-12-26")
+	if err := os.WriteFile(blockerPath, []byte("blocker"), 0o644); err != nil {
+		t.Fatalf("create blocker file: %v", err)
+	}
+	if err := eng3.AppendAlerts([]model.AlertRecord{
+		{ID: "a-day1", Rule: "r", Severity: "info", Title: "d1", CreatedAt: dayA},
+		{ID: "a-day2", Rule: "r", Severity: "info", Title: "d2", CreatedAt: dayB},
+	}); err != nil {
+		t.Fatalf("AppendAlerts: %v", err)
+	}
+	if err := eng3.Flush(); err == nil {
+		t.Fatalf("expected Flush to fail on blocked day 2 partition")
+	}
+	// Unblock day 2 and retry Flush.
+	if err := os.Remove(blockerPath); err != nil {
+		t.Fatalf("remove blocker: %v", err)
+	}
+	if err := eng3.Flush(); err != nil {
+		t.Fatalf("retry Flush: %v", err)
+	}
+	alerts, err := eng3.TailAlerts(10)
+	if err != nil {
+		t.Fatalf("TailAlerts: %v", err)
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("expected exactly 2 alerts (no day-1 duplication), got %d: %+v", len(alerts), alerts)
+	}
+}

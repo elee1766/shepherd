@@ -949,8 +949,13 @@ func TestTopologyEngine_PortTrafficDeltaRates(t *testing.T) {
 
 	g := eng.CurrentGraph()
 	assertSingleEdge(t, g, "device:d1", func(e GraphEdge) {
+		// Switch port InOctets (+125kB/10s = ~100kbps) is client upload (TX);
+		// Switch port OutOctets (+250kB/10s = ~200kbps) is client download (RX).
 		if e.RxBps <= 0 || e.TxBps <= 0 {
 			t.Errorf("expected positive SNMP counter delta bps on wired client edge, got rx=%v tx=%v", e.RxBps, e.TxBps)
+		}
+		if e.RxBps <= e.TxBps {
+			t.Errorf("expected swapped client download RxBps (~200kbps from OutOctets) > upload TxBps (~100kbps from InOctets), got rx=%v tx=%v", e.RxBps, e.TxBps)
 		}
 	})
 }
@@ -1093,6 +1098,104 @@ func TestTopologyEngine_StartStopAndPassiveLLDPReactiveRebuild(t *testing.T) {
 			t.Errorf("expected LLDP uplink eth3 -> gi24, got %+v", e)
 		}
 	})
+}
+
+func TestTopologyResolver_OrphanedDiscoveredDeviceIDAndRootlessAPHierarchy(t *testing.T) {
+	const orphanMAC = "aa:bb:cc:dd:ee:77"
+
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{
+		{ID: "lan", Name: "LAN", Interface: "eth3", Enabled: true, IPv4CIDR: "192.168.0.0/24", IPv4Gateway: "192.168.0.1"},
+	}
+	// Rootless AP with a child mesh AP pointing to it via ParentNodeID (no switches, no LLDP).
+	st.Topology.InfraNodes = []model.InfraNode{
+		{ID: "ap-root", Name: "Main AP", Kind: "ap", ManagementIP: "192.168.0.10"},
+		{ID: "ap-mesh", Name: "Mesh AP", Kind: "ap", ManagementIP: "192.168.0.11", ParentNodeID: "ap-root"},
+	}
+
+	mgr, stores, evBus := openTopologyTestEnv(t, st)
+	ctx := context.Background()
+
+	// Seed a discovered device whose DeviceID points to a deleted device.
+	if err := stores.Telemetry.UpsertDiscovered(ctx, model.DiscoveredDevice{
+		MAC:              orphanMAC,
+		LastIPv4:         "192.168.0.177",
+		ObservedHostname: "orphan-box",
+		NetworkID:        "lan",
+		Interface:        "eth3",
+		FirstSeen:        time.Now().UTC(),
+		LastSeen:         time.Now().UTC(),
+		Online:           true,
+		DeviceID:         "deleted-dev-id",
+	}); err != nil {
+		t.Fatalf("seed orphaned discovered device: %v", err)
+	}
+
+	eng := NewEngine(mgr, stores, evBus, WithSNMPWalker(newFakeSNMPWalker()))
+	g := eng.Rebuild(ctx)
+	assertAcyclicTree(t, g)
+
+	// Orphaned discovered device must still render as unknown:<mac>.
+	if nd, ok := g.NodeByID("unknown:" + orphanMAC); !ok || nd.Name != "orphan-box" {
+		t.Fatalf("expected orphaned discovered device to render as unknown:%s, got ok=%v node=%+v", orphanMAC, ok, nd)
+	}
+
+	// Rootless AP must be promoted before Step 4c so ap-mesh attaches to infra:ap-root, not net:lan.
+	assertSingleEdge(t, g, "infra:ap-root", func(e GraphEdge) {
+		if e.Source != "net:lan" {
+			t.Errorf("expected ap-root on net:lan, got %+v", e)
+		}
+	})
+	assertSingleEdge(t, g, "infra:ap-mesh", func(e GraphEdge) {
+		if e.Source != "infra:ap-root" {
+			t.Errorf("expected ap-mesh attached to infra:ap-root, got %+v", e)
+		}
+	})
+}
+
+func TestTopologyEngine_DoubleStartGuardAndLLDPConfigReconcile(t *testing.T) {
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{
+		{ID: "lan", Name: "LAN", Interface: "nonexistent-lldp-a", Enabled: true, IPv4CIDR: "192.168.0.0/24", IPv4Gateway: "192.168.0.1"},
+	}
+	st.Topology.LLDPEnabled = true
+	st.Topology.PollIntervalSec = 300
+
+	mgr, stores, evBus := openTopologyTestEnv(t, st)
+	eng := NewEngine(mgr, stores, evBus, WithSNMPWalker(newFakeSNMPWalker()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Double Start must be a safe no-op.
+	eng.Start(ctx)
+	eng.Start(ctx)
+	defer eng.Stop()
+
+	if warns := eng.LLDPListener().Warnings(); len(warns) == 0 || !strings.Contains(warns[0], "nonexistent-lldp-a") {
+		t.Fatalf("expected initial LLDP warning for nonexistent-lldp-a, got %v", warns)
+	}
+
+	evCh, unsub := evBus.Subscribe(bus.EventTopologyUpdated)
+	defer unsub()
+
+	// Disable LLDP via config apply -> EventConfigApplied reconciles LLDP interfaces and clears warnings.
+	if _, err := mgr.Mutate(ctx, "test", "disable lldp", func(s *model.DesiredState) error {
+		s.Topology.LLDPEnabled = false
+		return nil
+	}); err != nil {
+		t.Fatalf("disable lldp: %v", err)
+	}
+
+	select {
+	case <-evCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventTopologyUpdated after LLDP config change")
+	}
+
+	if warns := eng.LLDPListener().Warnings(); len(warns) != 0 {
+		t.Fatalf("expected LLDP warnings cleared after disabling LLDP, got %v", warns)
+	}
 }
 
 // --- Graph Assertion Helpers ---

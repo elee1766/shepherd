@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -487,5 +488,120 @@ func TestLinuxARPConflictChecker(t *testing.T) {
 	checker := NewLinuxARPConflictChecker()
 	if checker("shepherd-nonexistent-if0", candIP, clientMAC) {
 		t.Fatalf("expected false for nonexistent interface")
+	}
+}
+
+func TestDHCPv4ProtocolHardeningNAKBroadcastServerIDDeclineAndSelectIP(t *testing.T) {
+	lanNet := model.Network{
+		ID:               "lan",
+		Name:             "LAN",
+		Interface:        "eth3",
+		Enabled:          true,
+		IPv4CIDR:         "192.168.0.0/24",
+		IPv4Gateway:      "192.168.0.1",
+		DHCPv4Enabled:    true,
+		LeaseDurationSec: 3600,
+		Authoritative:    true,
+		DHCPv4Pools: []model.IPv4Pool{
+			{Name: "lan-pool", Start: "192.168.0.10", End: "192.168.0.20", ClientClass: "any"},
+		},
+		IPv6Mode: "disabled",
+	}
+
+	ctx, reg, stores, _, srv := newDHCP4TestEnv(t, []model.Network{lanNet})
+
+	// 0. selectIP must safely skip IPv6 pool entries without panicking in ip4ToUint32.
+	badPoolNet := lanNet
+	badPoolNet.DHCPv4Pools = []model.IPv4Pool{
+		{Name: "bad-v6", Start: "2001:db8::1", End: "2001:db8::10", ClientClass: "any"},
+		{Name: "lan-pool", Start: "192.168.0.10", End: "192.168.0.20", ClientClass: "any"},
+	}
+	if ip, pool, _, ok := srv.selectIP(badPoolNet, netip.MustParsePrefix("192.168.0.0/24"), "02:11:22:33:44:88", nil, false, nil); !ok || pool != "lan-pool" || ip.String() != "192.168.0.10" {
+		t.Fatalf("selectIP with IPv6 pool entry failed: ok=%v pool=%q ip=%v", ok, pool, ip)
+	}
+
+	// 1. DHCPNAK with giaddr==0 MUST broadcast to 255.255.255.255:68 even when ciaddr != 0.
+	mac, _ := net.ParseMAC("02:11:22:33:44:99")
+	reqWithCiaddr, _ := dhcpv4.New(
+		dhcpv4.WithHwAddr(mac),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+		dhcpv4.WithClientIP(net.ParseIP("192.168.0.50")),
+	)
+	nakResp, _ := dhcpv4.NewReplyFromRequest(reqWithCiaddr, dhcpv4.WithMessageType(dhcpv4.MessageTypeNak))
+	rc := &recordingPacketConn{}
+	srv.writeReply(rc, "eth3", &net.UDPAddr{IP: net.ParseIP("192.168.0.50"), Port: 68}, reqWithCiaddr, nakResp)
+	if len(rc.writes) != 1 || rc.writes[0].String() != "255.255.255.255:68" {
+		t.Fatalf("expected DHCPNAK broadcast to 255.255.255.255:68, got %v", rc.writes)
+	}
+
+	// 2. REQUEST carrying another server's ServerIdentifier MUST be silently ignored (RFC 2131 §4.3.2).
+	otherSrvReq, _ := dhcpv4.New(
+		dhcpv4.WithHwAddr(mac),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+		dhcpv4.WithOption(dhcpv4.OptServerIdentifier(net.ParseIP("192.168.0.254"))),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.ParseIP("192.168.0.10"))),
+	)
+	if resp := srv.HandlePacket(ctx, "eth3", otherSrvReq); resp != nil {
+		t.Fatalf("expected nil reply for REQUEST with non-matching ServerIdentifier, got %+v", resp)
+	}
+
+	// 3. Acquire a real lease for mac -> 192.168.0.10 (also proves IPv6 pool entry didn't panic).
+	disc, _ := dhcpv4.NewDiscovery(mac)
+	offer := srv.HandlePacket(ctx, "eth3", disc)
+	if offer == nil || offer.YourIPAddr.String() != "192.168.0.10" {
+		t.Fatalf("expected offer 192.168.0.10, got %+v", offer)
+	}
+	req, _ := dhcpv4.NewRequestFromOffer(offer)
+	ack := srv.HandlePacket(ctx, "eth3", req)
+	if ack == nil || ack.MessageType() != dhcpv4.MessageTypeAck {
+		t.Fatalf("expected ACK, got %+v", ack)
+	}
+
+	// 4. Spoofed DECLINE from a DIFFERENT MAC must be ignored; lease remains active.
+	spoofMAC, _ := net.ParseMAC("02:ff:ff:ff:ff:01")
+	spoofDecline, _ := dhcpv4.New(
+		dhcpv4.WithHwAddr(spoofMAC),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeDecline),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.ParseIP("192.168.0.10"))),
+	)
+	srv.HandlePacket(ctx, "eth3", spoofDecline)
+	leases, _ := stores.Telemetry.ListLeases(ctx, 4, true)
+	if len(leases) != 1 || leases[0].IP != "192.168.0.10" {
+		t.Fatalf("spoofed DECLINE should not delete another MAC's lease: %+v", leases)
+	}
+
+	// 5. Legitimate DECLINE from the owning MAC deletes lease from telemetry.db and marks IP declined.
+	realDecline, _ := dhcpv4.New(
+		dhcpv4.WithHwAddr(mac),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeDecline),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.ParseIP("192.168.0.10"))),
+	)
+	srv.HandlePacket(ctx, "eth3", realDecline)
+	leases, _ = stores.Telemetry.ListLeases(ctx, 4, true)
+	if len(leases) != 0 {
+		t.Fatalf("expected lease deleted from telemetry.db after owner DECLINE, got %+v", leases)
+	}
+	// Next DISCOVER gets 192.168.0.11 because 192.168.0.10 is declined.
+	offer2 := srv.HandlePacket(ctx, "eth3", disc)
+	if offer2 == nil || offer2.YourIPAddr.String() != "192.168.0.11" {
+		t.Fatalf("expected next offer 192.168.0.11 after decline, got %+v", offer2)
+	}
+	req2, _ := dhcpv4.NewRequestFromOffer(offer2)
+	_ = srv.HandlePacket(ctx, "eth3", req2)
+
+	// 6. If 192.168.0.11 is newly statically reserved to another device, step-4 MAC reuse MUST NOT reuse it!
+	st, _ := reg.State()
+	st.Devices = append(st.Devices, model.Device{
+		ID:           "dev-other",
+		Hostname:     "other",
+		MACs:         []string{"02:99:88:77:66:55"},
+		Reservations: []model.Reservation{{NetworkID: "lan", IPv4: "192.168.0.11"}},
+	})
+	if _, _, _, err := reg.Apply(ctx, st, "test", "reserve 192.168.0.11"); err != nil {
+		t.Fatal(err)
+	}
+	offer3 := srv.HandlePacket(ctx, "eth3", disc)
+	if offer3 == nil || offer3.YourIPAddr.String() == "192.168.0.11" {
+		t.Fatalf("expected MAC lease reuse to skip newly reserved 192.168.0.11, got %+v", offer3)
 	}
 }

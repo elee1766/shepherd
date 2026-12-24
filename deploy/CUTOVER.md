@@ -243,7 +243,7 @@ scp bin/shepherd-linux-amd64 root@jelly:/usr/local/bin/shepherd.new
 ssh root@jelly '
   set -e
   chmod 0755 /usr/local/bin/shepherd.new
-  setcap cap_net_bind_service,cap_net_raw,cap_net_admin+ep /usr/local/bin/shepherd.new
+  setcap cap_net_bind_service,cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon+ep /usr/local/bin/shepherd.new
   mv -f /usr/local/bin/shepherd.new /usr/local/bin/shepherd
   rc-service shepherd upgrade
 '

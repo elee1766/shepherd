@@ -1137,7 +1137,8 @@ func TestACMEDNS01EndToEndIssuancePersistenceAndReload(t *testing.T) {
 		ACMEDirectoryURL: acmeSrv.URL + "/directory",
 	}
 
-	// 1. Initial issuance via ACME v2 DNS-01.
+	// 1. Initial issuance via ACME v2 DNS-01 runs asynchronously so startup/ApplyConfig never blocks;
+	// a self-signed fallback cert is served immediately until issuance finishes.
 	mgr1, err := sdns.NewTLSManagerWithOptions(
 		dir, tlsCfg, nil,
 		sdns.WithDNS01Provider(prov),
@@ -1145,6 +1146,20 @@ func TestACMEDNS01EndToEndIssuancePersistenceAndReload(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("new tls manager 1: %v", err)
+	}
+
+	// Immediately serves a valid cert (self-signed fallback or issued) before waiting.
+	if initCert, err := mgr1.TLSConfig().GetCertificate(&tls.ClientHelloInfo{ServerName: "jelly.example.test"}); err != nil || initCert == nil {
+		t.Fatalf("expected immediate fallback/issued cert from GetCertificate, got err=%v cert=%v", err, initCert)
+	}
+
+	// Wait for asynchronous DNS-01 issuance to complete and swap in the ACME cert.
+	issueDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(issueDeadline) {
+		if st := mgr1.Status(); st.Source == "acme-dns01" && st.LastError == "" && st.Subject == "jelly.example.test" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	pres, clean, active := prov.counts()
@@ -1224,15 +1239,23 @@ func TestACMEDNS01EndToEndIssuancePersistenceAndReload(t *testing.T) {
 	}
 	defer mgr3.Close()
 
-	served3, err := mgr3.TLSConfig().GetCertificate(&tls.ClientHelloInfo{ServerName: "jelly.example.test"})
-	if err != nil {
-		t.Fatalf("mgr3 GetCertificate: %v", err)
+	renewDeadline := time.Now().Add(5 * time.Second)
+	var leaf3 *x509.Certificate
+	for time.Now().Before(renewDeadline) {
+		served3, err := mgr3.TLSConfig().GetCertificate(&tls.ClientHelloInfo{ServerName: "jelly.example.test"})
+		if err != nil {
+			t.Fatalf("mgr3 GetCertificate: %v", err)
+		}
+		leaf3, err = x509.ParseCertificate(served3.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if leaf3.SerialNumber.Cmp(leaf1.SerialNumber) != 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	leaf3, err := x509.ParseCertificate(served3.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if leaf3.SerialNumber.Cmp(leaf1.SerialNumber) == 0 {
+	if leaf3 == nil || leaf3.SerialNumber.Cmp(leaf1.SerialNumber) == 0 {
 		t.Fatalf("expected renewed cert with new serial number, still got %v", leaf3.SerialNumber)
 	}
 }
@@ -1589,5 +1612,550 @@ func TestBlocklistManagerSchemesAndHTTPCache(t *testing.T) {
 	}, nil, true)
 	if len(bareErrs) != 1 {
 		t.Fatalf("expected error for bare filesystem path without file://, got %v", bareErrs)
+	}
+}
+
+func startRcodeStubUpstream(t *testing.T, handler func(w mdns.ResponseWriter, r *mdns.Msg)) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stub upstream: %v", err)
+	}
+	srv := &mdns.Server{
+		PacketConn: pc,
+		Handler:    mdns.HandlerFunc(handler),
+	}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String()
+}
+
+func TestDNSUpstreamRcodePreservationAndCachePolicy(t *testing.T) {
+	var hits atomic.Int64
+	upAddr := startRcodeStubUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
+		hits.Add(1)
+		m := new(mdns.Msg)
+		m.SetReply(r)
+		switch r.Question[0].Name {
+		case "nx.example.":
+			m.Rcode = mdns.RcodeNameError
+			m.Ns = []mdns.RR{&mdns.SOA{
+				Hdr:    mdns.RR_Header{Name: "example.", Rrtype: mdns.TypeSOA, Class: mdns.ClassINET, Ttl: 60},
+				Ns:     "ns1.example.",
+				Mbox:   "hostmaster.example.",
+				Minttl: 60,
+			}}
+		case "servfail.example.":
+			m.Rcode = mdns.RcodeServerFailure
+		case "refused.example.":
+			m.Rcode = mdns.RcodeRefused
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	st := model.DefaultDesiredState()
+	st.DNS.Upstreams = []string{upAddr}
+	st.DNS.FallbackUpstreams = nil
+	_, _, _, udpAddr, _, _ := startTestDNSServer(t, st)
+	c := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
+
+	query := func(name string) *mdns.Msg {
+		t.Helper()
+		q := new(mdns.Msg)
+		q.SetQuestion(name, mdns.TypeA)
+		resp, _, err := c.Exchange(q, udpAddr)
+		if err != nil {
+			t.Fatalf("query %s: %v", name, err)
+		}
+		return resp
+	}
+
+	// 1. NXDOMAIN must be preserved on both fresh upstream reply AND cached reply.
+	r1 := query("nx.example.")
+	if r1.Rcode != mdns.RcodeNameError {
+		t.Fatalf("fresh nx.example: got %s, want NXDOMAIN", mdns.RcodeToString[r1.Rcode])
+	}
+	hitsAfterFirst := hits.Load()
+	r2 := query("nx.example.")
+	if r2.Rcode != mdns.RcodeNameError {
+		t.Fatalf("cached nx.example: got %s, want NXDOMAIN", mdns.RcodeToString[r2.Rcode])
+	}
+	if hits.Load() != hitsAfterFirst {
+		t.Fatalf("expected nx.example to be served from cache; hits went %d -> %d", hitsAfterFirst, hits.Load())
+	}
+
+	// 2. SERVFAIL and REFUSED must be preserved (never rewritten to NOERROR) and NEVER cached.
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"servfail.example.", mdns.RcodeServerFailure},
+		{"refused.example.", mdns.RcodeRefused},
+	} {
+		before := hits.Load()
+		a := query(tc.name)
+		b := query(tc.name)
+		if a.Rcode != tc.want || b.Rcode != tc.want {
+			t.Fatalf("%s: got (%s, %s), want %s", tc.name, mdns.RcodeToString[a.Rcode], mdns.RcodeToString[b.Rcode], mdns.RcodeToString[tc.want])
+		}
+		if hits.Load()-before < 2 {
+			t.Fatalf("%s must not be cached; hits delta = %d", tc.name, hits.Load()-before)
+		}
+	}
+}
+
+func TestDNSFilterCosmeticUnsupportedModifiersAndClientNegation(t *testing.T) {
+	// Cosmetic rules and unsupported/negating modifiers MUST be rejected.
+	rejected := []string{
+		"example.com##.ad-banner",
+		"example.com#@#.ad-banner",
+		"example.com#?#.ad-banner:has(span)",
+		"example.com#$#body { display: none; }",
+		"example.com#@$#body { display: none; }",
+		"||good.example^$badfilter",
+		"||good.example^$important,badfilter",
+		"||good.example^$third-party",
+		"||good.example^$3p",
+		"||good.example^$denyallow=ok.good.example",
+		"||good.example^$dnsrewrite=1.2.3.4",
+		"||good.example^$dnstype=~A",
+		"example.com#not-a-comment",
+	}
+	for _, line := range rejected {
+		if rules, ok := sdns.ParseRuleLine(line, "test"); ok || len(rules) > 0 {
+			t.Errorf("expected rule %q to be rejected, got %+v", line, rules)
+		}
+	}
+
+	// Valid hosts inline comment preceded by whitespace must still parse.
+	rules, ok := sdns.ParseRuleLine("0.0.0.0 bad.example # inline comment", "hosts")
+	if !ok || len(rules) != 1 || rules[0].Domain != "bad.example" {
+		t.Fatalf("expected hosts rule with whitespace-preceded # comment to parse, got ok=%v rules=%+v", ok, rules)
+	}
+
+	// Client negation must be evaluated even after an earlier positive group match: $client='kids|~alice'.
+	fe := sdns.NewFilterEngine()
+	r, ok := sdns.ParseRuleLine("||tiktok.com^$client='kids|~alice'", "user")
+	if !ok || len(r) != 1 {
+		t.Fatalf("failed to parse client negation rule")
+	}
+	fe.AddRule(r[0])
+
+	alice := sdns.ClientContext{IP: "192.168.1.10", Hostname: "alice", Groups: []string{"kids"}}
+	bob := sdns.ClientContext{IP: "192.168.1.11", Hostname: "bob", Groups: []string{"kids"}}
+	parent := sdns.ClientContext{IP: "192.168.1.12", Hostname: "parent", Groups: []string{"adults"}}
+
+	if fe.Evaluate("tiktok.com", "A", alice).Blocked {
+		t.Fatal("expected alice to be excluded by ~alice despite matching kids group")
+	}
+	if !fe.Evaluate("tiktok.com", "A", bob).Blocked {
+		t.Fatal("expected bob in kids group to be blocked")
+	}
+	if fe.Evaluate("tiktok.com", "A", parent).Blocked {
+		t.Fatal("expected parent not in kids group to not be blocked")
+	}
+}
+
+func TestDNSUpstreamEDNS0TCPRetryRcodeFailoverParallelCancelAndSubTimeout(t *testing.T) {
+	// 1. UDP truncation -> automatic TCP retry + EDNS0 1232 advertised on UDP.
+	var (
+		udpPC net.PacketConn
+		tcpLN net.Listener
+		addr  string
+	)
+	for i := 0; i < 20; i++ {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", pc.LocalAddr().String())
+		if err != nil {
+			_ = pc.Close()
+			continue
+		}
+		udpPC = pc
+		tcpLN = ln
+		addr = pc.LocalAddr().String()
+		break
+	}
+	if udpPC == nil || tcpLN == nil {
+		t.Fatal("failed to bind matching UDP+TCP port pair")
+	}
+	var sawEDNS0 atomic.Bool
+	var tcpHits atomic.Int64
+	udpSrv := &mdns.Server{
+		PacketConn: udpPC,
+		Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) {
+			if opt := r.IsEdns0(); opt != nil && opt.UDPSize() == 1232 {
+				sawEDNS0.Store(true)
+			}
+			m := new(mdns.Msg)
+			m.SetReply(r)
+			m.Truncated = true
+			_ = w.WriteMsg(m)
+		}),
+	}
+	tcpSrv := &mdns.Server{
+		Listener: tcpLN,
+		Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) {
+			tcpHits.Add(1)
+			m := new(mdns.Msg)
+			m.SetReply(r)
+			m.Answer = []mdns.RR{&mdns.A{
+				Hdr: mdns.RR_Header{Name: r.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP("198.51.100.7").To4(),
+			}}
+			_ = w.WriteMsg(m)
+		}),
+	}
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	t.Cleanup(func() {
+		_ = udpSrv.Shutdown()
+		_ = tcpSrv.Shutdown()
+	})
+
+	fwdTC, err := sdns.NewForwarder(model.DNSConfig{
+		UpstreamMode:      "parallel",
+		UpstreamTimeoutMs: 2000,
+		Upstreams:         []string{addr},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwdTC.Close()
+
+	q := new(mdns.Msg)
+	q.SetQuestion("big.example.", mdns.TypeA)
+	resp, _, err := fwdTC.Exchange(context.Background(), q)
+	if err != nil || resp == nil || resp.Truncated || len(resp.Answer) != 1 || resp.Answer[0].(*mdns.A).A.String() != "198.51.100.7" {
+		t.Fatalf("expected TCP retry answer 198.51.100.7, got err=%v resp=%+v", err, resp)
+	}
+	if !sawEDNS0.Load() || tcpHits.Load() != 1 {
+		t.Fatalf("expected EDNS0=1232 (%v) and 1 TCP retry (%d)", sawEDNS0.Load(), tcpHits.Load())
+	}
+
+	// 2. Failover on SERVFAIL/REFUSED/FORMERR to fallback upstream.
+	badUp := startRcodeStubUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
+		m := new(mdns.Msg)
+		m.SetReply(r)
+		m.Rcode = mdns.RcodeServerFailure
+		_ = w.WriteMsg(m)
+	})
+	goodUp := startStubUpstream(t, 0, map[string]string{"ok.example.": "203.0.113.5"})
+	fwdFailover, err := sdns.NewForwarder(model.DNSConfig{
+		UpstreamMode:      "round-robin",
+		UpstreamTimeoutMs: 1000,
+		Upstreams:         []string{badUp},
+		FallbackUpstreams: []string{goodUp},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwdFailover.Close()
+
+	q2 := new(mdns.Msg)
+	q2.SetQuestion("ok.example.", mdns.TypeA)
+	resp2, upUsed, err := fwdFailover.Exchange(context.Background(), q2)
+	if err != nil || upUsed != goodUp || len(resp2.Answer) != 1 {
+		t.Fatalf("expected failover to %s on SERVFAIL, got up=%q err=%v resp=%+v", goodUp, upUsed, err, resp2)
+	}
+
+	// 3. Parallel sibling win must NOT record failure on the slower upstream.
+	fastUp := startStubUpstream(t, 0, map[string]string{"race.example.": "198.51.100.1"})
+	slowUp := startStubUpstream(t, 250*time.Millisecond, map[string]string{"race.example.": "198.51.100.2"})
+	fwdPar, err := sdns.NewForwarder(model.DNSConfig{
+		UpstreamMode:      "parallel",
+		UpstreamTimeoutMs: 2000,
+		Upstreams:         []string{fastUp, slowUp},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwdPar.Close()
+
+	q3 := new(mdns.Msg)
+	q3.SetQuestion("race.example.", mdns.TypeA)
+	for i := 0; i < 4; i++ {
+		if _, _, err := fwdPar.Exchange(context.Background(), q3); err != nil {
+			t.Fatalf("parallel exchange %d failed: %v", i, err)
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	for _, h := range fwdPar.Health() {
+		if h.Address == slowUp && (h.Errors > 0 || !h.Healthy) {
+			t.Fatalf("slower sibling should not be penalized on sibling win: %+v", h)
+		}
+	}
+
+	// 4. Round-robin / fastest sub-timeout prevents one hanging upstream from starving the healthy one.
+	hangUp := startStubUpstream(t, 3*time.Second, map[string]string{"sub.example.": "198.51.100.9"})
+	quickUp := startStubUpstream(t, 0, map[string]string{"sub.example.": "198.51.100.10"})
+	for _, mode := range []string{"round-robin", "fastest"} {
+		fwdSub, err := sdns.NewForwarder(model.DNSConfig{
+			UpstreamMode:      mode,
+			UpstreamTimeoutMs: 400,
+			Upstreams:         []string{hangUp, quickUp},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q4 := new(mdns.Msg)
+		q4.SetQuestion("sub.example.", mdns.TypeA)
+		resp4, _, err := fwdSub.Exchange(context.Background(), q4)
+		fwdSub.Close()
+		if err != nil || resp4 == nil || len(resp4.Answer) != 1 || resp4.Answer[0].(*mdns.A).A.String() != "198.51.100.10" {
+			t.Fatalf("mode %s failed to recover from hanging upstream via sub-timeout: err=%v resp=%+v", mode, err, resp4)
+		}
+	}
+}
+
+func TestDNSLocalAndUpstreamCNAMEChasingAndDetachedSingleflight(t *testing.T) {
+	var upstreamCalls atomic.Int64
+	upAddr := startRcodeStubUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
+		upstreamCalls.Add(1)
+		if r.Question[0].Name == "slow-sf.example." {
+			time.Sleep(120 * time.Millisecond)
+		}
+		m := new(mdns.Msg)
+		m.SetReply(r)
+		switch r.Question[0].Name {
+		case "ext-target.example.":
+			m.Answer = []mdns.RR{&mdns.A{
+				Hdr: mdns.RR_Header{Name: r.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP("93.184.216.34").To4(),
+			}}
+		case "slow-sf.example.":
+			m.Answer = []mdns.RR{&mdns.A{
+				Hdr: mdns.RR_Header{Name: r.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+				A:   net.ParseIP("203.0.113.42").To4(),
+			}}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{testLANNetwork()}
+	st.Devices = []model.Device{
+		{
+			ID:           "dev-dog",
+			Hostname:     "dog",
+			MACs:         []string{"aa:bb:cc:dd:ee:22"},
+			Reservations: []model.Reservation{{NetworkID: "lan", IPv4: "192.168.0.67"}},
+		},
+	}
+	st.DNS.Upstreams = []string{upAddr}
+	st.DNS.FallbackUpstreams = nil
+	st.DNS.CustomRecords = []model.DNSRecord{
+		{ID: "c1", Domain: "alias1.a", Type: "CNAME", Value: "alias2.a", TTL: 60, Enabled: true},
+		{ID: "c2", Domain: "alias2.a", Type: "CNAME", Value: "dog.a", TTL: 60, Enabled: true},
+		{ID: "c3", Domain: "loop1.a", Type: "CNAME", Value: "loop2.a", TTL: 60, Enabled: true},
+		{ID: "c4", Domain: "loop2.a", Type: "CNAME", Value: "loop1.a", TTL: 60, Enabled: true},
+		{ID: "c5", Domain: "ext.a", Type: "CNAME", Value: "ext-target.example", TTL: 60, Enabled: true},
+	}
+
+	srv, _, _, udpAddr, _, _ := startTestDNSServer(t, st)
+	c := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
+
+	// 1. Local multi-hop CNAME chase -> returns CNAME chain + final A record.
+	qLocal := new(mdns.Msg)
+	qLocal.SetQuestion("alias1.a.", mdns.TypeA)
+	respLocal, _, err := c.Exchange(qLocal, udpAddr)
+	if err != nil || len(respLocal.Answer) != 3 {
+		t.Fatalf("expected 3 RRs (2 CNAME + 1 A) for alias1.a, got err=%v ans=%+v", err, respLocal.Answer)
+	}
+	if a, ok := respLocal.Answer[2].(*mdns.A); !ok || a.A.String() != "192.168.0.67" {
+		t.Fatalf("expected final A 192.168.0.67, got %+v", respLocal.Answer)
+	}
+
+	// 2. Local CNAME cycle terminates safely without infinite loop or upstream query.
+	qLoop := new(mdns.Msg)
+	qLoop.SetQuestion("loop1.a.", mdns.TypeA)
+	respLoop, _, err := c.Exchange(qLoop, udpAddr)
+	if err != nil || respLoop.Rcode != mdns.RcodeSuccess || len(respLoop.Answer) != 2 {
+		t.Fatalf("expected bounded cycle response for loop1.a, got err=%v ans=%+v", err, respLoop.Answer)
+	}
+
+	// 3. Local CNAME pointing to external domain chases upstream for A record.
+	qExt := new(mdns.Msg)
+	qExt.SetQuestion("ext.a.", mdns.TypeA)
+	respExt, _, err := c.Exchange(qExt, udpAddr)
+	if err != nil || len(respExt.Answer) != 2 {
+		t.Fatalf("expected CNAME + upstream A for ext.a, got err=%v ans=%+v", err, respExt.Answer)
+	}
+	if a, ok := respExt.Answer[1].(*mdns.A); !ok || a.A.String() != "93.184.216.34" {
+		t.Fatalf("expected upstream chased A 93.184.216.34, got %+v", respExt.Answer)
+	}
+
+	// 4. Detached singleflight: canceling DoH client 1 MUST NOT poison coalesced client 2.
+	doh := srv.DoHHandler()
+	sfMsg := new(mdns.Msg)
+	sfMsg.SetQuestion("slow-sf.example.", mdns.TypeA)
+	wire, _ := sfMsg.Pack()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req1 := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire)).WithContext(ctx1)
+		req1.RemoteAddr = "192.168.0.10:1234"
+		doh.ServeHTTP(httptest.NewRecorder(), req1)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	res2Ch := make(chan *mdns.Msg, 1)
+	go func() {
+		req2 := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire))
+		req2.RemoteAddr = "192.168.0.11:1235"
+		rec2 := httptest.NewRecorder()
+		doh.ServeHTTP(rec2, req2)
+		var out mdns.Msg
+		_ = out.Unpack(rec2.Body.Bytes())
+		res2Ch <- &out
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel1() // cancel leader DoH request mid-flight!
+	wg.Wait()
+
+	got2 := <-res2Ch
+	if got2.Rcode != mdns.RcodeSuccess || len(got2.Answer) != 1 || got2.Answer[0].(*mdns.A).A.String() != "203.0.113.42" {
+		t.Fatalf("coalesced client 2 poisoned by client 1 cancel: got rcode=%s ans=%+v", mdns.RcodeToString[got2.Rcode], got2.Answer)
+	}
+}
+
+func TestDNSReconcileListenersRecoversAfterBindFailure(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	stores, err := store.OpenPaths(ctx, filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stores.Close()
+
+	evBus := bus.New(128)
+	reg, err := registry.NewManager(ctx, stores, evBus)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := reserveFreePort(t)
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{testLANNetwork()}
+	st.DNS.Enabled = true
+	st.DNS.ListenAddresses = []string{"127.0.0.1"}
+	st.DNS.Port = port
+	st.DNS.DoTEnabled = false
+	st.DNS.Upstreams = nil
+	st.DNS.FallbackUpstreams = nil
+	if _, _, _, err := reg.Apply(ctx, st, "test", "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := sdns.NewServer(ctx, dir, reg, stores, evBus, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sc, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Stop(sc)
+	}()
+
+	// Switch to an unbindable IP on the SAME port (triggers removeBefore then bindTargets failure).
+	bad := st.Clone()
+	bad.DNS.ListenAddresses = []string{"192.0.2.254"}
+	if _, _, _, err := reg.Apply(ctx, bad, "test", "bad-ip"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// Revert to 127.0.0.1 on the same port: MUST be bound and serving (not short-circuited!).
+	if _, _, _, err := reg.Apply(ctx, st, "test", "revert-good-ip"); err != nil {
+		t.Fatal(err)
+	}
+
+	want := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		u, tc, _ := srv.BoundAddresses()
+		if len(u) == 1 && u[0] == want && len(tc) == 1 && tc[0] == want {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	u, tc, _ := srv.BoundAddresses()
+	t.Fatalf("DNS listener did not rebind after failed bind + revert; udp=%v tcp=%v", u, tc)
+}
+
+func TestDNSDoTBootstrapDNSResolution(t *testing.T) {
+	// Verify DoT upstream resolves its hostname via BootstrapDNS (not /etc/resolv.conf)
+	// and handles both A and AAAA bootstrap records.
+	var bsQueries atomic.Int64
+	bsAddr := startRcodeStubUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
+		bsQueries.Add(1)
+		m := new(mdns.Msg)
+		m.SetReply(r)
+		if len(r.Question) > 0 && r.Question[0].Name == "dot.bootstrap.invalid." {
+			switch r.Question[0].Qtype {
+			case mdns.TypeA:
+				m.Answer = []mdns.RR{&mdns.A{
+					Hdr: mdns.RR_Header{Name: r.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("127.0.0.1").To4(),
+				}}
+			case mdns.TypeAAAA:
+				m.Answer = []mdns.RR{&mdns.AAAA{
+					Hdr:  mdns.RR_Header{Name: r.Question[0].Name, Rrtype: mdns.TypeAAAA, Class: mdns.ClassINET, Ttl: 60},
+					AAAA: net.ParseIP("::1"),
+				}}
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	// Bind a local TCP listener that closes immediately after accepting, proving bootstrap DNS
+	// resolved dot.bootstrap.invalid -> 127.0.0.1 and dialed our local listener!
+	dotLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dotLn.Close()
+	var dialed atomic.Bool
+	go func() {
+		for {
+			c, err := dotLn.Accept()
+			if err != nil {
+				return
+			}
+			dialed.Store(true)
+			_ = c.Close()
+		}
+	}()
+
+	_, port, _ := net.SplitHostPort(dotLn.Addr().String())
+	fwd, err := sdns.NewForwarder(model.DNSConfig{
+		UpstreamMode:      "parallel",
+		UpstreamTimeoutMs: 1000,
+		BootstrapDNS:      []string{bsAddr},
+		Upstreams:         []string{"tls://dot.bootstrap.invalid:" + port},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwd.Close()
+
+	q := new(mdns.Msg)
+	q.SetQuestion("example.com.", mdns.TypeA)
+	_, _, _ = fwd.Exchange(context.Background(), q)
+
+	if bsQueries.Load() == 0 {
+		t.Fatal("expected DoT upstream to query BootstrapDNS for hostname resolution")
+	}
+	if !dialed.Load() {
+		t.Fatal("expected DoT upstream to dial the IP returned by BootstrapDNS")
 	}
 }

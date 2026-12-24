@@ -77,7 +77,7 @@ func (s *TelemetryStore) UpsertLease(ctx context.Context, l model.Lease) error {
 			expires_at = excluded.expires_at,
 			state = excluded.state
 	`, l.ID, l.Family, l.NetworkID, l.IP, strings.ToLower(l.MAC), l.DUID, l.Hostname, l.DeviceID, l.PoolName,
-		isStatic, l.AcquiredAt.UTC().Format(time.RFC3339Nano), l.ExpiresAt.UTC().Format(time.RFC3339Nano), l.State)
+		isStatic, formatSQLiteTime(l.AcquiredAt), formatSQLiteTime(l.ExpiresAt), l.State)
 	return err
 }
 
@@ -171,7 +171,7 @@ func (s *TelemetryStore) UpsertDiscovered(ctx context.Context, d model.Discovere
 			online = excluded.online,
 			device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE discovered_devices.device_id END
 	`, strings.ToLower(d.MAC), d.Vendor, d.LastIPv4, d.LastIPv6, d.ObservedHostname, d.Fingerprint, d.NetworkID, d.Interface,
-		d.FirstSeen.UTC().Format(time.RFC3339Nano), d.LastSeen.UTC().Format(time.RFC3339Nano), online, d.DeviceID)
+		formatSQLiteTime(d.FirstSeen), formatSQLiteTime(d.LastSeen), online, d.DeviceID)
 	return err
 }
 
@@ -225,6 +225,11 @@ func (s *TelemetryStore) LinkDiscoveredToDevice(ctx context.Context, mac, device
 	return err
 }
 
+func (s *TelemetryStore) UnlinkDiscoveredDevice(ctx context.Context, deviceID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE discovered_devices SET device_id = '' WHERE device_id = ?`, deviceID)
+	return err
+}
+
 // --- DNS Query Log ---
 
 func (s *TelemetryStore) InsertDNSQueries(ctx context.Context, entries []model.DNSQueryEntry) error {
@@ -266,6 +271,9 @@ type DNSQueryFilter struct {
 func (s *TelemetryStore) QueryDNSLog(ctx context.Context, f DNSQueryFilter) ([]model.DNSQueryEntry, error) {
 	if f.Limit <= 0 || f.Limit > 1000 {
 		f.Limit = 100
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
 	}
 	where := bqb.Optional("WHERE")
 	if f.ClientIP != "" {
@@ -332,7 +340,7 @@ func (s *TelemetryStore) InsertAlert(ctx context.Context, a model.AlertRecord) e
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO alerts (id, rule, severity, title, message, entity_key, device_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, a.ID, a.Rule, a.Severity, a.Title, a.Message, a.EntityKey, a.DeviceID, a.CreatedAt.UTC().Format(time.RFC3339Nano))
+	`, a.ID, a.Rule, a.Severity, a.Title, a.Message, a.EntityKey, a.DeviceID, formatSQLiteTime(a.CreatedAt))
 	return err
 }
 
@@ -381,7 +389,7 @@ func (s *TelemetryStore) ListAlerts(ctx context.Context, limit int, unackedOnly 
 }
 
 func (s *TelemetryStore) AcknowledgeAlert(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE alerts SET acknowledged_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE alerts SET acknowledged_at = ? WHERE id = ?`, formatSQLiteTime(time.Now()), id)
 	if err != nil {
 		return err
 	}
@@ -396,6 +404,6 @@ func (s *TelemetryStore) ResolveAlertByEntity(ctx context.Context, rule, entityK
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE alerts SET resolved_at = ?
 		WHERE rule = ? AND entity_key = ? AND resolved_at IS NULL
-	`, time.Now().UTC().Format(time.RFC3339Nano), rule, entityKey)
+	`, formatSQLiteTime(time.Now()), rule, entityKey)
 	return err
 }

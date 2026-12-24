@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,13 +104,27 @@ type Deps struct {
 	WebFS     fs.FS // Optional embedded SPA filesystem
 }
 
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
 type Server struct {
 	deps     Deps
 	mux      *http.ServeMux
 	humaAPI  huma.API
 	upgrader websocket.Upgrader
-	wsMu     sync.Mutex
-	wsConns  map[*websocket.Conn]struct{}
+	wsMu     sync.RWMutex
+	wsConns  map[*wsClient]struct{}
 	stopCh   chan struct{}
 }
 
@@ -154,9 +169,9 @@ func NewServer(deps Deps) *Server {
 		mux:     mux,
 		humaAPI: humago.New(mux, cfg),
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
+			CheckOrigin: checkSameOriginOrigin,
 		},
-		wsConns: make(map[*websocket.Conn]struct{}),
+		wsConns: make(map[*wsClient]struct{}),
 		stopCh:  make(chan struct{}),
 	}
 	s.humaAPI.UseMiddleware(s.authAndMetaMiddleware)
@@ -180,7 +195,8 @@ func (s *Server) Close() {
 	}
 	s.wsMu.Lock()
 	for c := range s.wsConns {
-		_ = c.Close()
+		c.close()
+		delete(s.wsConns, c)
 	}
 	s.wsMu.Unlock()
 }
@@ -194,6 +210,10 @@ func (s *Server) authAndMetaMiddleware(ctx huma.Context, next func(huma.Context)
 	reqCtx := context.WithValue(ctx.Context(), clientIPCtxKey{}, clientIP(r))
 	if s.deps.Auth != nil {
 		if p, ok := s.deps.Auth.Authenticate(r); ok {
+			if p.Method == "session" && isStateChangingMethod(r.Method) && !checkSameOriginCSRF(r) {
+				_ = huma.WriteErr(s.humaAPI, ctx, http.StatusForbidden, "cross-origin session mutation rejected")
+				return
+			}
 			reqCtx = auth.WithPrincipal(reqCtx, p)
 		}
 	}
@@ -313,6 +333,7 @@ func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
 			}
 			s.deps.Auth.RequireScope(auth.ScopeReadOnly, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				st, revID := s.deps.Registry.State()
+				st = redactStateForContext(r.Context(), st)
 				w.Header().Set("X-Shepherd-Revision", strconv.FormatInt(revID, 10))
 				b, err := yaml.Marshal(st)
 				if err != nil {
@@ -329,10 +350,30 @@ func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
 		// POST /api/v1/state/plan and PUT /api/v1/state support YAML bodies and JSON {"state": ...} envelopes.
 		if (r.Method == http.MethodPost && r.URL.Path == "/api/v1/state/plan") ||
 			(r.Method == http.MethodPut && r.URL.Path == "/api/v1/state") {
-			raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+			if s.deps.Auth != nil {
+				p, ok := s.deps.Auth.Authenticate(r)
+				if !ok {
+					writeErr(w, http.StatusUnauthorized, "authentication required")
+					return
+				}
+				if p.Method == "session" && !checkSameOriginCSRF(r) {
+					writeErr(w, http.StatusForbidden, "cross-origin session mutation rejected")
+					return
+				}
+				if !p.HasScope(auth.ScopeAdmin) {
+					writeErr(w, http.StatusForbidden, "insufficient permissions")
+					return
+				}
+			}
+			const maxStateBytes = 8 << 20
+			raw, err := io.ReadAll(io.LimitReader(r.Body, maxStateBytes+1))
 			_ = r.Body.Close()
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if int64(len(raw)) > maxStateBytes {
+				writeErr(w, http.StatusRequestEntityTooLarge, "state payload exceeds 8 MiB limit")
 				return
 			}
 			if isYAMLRequest(r) {
@@ -377,15 +418,38 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	client := &wsClient{
+		conn: conn,
+		send: make(chan []byte, 64),
+		done: make(chan struct{}),
+	}
 	s.wsMu.Lock()
-	s.wsConns[conn] = struct{}{}
+	s.wsConns[client] = struct{}{}
 	s.wsMu.Unlock()
 
 	defer func() {
 		s.wsMu.Lock()
-		delete(s.wsConns, conn)
+		delete(s.wsConns, client)
 		s.wsMu.Unlock()
-		_ = conn.Close()
+		client.close()
+	}()
+
+	// Dedicated writer goroutine ensures a stalled client never blocks broadcastLoop or s.wsMu.
+	go func() {
+		defer client.close()
+		for {
+			select {
+			case <-client.done:
+				return
+			case <-s.stopCh:
+				return
+			case msg := <-client.send:
+				_ = client.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				if err := client.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			}
+		}
 	}()
 
 	// Drain client messages (pings/pongs/close).
@@ -411,17 +475,93 @@ func (s *Server) broadcastLoop() {
 			if err != nil {
 				continue
 			}
-			s.wsMu.Lock()
-			for conn := range s.wsConns {
-				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
-					_ = conn.Close()
-					delete(s.wsConns, conn)
+			var stalled []*wsClient
+			s.wsMu.RLock()
+			for client := range s.wsConns {
+				select {
+				case client.send <- raw:
+				default:
+					stalled = append(stalled, client)
 				}
 			}
-			s.wsMu.Unlock()
+			s.wsMu.RUnlock()
+
+			if len(stalled) > 0 {
+				s.wsMu.Lock()
+				for _, client := range stalled {
+					delete(s.wsConns, client)
+					client.close()
+				}
+				s.wsMu.Unlock()
+			}
 		}
 	}
+}
+
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+func checkSameOriginOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func checkSameOriginCSRF(r *http.Request) bool {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		return sfs == "same-origin" || sfs == "none"
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+	}
+	return true
+}
+
+func redactTopologyForContext(ctx context.Context, tc model.TopologyConfig) model.TopologyConfig {
+	if p, ok := auth.FromContext(ctx); ok && p.HasScope(auth.ScopeAdmin) {
+		return tc
+	}
+	if len(tc.InfraNodes) == 0 {
+		return tc
+	}
+	cp := tc
+	cp.InfraNodes = make([]model.InfraNode, len(tc.InfraNodes))
+	for i, n := range tc.InfraNodes {
+		n.SNMPCommunity = ""
+		n.SNMPv3AuthPass = ""
+		n.SNMPv3PrivPass = ""
+		cp.InfraNodes[i] = n
+	}
+	return cp
+}
+
+func redactStateForContext(ctx context.Context, st *model.DesiredState) *model.DesiredState {
+	if st == nil {
+		return nil
+	}
+	if p, ok := auth.FromContext(ctx); ok && p.HasScope(auth.ScopeAdmin) {
+		return st
+	}
+	cp := st.Clone()
+	cp.Topology = redactTopologyForContext(ctx, cp.Topology)
+	return cp
 }
 
 // --- HTTP Helpers for Non-Huma Handlers ---

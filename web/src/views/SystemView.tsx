@@ -369,6 +369,7 @@ export function SystemView() {
         return
       }
       setValErrors([])
+      setYamlDraft(null)
       const body = outcome.result
       setPlanDiff(body.diff || null)
       setYamlSummary('')

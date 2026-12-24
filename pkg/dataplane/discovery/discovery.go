@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/elee1766/shepherd/pkg/support/bus"
 	"github.com/elee1766/shepherd/pkg/model"
@@ -210,6 +211,7 @@ func (s *Service) Observe(ctx context.Context, mac, ipStr, hostname, fingerprint
 		}
 	}
 	snap := *p
+	snap.IPv6Addrs = append([]string(nil), p.IPv6Addrs...)
 	s.mu.Unlock()
 
 	if s.stores != nil {
@@ -306,7 +308,9 @@ func (s *Service) sweepOffline(ctx context.Context) {
 	for _, p := range s.presence {
 		if p.Online && p.LastSeen.Before(cutoff) {
 			p.Online = false
-			wentOffline = append(wentOffline, *p)
+			cp := *p
+			cp.IPv6Addrs = append([]string(nil), p.IPv6Addrs...)
+			wentOffline = append(wentOffline, cp)
 		}
 	}
 	s.mu.Unlock()
@@ -349,31 +353,30 @@ func (s *Service) runNetlinkWatcher(ctx context.Context) {
 			if !ok {
 				return
 			}
-			s.handleNeigh(ctx, upd.Neigh)
+			if upd.Type == unix.RTM_DELNEIGH {
+				continue
+			}
+			s.handleNeigh(ctx, upd.Neigh, s.configuredInterfaces())
 		}
 	}
 }
 
 func (s *Service) pollNeighbors(ctx context.Context, allowed map[string]string) {
+	if len(allowed) == 0 {
+		return
+	}
 	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		neighs, err := netlink.NeighList(0, fam)
 		if err != nil {
 			continue
 		}
 		for _, n := range neighs {
-			if len(allowed) > 0 {
-				if link, err := netlink.LinkByIndex(n.LinkIndex); err == nil {
-					if _, ok := allowed[link.Attrs().Name]; !ok {
-						continue
-					}
-				}
-			}
-			s.handleNeigh(ctx, n)
+			s.handleNeigh(ctx, n, allowed)
 		}
 	}
 }
 
-func (s *Service) handleNeigh(ctx context.Context, n netlink.Neigh) {
+func (s *Service) handleNeigh(ctx context.Context, n netlink.Neigh, allowed map[string]string) {
 	if len(n.HardwareAddr) != 6 || n.IP == nil {
 		return
 	}
@@ -383,11 +386,14 @@ func (s *Service) handleNeigh(ctx context.Context, n netlink.Neigh) {
 	if n.Family == syscall.AF_INET6 && n.IP.IsMulticast() {
 		return
 	}
-	iface := ""
-	netID := ""
-	if link, err := netlink.LinkByIndex(n.LinkIndex); err == nil {
-		iface = link.Attrs().Name
-		netID = s.configuredInterfaces()[iface]
+	link, err := netlink.LinkByIndex(n.LinkIndex)
+	if err != nil {
+		return
+	}
+	iface := link.Attrs().Name
+	netID, ok := allowed[iface]
+	if !ok {
+		return
 	}
 	s.Observe(ctx, n.HardwareAddr.String(), n.IP.String(), "", "", netID, iface)
 }

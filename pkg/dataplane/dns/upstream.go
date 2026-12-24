@@ -100,6 +100,12 @@ func (u *trackedUpstream) snapshot() UpstreamHealth {
 	}
 }
 
+var errSiblingWon = errors.New("sibling upstream won")
+
+func isRetriableRcode(rcode int) bool {
+	return rcode == mdns.RcodeServerFailure || rcode == mdns.RcodeRefused || rcode == mdns.RcodeFormatError
+}
+
 // Forwarder dispatches DNS queries across configured DoH, DoT, DNSCrypt, and UDP/TCP upstreams.
 type Forwarder struct {
 	mode          string // parallel, fastest, round-robin
@@ -154,6 +160,39 @@ func (f *Forwarder) Health() []UpstreamHealth {
 	return out
 }
 
+// Close releases idle transport resources held by upstream clients (e.g. DoH HTTP pools).
+func (f *Forwarder) Close() {
+	if f == nil {
+		return
+	}
+	for _, u := range f.primaries {
+		if c, ok := u.client.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	for _, u := range f.fallbacks {
+		if c, ok := u.client.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+}
+
+// HasUpstreams reports whether at least one primary or fallback upstream is configured.
+func (f *Forwarder) HasUpstreams() bool {
+	return f != nil && (len(f.primaries) > 0 || len(f.fallbacks) > 0)
+}
+
+// TotalTimeout returns a bounded total timeout covering primary and fallback attempts.
+func (f *Forwarder) TotalTimeout() time.Duration {
+	if f == nil || f.timeout <= 0 {
+		return 10 * time.Second
+	}
+	if len(f.primaries) > 0 && len(f.fallbacks) > 0 {
+		return 2 * f.timeout
+	}
+	return f.timeout
+}
+
 // Exchange forwards req using the configured strategy and falls back if primaries fail.
 func (f *Forwarder) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.Msg, string, error) {
 	if f == nil || (len(f.primaries) == 0 && len(f.fallbacks) == 0) {
@@ -162,18 +201,39 @@ func (f *Forwarder) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.Msg, str
 	qCtx, cancel := context.WithTimeout(ctx, f.timeout)
 	defer cancel()
 
+	var lastResp *mdns.Msg
+	var lastAddr string
+	var lastErr error
+
 	if len(f.primaries) > 0 {
 		resp, addr, err := f.exchangePool(qCtx, f.primaries, req)
 		if err == nil {
 			return resp, addr, nil
 		}
+		lastResp, lastAddr, lastErr = resp, addr, err
 	}
 	if len(f.fallbacks) > 0 {
 		fbCtx, fbCancel := context.WithTimeout(ctx, f.timeout)
 		defer fbCancel()
-		return f.exchangePool(fbCtx, f.fallbacks, req)
+		resp, addr, err := f.exchangePool(fbCtx, f.fallbacks, req)
+		if err == nil {
+			return resp, addr, nil
+		}
+		if resp != nil || lastResp == nil {
+			lastResp, lastAddr, lastErr = resp, addr, err
+		}
 	}
-	return nil, "", errors.New("all upstream resolvers failed")
+	if lastErr == nil {
+		lastErr = errors.New("all upstream resolvers failed")
+	}
+	return lastResp, lastAddr, lastErr
+}
+
+func (f *Forwarder) remainingBudget(ctx context.Context) time.Duration {
+	if dl, ok := ctx.Deadline(); ok {
+		return time.Until(dl)
+	}
+	return f.timeout
 }
 
 func (f *Forwarder) exchangePool(ctx context.Context, pool []*trackedUpstream, req *mdns.Msg) (*mdns.Msg, string, error) {
@@ -183,13 +243,37 @@ func (f *Forwarder) exchangePool(ctx context.Context, pool []*trackedUpstream, r
 	switch f.mode {
 	case "round-robin":
 		idx := int(f.rrCounter.Add(1)-1) % len(pool)
+		var lastResp *mdns.Msg
+		var lastAddr string
+		var lastErr error
 		for i := 0; i < len(pool); i++ {
+			rem := f.remainingBudget(ctx)
+			if rem <= 0 {
+				if lastErr == nil {
+					lastErr = ctx.Err()
+				}
+				break
+			}
+			attemptsLeft := len(pool) - i
+			attemptTimeout := rem / time.Duration(attemptsLeft)
+			if attemptTimeout <= 0 {
+				attemptTimeout = rem
+			}
+			aCtx, aCancel := context.WithTimeout(ctx, attemptTimeout)
 			u := pool[(idx+i)%len(pool)]
-			if resp, addr, err := f.callOne(ctx, u, req); err == nil {
+			resp, addr, err := f.callOne(aCtx, u, req.Copy())
+			aCancel()
+			if err == nil {
 				return resp, addr, nil
 			}
+			if resp != nil || lastResp == nil {
+				lastResp, lastAddr, lastErr = resp, addr, err
+			}
 		}
-		return nil, "", errors.New("round-robin upstreams failed")
+		if lastErr == nil {
+			lastErr = errors.New("round-robin upstreams failed")
+		}
+		return lastResp, lastAddr, lastErr
 
 	case "fastest":
 		bestIdx := 0
@@ -205,11 +289,38 @@ func (f *Forwarder) exchangePool(ctx context.Context, pool []*trackedUpstream, r
 				bestIdx = i
 			}
 		}
-		if resp, addr, err := f.callOne(ctx, pool[bestIdx], req); err == nil {
+		rem := f.remainingBudget(ctx)
+		if rem <= 0 {
+			return nil, "", ctx.Err()
+		}
+		primaryTimeout := rem / 2
+		if primaryTimeout <= 0 {
+			primaryTimeout = rem
+		}
+		aCtx, aCancel := context.WithTimeout(ctx, primaryTimeout)
+		resp, addr, err := f.callOne(aCtx, pool[bestIdx], req.Copy())
+		aCancel()
+		if err == nil {
 			return resp, addr, nil
 		}
-		// Fallback to parallel across the rest
-		return f.exchangeParallel(ctx, pool, req)
+		// Fallback to parallel across the remaining upstreams with the remaining budget.
+		rest := make([]*trackedUpstream, 0, len(pool)-1)
+		for i, u := range pool {
+			if i != bestIdx {
+				rest = append(rest, u)
+			}
+		}
+		if len(rest) == 0 || ctx.Err() != nil {
+			return resp, addr, err
+		}
+		fbResp, fbAddr, fbErr := f.exchangeParallel(ctx, rest, req)
+		if fbErr == nil {
+			return fbResp, fbAddr, nil
+		}
+		if fbResp != nil {
+			return fbResp, fbAddr, fbErr
+		}
+		return resp, addr, fbErr
 
 	default: // parallel
 		return f.exchangeParallel(ctx, pool, req)
@@ -217,8 +328,8 @@ func (f *Forwarder) exchangePool(ctx context.Context, pool []*trackedUpstream, r
 }
 
 func (f *Forwarder) exchangeParallel(ctx context.Context, pool []*trackedUpstream, req *mdns.Msg) (*mdns.Msg, string, error) {
-	pCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	pCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	type res struct {
 		msg  *mdns.Msg
@@ -233,15 +344,21 @@ func (f *Forwarder) exchangeParallel(ctx context.Context, pool []*trackedUpstrea
 		}(u)
 	}
 
+	var lastResp *mdns.Msg
+	var lastAddr string
 	var lastErr error
 	for i := 0; i < len(pool); i++ {
 		select {
 		case <-ctx.Done():
-			return nil, "", ctx.Err()
+			return lastResp, lastAddr, ctx.Err()
 		case r := <-ch:
 			if r.err == nil && r.msg != nil {
-				cancel()
+				cancel(errSiblingWon)
 				return r.msg, r.addr, nil
+			}
+			if r.msg != nil || lastResp == nil {
+				lastResp = r.msg
+				lastAddr = r.addr
 			}
 			if r.err != nil {
 				lastErr = r.err
@@ -251,7 +368,7 @@ func (f *Forwarder) exchangeParallel(ctx context.Context, pool []*trackedUpstrea
 	if lastErr == nil {
 		lastErr = errors.New("parallel upstream exchange failed")
 	}
-	return nil, "", lastErr
+	return lastResp, lastAddr, lastErr
 }
 
 func (f *Forwarder) callOne(ctx context.Context, u *trackedUpstream, req *mdns.Msg) (*mdns.Msg, string, error) {
@@ -259,10 +376,20 @@ func (f *Forwarder) callOne(ctx context.Context, u *trackedUpstream, req *mdns.M
 	resp, err := u.client.Exchange(ctx, req)
 	elapsed := time.Since(start)
 	if err != nil {
-		if u.recordFailure(err) && f.onHealthChange != nil {
-			f.onHealthChange(u.snapshot())
+		// Do not penalize an upstream whose request was canceled solely because a sibling already won.
+		if !errors.Is(context.Cause(ctx), errSiblingWon) {
+			if u.recordFailure(err) && f.onHealthChange != nil {
+				f.onHealthChange(u.snapshot())
+			}
 		}
 		return nil, u.client.Address(), err
+	}
+	if resp != nil && isRetriableRcode(resp.Rcode) {
+		rErr := fmt.Errorf("upstream returned %s", mdns.RcodeToString[resp.Rcode])
+		if u.recordFailure(rErr) && f.onHealthChange != nil {
+			f.onHealthChange(u.snapshot())
+		}
+		return resp, u.client.Address(), rErr
 	}
 	if u.recordSuccess(elapsed) && f.onHealthChange != nil {
 		f.onHealthChange(u.snapshot())
@@ -274,11 +401,14 @@ func (f *Forwarder) callOne(ctx context.Context, u *trackedUpstream, req *mdns.M
 
 func buildUpstreamClient(raw string, bootstrap []string, timeout time.Duration) (upstreamClient, error) {
 	spec := strings.TrimSpace(raw)
+	if spec == "" {
+		return nil, errors.New("empty upstream address")
+	}
 	switch {
 	case strings.HasPrefix(spec, "https://"):
 		return newDoHUpstream(spec, bootstrap, timeout)
 	case strings.HasPrefix(spec, "tls://"):
-		return newDoTUpstream(spec, timeout)
+		return newDoTUpstream(spec, bootstrap, timeout)
 	case strings.HasPrefix(spec, "sdns://"):
 		return newSDNSUpstream(spec, bootstrap, timeout)
 	case strings.HasPrefix(spec, "tcp://"):
@@ -306,29 +436,80 @@ type plainUpstream struct {
 func (u *plainUpstream) Address() string  { return u.raw }
 func (u *plainUpstream) Protocol() string { return u.net }
 func (u *plainUpstream) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.Msg, error) {
-	c := &mdns.Client{Net: u.net, Timeout: u.timeout}
-	resp, _, err := c.ExchangeContext(ctx, req, u.addr)
+	sendReq := req
+	if u.net == "udp" && req.IsEdns0() == nil {
+		sendReq = req.Copy()
+		sendReq.SetEdns0(1232, false)
+	}
+	c := &mdns.Client{Net: u.net, Timeout: u.timeout, UDPSize: 1232}
+	resp, _, err := c.ExchangeContext(ctx, sendReq, u.addr)
+	if err == nil && resp != nil && resp.Truncated && u.net == "udp" {
+		tcpClient := &mdns.Client{Net: "tcp", Timeout: u.timeout}
+		tcpResp, _, tcpErr := tcpClient.ExchangeContext(ctx, req, u.addr)
+		if tcpErr != nil {
+			return nil, tcpErr
+		}
+		return tcpResp, nil
+	}
 	return resp, err
 }
 
 type dotUpstream struct {
 	raw        string
+	host       string
+	port       string
 	addr       string
 	serverName string
+	bootstrap  []string
+	dialer     *net.Dialer
 	timeout    time.Duration
 }
 
-func newDoTUpstream(spec string, timeout time.Duration) (*dotUpstream, error) {
+func newBootstrapNetDialer(bootstrap []string, timeout time.Duration) *net.Dialer {
+	d := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	if len(bootstrap) > 0 {
+		var rr atomic.Uint64
+		addrs := make([]string, 0, len(bootstrap))
+		for _, b := range bootstrap {
+			b = strings.TrimSpace(b)
+			if b == "" {
+				continue
+			}
+			if _, _, err := net.SplitHostPort(b); err != nil {
+				b = net.JoinHostPort(b, "53")
+			}
+			addrs = append(addrs, b)
+		}
+		if len(addrs) > 0 {
+			rawDialer := &net.Dialer{Timeout: 2 * time.Second}
+			d.Resolver = &net.Resolver{
+				PreferGo: true,
+				Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					idx := int(rr.Add(1)-1) % len(addrs)
+					return rawDialer.DialContext(ctx, network, addrs[idx])
+				},
+			}
+		}
+	}
+	return d
+}
+
+func newDoTUpstream(spec string, bootstrap []string, timeout time.Duration) (*dotUpstream, error) {
 	hostport := strings.TrimPrefix(spec, "tls://")
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
 		host = hostport
 		port = "853"
 	}
+	bs := append([]string(nil), bootstrap...)
 	return &dotUpstream{
 		raw:        spec,
+		host:       host,
+		port:       port,
 		addr:       net.JoinHostPort(host, port),
 		serverName: host,
+		bootstrap:  bs,
+		dialer:     newBootstrapNetDialer(bs, timeout),
 		timeout:    timeout,
 	}, nil
 }
@@ -336,15 +517,24 @@ func newDoTUpstream(spec string, timeout time.Duration) (*dotUpstream, error) {
 func (u *dotUpstream) Address() string  { return u.raw }
 func (u *dotUpstream) Protocol() string { return "dot" }
 func (u *dotUpstream) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.Msg, error) {
+	targetAddr := u.addr
+	if len(u.bootstrap) > 0 && net.ParseIP(u.host) == nil {
+		ip := resolveBootstrap(ctx, u.host, u.bootstrap)
+		if ip == "" {
+			return nil, fmt.Errorf("bootstrap dns failed to resolve %s", u.host)
+		}
+		targetAddr = net.JoinHostPort(ip, u.port)
+	}
 	c := &mdns.Client{
 		Net:     "tcp-tls",
 		Timeout: u.timeout,
+		Dialer:  u.dialer,
 		TLSConfig: &tls.Config{
 			ServerName: u.serverName,
 			MinVersion: tls.VersionTLS12,
 		},
 	}
-	resp, _, err := c.ExchangeContext(ctx, req, u.addr)
+	resp, _, err := c.ExchangeContext(ctx, req, targetAddr)
 	return resp, err
 }
 
@@ -357,19 +547,22 @@ func newDoHUpstream(spec string, bootstrap []string, timeout time.Duration) (*do
 	if _, err := url.Parse(spec); err != nil {
 		return nil, err
 	}
-	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	bs := append([]string(nil), bootstrap...)
+	dialer := newBootstrapNetDialer(bs, timeout)
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if len(bootstrap) > 0 {
+			if len(bs) > 0 {
 				host, port, err := net.SplitHostPort(addr)
 				if err == nil && net.ParseIP(host) == nil {
-					if ip := resolveBootstrap(ctx, host, bootstrap); ip != "" {
-						return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+					ip := resolveBootstrap(ctx, host, bs)
+					if ip == "" {
+						return nil, fmt.Errorf("bootstrap dns failed to resolve %s", host)
 					}
+					return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
 				}
 			}
 			return dialer.DialContext(ctx, network, addr)
@@ -379,6 +572,13 @@ func newDoHUpstream(spec string, bootstrap []string, timeout time.Duration) (*do
 		raw:    spec,
 		client: &http.Client{Transport: tr, Timeout: timeout},
 	}, nil
+}
+
+func (u *dohUpstream) Close() error {
+	if u.client != nil {
+		u.client.CloseIdleConnections()
+	}
+	return nil
 }
 
 func (u *dohUpstream) Address() string  { return u.raw }
@@ -431,7 +631,7 @@ func newSDNSUpstream(spec string, bootstrap []string, timeout time.Duration) (up
 		dohURL := fmt.Sprintf("https://%s%s", stamp.ProviderName, stamp.Path)
 		return newDoHUpstream(dohURL, bootstrap, timeout)
 	case dnsstamps.StampProtoTypeTLS:
-		return newDoTUpstream("tls://"+stamp.ProviderName, timeout)
+		return newDoTUpstream("tls://"+stamp.ProviderName, bootstrap, timeout)
 	case dnsstamps.StampProtoTypeDNSCrypt:
 		return &dnscryptUpstream{
 			raw:    spec,
@@ -477,21 +677,29 @@ func (u *dnscryptUpstream) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.M
 }
 
 func resolveBootstrap(ctx context.Context, host string, bootstrap []string) string {
-	m := new(mdns.Msg)
-	m.SetQuestion(mdns.Fqdn(host), mdns.TypeA)
 	c := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
-	for _, b := range bootstrap {
-		addr := b
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			addr = net.JoinHostPort(addr, "53")
-		}
-		resp, _, err := c.ExchangeContext(ctx, m, addr)
-		if err != nil || resp == nil {
-			continue
-		}
-		for _, ans := range resp.Answer {
-			if a, ok := ans.(*mdns.A); ok {
-				return a.A.String()
+	for _, qtype := range []uint16{mdns.TypeA, mdns.TypeAAAA} {
+		m := new(mdns.Msg)
+		m.SetQuestion(mdns.Fqdn(host), qtype)
+		for _, b := range bootstrap {
+			addr := strings.TrimSpace(b)
+			if addr == "" {
+				continue
+			}
+			if _, _, err := net.SplitHostPort(addr); err != nil {
+				addr = net.JoinHostPort(addr, "53")
+			}
+			resp, _, err := c.ExchangeContext(ctx, m, addr)
+			if err != nil || resp == nil {
+				continue
+			}
+			for _, ans := range resp.Answer {
+				switch rr := ans.(type) {
+				case *mdns.A:
+					return rr.A.String()
+				case *mdns.AAAA:
+					return rr.AAAA.String()
+				}
 			}
 		}
 	}
@@ -583,6 +791,10 @@ func (c *ResponseCache) Set(q mdns.Question, msg *mdns.Msg) {
 	if c == nil || c.maxSize == 0 || msg == nil {
 		return
 	}
+	// Never cache truncated responses or error rcodes (SERVFAIL, REFUSED, FORMERR, etc.).
+	if msg.Truncated || (msg.Rcode != mdns.RcodeSuccess && msg.Rcode != mdns.RcodeNameError) {
+		return
+	}
 	ttl := extractMinTTL(msg)
 	if ttl < c.minTTL {
 		ttl = c.minTTL
@@ -622,31 +834,42 @@ func (c *ResponseCache) Set(q mdns.Question, msg *mdns.Msg) {
 
 // Do deduplicates concurrent upstream resolutions for identical questions.
 func (c *ResponseCache) Do(q mdns.Question, fn func() (*mdns.Msg, string, error)) (*mdns.Msg, string, error) {
+	return c.DoContext(context.Background(), q, fn)
+}
+
+// DoContext deduplicates concurrent upstream resolutions for identical questions.
+// The leader runs fn in a background goroutine so canceling one waiter's ctx unblocks
+// that waiter without aborting the shared flight for coalesced waiters.
+func (c *ResponseCache) DoContext(ctx context.Context, q mdns.Question, fn func() (*mdns.Msg, string, error)) (*mdns.Msg, string, error) {
 	key := cacheKey(q)
 	c.mu.Lock()
-	if call, ok := c.inflight[key]; ok {
+	call, ok := c.inflight[key]
+	if !ok {
+		call = &inflightCall{done: make(chan struct{})}
+		c.inflight[key] = call
 		c.mu.Unlock()
-		<-call.done
+		go func() {
+			defer func() {
+				c.mu.Lock()
+				delete(c.inflight, key)
+				c.mu.Unlock()
+				close(call.done)
+			}()
+			call.msg, call.up, call.err = fn()
+		}()
+	} else {
+		c.mu.Unlock()
+	}
+
+	select {
+	case <-call.done:
 		if call.msg != nil {
 			return call.msg.Copy(), call.up, call.err
 		}
 		return nil, call.up, call.err
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
 	}
-	call := &inflightCall{done: make(chan struct{})}
-	c.inflight[key] = call
-	c.mu.Unlock()
-
-	call.msg, call.up, call.err = fn()
-	close(call.done)
-
-	c.mu.Lock()
-	delete(c.inflight, key)
-	c.mu.Unlock()
-
-	if call.msg != nil {
-		return call.msg.Copy(), call.up, call.err
-	}
-	return nil, call.up, call.err
 }
 
 func extractMinTTL(m *mdns.Msg) time.Duration {

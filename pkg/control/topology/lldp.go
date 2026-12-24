@@ -418,6 +418,10 @@ func htons(v uint16) uint16 {
 	return binary.NativeEndian.Uint16(b[:])
 }
 
+type lldpIfaceHandle struct {
+	cancel context.CancelFunc
+}
+
 // LLDPListener passively listens for IEEE 802.1AB LLDP frames on configured LAN interfaces
 // using Linux AF_PACKET sockets (ETH_P_LLDP = 0x88cc). In unprivileged environments lacking
 // CAP_NET_RAW, Start degrades gracefully to a no-op while still supporting InjectFrame for tests.
@@ -430,8 +434,8 @@ type LLDPListener struct {
 	neighbors map[string]LLDPNeighbor // key: iface + "|" + chassisID + "|" + portID
 	warnings  []string
 
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	sockMu   sync.Mutex
+	activeIf map[string]*lldpIfaceHandle
 	wg       sync.WaitGroup
 }
 
@@ -445,54 +449,99 @@ func NewLLDPListener(logger *slog.Logger, onNeighbor func(LLDPNeighbor)) *LLDPLi
 		nowFunc:    func() time.Time { return time.Now().UTC() },
 		onNeighbor: onNeighbor,
 		neighbors:  make(map[string]LLDPNeighbor),
-		stopCh:     make(chan struct{}),
+		activeIf:   make(map[string]*lldpIfaceHandle),
 	}
 }
 
 // Start attempts to open AF_PACKET sockets on each interface. Missing CAP_NET_RAW or unknown
 // interfaces are recorded as non-fatal warnings and ignored gracefully.
 func (l *LLDPListener) Start(ctx context.Context, interfaces []string) {
-	seen := make(map[string]struct{}, len(interfaces))
+	l.Reconcile(ctx, interfaces)
+}
+
+// Reconcile converges active LLDP interface listeners to match interfaces,
+// stopping listeners on removed interfaces and opening listeners on newly added ones.
+func (l *LLDPListener) Reconcile(ctx context.Context, interfaces []string) {
+	desired := make(map[string]struct{}, len(interfaces))
+	ordered := make([]string, 0, len(interfaces))
 	for _, rawIf := range interfaces {
 		ifName := strings.TrimSpace(rawIf)
 		if ifName == "" {
 			continue
 		}
-		if _, dup := seen[ifName]; dup {
+		if _, dup := desired[ifName]; dup {
 			continue
 		}
-		seen[ifName] = struct{}{}
-
-		iface, err := net.InterfaceByName(ifName)
-		if err != nil {
-			l.addWarning(fmt.Sprintf("lldp: interface %q unavailable: %v", ifName, err))
-			continue
-		}
-
-		fd, err := openLLDPSocket(iface.Index)
-		if err != nil {
-			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-				l.logger.Debug("passive LLDP listener unavailable (lacking CAP_NET_RAW)", "interface", ifName, "err", err)
-			} else {
-				l.addWarning(fmt.Sprintf("lldp: could not listen on %s: %v", ifName, err))
-			}
-			continue
-		}
-
-		l.wg.Add(1)
-		go func(name string, sockFD int) {
-			defer l.wg.Done()
-			defer syscall.Close(sockFD)
-			l.readLoop(ctx, name, sockFD)
-		}(ifName, fd)
+		desired[ifName] = struct{}{}
+		ordered = append(ordered, ifName)
 	}
+
+	l.sockMu.Lock()
+	defer l.sockMu.Unlock()
+
+	for ifName, h := range l.activeIf {
+		if _, keep := desired[ifName]; !keep {
+			h.cancel()
+			delete(l.activeIf, ifName)
+		}
+	}
+
+	var nextWarnings []string
+	if ctx.Err() == nil {
+		for _, ifName := range ordered {
+			if _, active := l.activeIf[ifName]; active {
+				continue
+			}
+
+			iface, err := net.InterfaceByName(ifName)
+			if err != nil {
+				nextWarnings = append(nextWarnings, fmt.Sprintf("lldp: interface %q unavailable: %v", ifName, err))
+				continue
+			}
+
+			fd, err := openLLDPSocket(iface.Index)
+			if err != nil {
+				if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+					l.logger.Debug("passive LLDP listener unavailable (lacking CAP_NET_RAW)", "interface", ifName, "err", err)
+				} else {
+					nextWarnings = append(nextWarnings, fmt.Sprintf("lldp: could not listen on %s: %v", ifName, err))
+				}
+				continue
+			}
+
+			ifCtx, cancel := context.WithCancel(ctx)
+			handle := &lldpIfaceHandle{cancel: cancel}
+			l.activeIf[ifName] = handle
+			l.wg.Add(1)
+			go func(name string, sockFD int, h *lldpIfaceHandle) {
+				defer l.wg.Done()
+				defer syscall.Close(sockFD)
+				defer func() {
+					h.cancel()
+					l.sockMu.Lock()
+					if l.activeIf[name] == h {
+						delete(l.activeIf, name)
+					}
+					l.sockMu.Unlock()
+				}()
+				l.readLoop(ifCtx, name, sockFD)
+			}(ifName, fd, handle)
+		}
+	}
+
+	l.mu.Lock()
+	l.warnings = nextWarnings
+	l.mu.Unlock()
 }
 
 // Stop shuts down all active socket goroutines.
 func (l *LLDPListener) Stop() {
-	l.stopOnce.Do(func() {
-		close(l.stopCh)
-	})
+	l.sockMu.Lock()
+	for ifName, h := range l.activeIf {
+		h.cancel()
+		delete(l.activeIf, ifName)
+	}
+	l.sockMu.Unlock()
 	l.wg.Wait()
 }
 
@@ -553,12 +602,6 @@ func (l *LLDPListener) Warnings() []string {
 	return out
 }
 
-func (l *LLDPListener) addWarning(msg string) {
-	l.mu.Lock()
-	l.warnings = append(l.warnings, msg)
-	l.mu.Unlock()
-}
-
 func openLLDPSocket(ifIndex int) (int, error) {
 	proto := htons(etherTypeLLDP)
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, int(proto))
@@ -586,8 +629,6 @@ func (l *LLDPListener) readLoop(ctx context.Context, iface string, fd int) {
 	buf := make([]byte, 2048)
 	for {
 		select {
-		case <-l.stopCh:
-			return
 		case <-ctx.Done():
 			return
 		default:

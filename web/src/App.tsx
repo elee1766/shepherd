@@ -258,6 +258,8 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await api.auth.logout()
+    } catch {
+      // best-effort server logout
     } finally {
       queryClient.clear()
       queryClient.setQueryData(qk.authStatus, { needs_setup: false, authenticated: false })

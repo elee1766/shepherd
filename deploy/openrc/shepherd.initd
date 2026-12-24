@@ -38,10 +38,10 @@ extra_commands="checkconfig"
 extra_started_commands="reload upgrade"
 
 description_checkconfig="Verify binary, data directory, and file capabilities"
-description_reload="Reopen log files or trigger graceful reload without dropping connections"
+description_reload="Trigger zero-downtime re-exec (use copytruncate in logrotate for log rotation)"
 description_upgrade="Zero-downtime binary upgrade via SIGUSR2 + SO_REUSEPORT FD handoff"
 
-command_args="serve --data-dir=${SHEPHERD_DATA_DIR} --listen=${SHEPHERD_LISTEN}"
+command_args="serve --data-dir=${SHEPHERD_DATA_DIR} --listen=${SHEPHERD_LISTEN} --pidfile=${SHEPHERD_PIDFILE}"
 if yesno "${SHEPHERD_SECURE_COOKIES}"; then
 	command_args="${command_args} --secure-cookies"
 fi
@@ -87,8 +87,9 @@ checkconfig() {
 }
 
 reload() {
-	# Friendly to logrotate (copytruncate or postrotate reload):
-	# performs a zero-downtime re-exec so logs and listeners reopen cleanly.
+	# Triggers a zero-downtime re-exec via SIGUSR2.
+	# Note: the replacement child inherits open stdout/stderr FDs, so logrotate
+	# must use copytruncate rather than postrotate reload to rotate log files.
 	upgrade
 }
 
@@ -120,14 +121,16 @@ upgrade() {
 	elapsed=0
 	new_pid=""
 	while [ "${elapsed}" -lt "${SHEPHERD_UPGRADE_TIMEOUT}" ]; do
-		# Find any live shepherd process with a different PID than old_pid
+		new_pid=""
+		# Find any live `shepherd serve` process with a different PID than old_pid
 		for cand in $(pidof "$(basename "${SHEPHERD_BIN}")" 2>/dev/null); do
-			if [ "${cand}" != "${old_pid}" ] && kill -0 "${cand}" 2>/dev/null; then
+			if [ "${cand}" != "${old_pid}" ] && kill -0 "${cand}" 2>/dev/null && \
+				tr '\0' '\n' < "/proc/${cand}/cmdline" 2>/dev/null | grep -qx "serve"; then
 				new_pid="${cand}"
 				break
 			fi
 		done
-		if [ -n "${new_pid}" ] && ! kill -0 "${old_pid}" 2>/dev/null; then
+		if [ -n "${new_pid}" ] && kill -0 "${new_pid}" 2>/dev/null && ! kill -0 "${old_pid}" 2>/dev/null; then
 			printf '%s\n' "${new_pid}" > "${pidfile}.tmp" && mv -f "${pidfile}.tmp" "${pidfile}"
 			chown "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${pidfile}" 2>/dev/null || true
 			einfo "Upgraded ${name}: PID ${old_pid} -> ${new_pid}"
@@ -138,8 +141,9 @@ upgrade() {
 		elapsed=$((elapsed + 1))
 	done
 
-	if [ -n "${new_pid}" ]; then
+	if [ -n "${new_pid}" ] && kill -0 "${new_pid}" 2>/dev/null; then
 		printf '%s\n' "${new_pid}" > "${pidfile}.tmp" && mv -f "${pidfile}.tmp" "${pidfile}"
+		chown "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${pidfile}" 2>/dev/null || true
 		ewarn "Child PID ${new_pid} is running; parent PID ${old_pid} still draining"
 		eend 0
 		return 0

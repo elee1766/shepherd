@@ -486,3 +486,103 @@ func TestAlertEngineLiveBusAndRestartResolution(t *testing.T) {
 		t.Fatalf("expected 1 resolved alert in DB, got %+v", list)
 	}
 }
+
+func TestStatefulAlertNoDuplicateDuringPersistentOutageAndFlapCooldown(t *testing.T) {
+	ctx := context.Background()
+	st, reg, evBus := setupAlertsEnv(t)
+
+	clk := &testClock{now: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)}
+	sink := &memorySink{}
+
+	var poolPct float64 = 90.0
+	var dbSizeBytes int64 = 150 * 1024 * 1024
+
+	eng := alerts.NewEngine(alerts.Options{
+		Registry: reg,
+		Stores:   st,
+		Bus:      evBus,
+		Sinks:    []alerts.Sink{sink},
+		Now:      clk.Now,
+		DHCPPoolsFunc: func() []alerts.DHCPPoolUsage {
+			return []alerts.DHCPPoolUsage{
+				{NetworkID: "lan", NetworkName: "Main LAN", PoolName: "dynamic", Total: 100, Used: 90, Percent: poolPct},
+			}
+		},
+		DBSizeFunc: func() int64 { return dbSizeBytes },
+	})
+
+	fireAll := func() {
+		eng.HandleEvent(ctx, bus.Event{
+			Type:    bus.EventWANHealth,
+			Payload: monitor.WANHealthSnapshot{Up: false, Interface: "eth1", LastError: "timeout"},
+		})
+		eng.HandleEvent(ctx, bus.Event{
+			Type:    bus.EventDNSUpstreamHealth,
+			Payload: dns.UpstreamHealth{Address: "https://1.1.1.1/dns-query", Protocol: "doh", Healthy: false},
+		})
+		eng.CheckPeriodic(ctx)
+	}
+
+	// t=0: initial outage triggers 4 alerts (wan_down, dns_upstream_down, dhcp_pool_high, db_quota_warning).
+	fireAll()
+
+	// Advance past CooldownSec (300s) twice while outages persist -> must NOT insert duplicate rows.
+	clk.Advance(350 * time.Second)
+	fireAll()
+	clk.Advance(350 * time.Second)
+	fireAll()
+
+	// Also verify wan_high_latency does not duplicate across cooldown windows while persisting.
+	eng.HandleEvent(ctx, bus.Event{
+		Type:    bus.EventWANHealth,
+		Payload: monitor.WANHealthSnapshot{Up: true, Interface: "eth1", LatencyMs: 250.0},
+	})
+	clk.Advance(350 * time.Second)
+	eng.HandleEvent(ctx, bus.Event{
+		Type:    bus.EventWANHealth,
+		Payload: monitor.WANHealthSnapshot{Up: true, Interface: "eth1", LatencyMs: 260.0},
+	})
+
+	list, err := st.Telemetry.ListAlerts(ctx, 100, false)
+	if err != nil {
+		t.Fatalf("ListAlerts: %v", err)
+	}
+	if len(list) != 5 {
+		t.Fatalf("persisted alerts during persistent outages = %d, want 5 (no duplicates): %+v", len(list), list)
+	}
+	if sink.Count() != 5 {
+		t.Fatalf("sink notifications = %d, want 5", sink.Count())
+	}
+
+	// Resolve wan_high_latency, then flap back into high latency within CooldownSec (60s < 300s) -> suppressed!
+	eng.HandleEvent(ctx, bus.Event{
+		Type:    bus.EventWANHealth,
+		Payload: monitor.WANHealthSnapshot{Up: true, Interface: "eth1", LatencyMs: 12.0},
+	})
+	clk.Advance(60 * time.Second)
+	eng.HandleEvent(ctx, bus.Event{
+		Type:    bus.EventWANHealth,
+		Payload: monitor.WANHealthSnapshot{Up: true, Interface: "eth1", LatencyMs: 240.0},
+	})
+	list, err = st.Telemetry.ListAlerts(ctx, 100, false)
+	if err != nil {
+		t.Fatalf("ListAlerts during flap cooldown: %v", err)
+	}
+	if len(list) != 5 {
+		t.Fatalf("expected flap within CooldownSec to be suppressed, got %d alerts", len(list))
+	}
+
+	// Advance past CooldownSec (another 250s -> 310s since resolution) -> new outage fires a fresh alert!
+	clk.Advance(250 * time.Second)
+	eng.HandleEvent(ctx, bus.Event{
+		Type:    bus.EventWANHealth,
+		Payload: monitor.WANHealthSnapshot{Up: true, Interface: "eth1", LatencyMs: 240.0},
+	})
+	list, err = st.Telemetry.ListAlerts(ctx, 100, false)
+	if err != nil {
+		t.Fatalf("ListAlerts after flap cooldown: %v", err)
+	}
+	if len(list) != 6 {
+		t.Fatalf("expected fresh alert after CooldownSec elapsed, got %d alerts", len(list))
+	}
+}

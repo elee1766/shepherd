@@ -247,15 +247,116 @@ func (z *LocalZone) ClientForIP(ip string) ClientContext {
 	return ClientContext{IP: ip}
 }
 
+const maxLocalCNAMEHops = 8
+
 // Resolve answers authoritative local & custom DNS queries.
 // Returns (answers, authority, rcode, handled).
 // - handled=true with RcodeSuccess and empty answers means NODATA for a known local name.
 // - handled=true with RcodeNameError (NXDOMAIN) and synthetic SOA in authority means an
 //   unmatched query within z.localDomain, preventing local-domain leakage to public upstreams.
+// For A/AAAA queries that match a custom CNAME, local targets are chased up to maxLocalCNAMEHops
+// with cycle detection.
 func (z *LocalZone) Resolve(q mdns.Question) (answers []mdns.RR, authority []mdns.RR, rcode int, handled bool) {
 	if z == nil {
 		return nil, nil, 0, false
 	}
+	answers, authority, rcode, handled = z.resolveSingle(q)
+	if !handled || (q.Qtype != mdns.TypeA && q.Qtype != mdns.TypeAAAA) {
+		return answers, authority, rcode, handled
+	}
+	if rcode != mdns.RcodeSuccess || hasDirectRRType(answers, q.Qtype) {
+		return answers, authority, rcode, handled
+	}
+	target := lastCNAMETarget(answers)
+	if target == "" {
+		return answers, authority, rcode, handled
+	}
+
+	visited := map[string]struct{}{
+		strings.TrimSuffix(strings.ToLower(q.Name), "."): {},
+	}
+	chain := append([]mdns.RR(nil), answers...)
+	for hops := 0; hops < maxLocalCNAMEHops && target != ""; hops++ {
+		normTarget := strings.TrimSuffix(strings.ToLower(target), ".")
+		if normTarget == "" {
+			break
+		}
+		if _, seen := visited[normTarget]; seen {
+			break
+		}
+		visited[normTarget] = struct{}{}
+
+		nextAns, nextAuth, nextRcode, nextHandled := z.resolveSingle(mdns.Question{
+			Name:   mdns.Fqdn(target),
+			Qtype:  q.Qtype,
+			Qclass: q.Qclass,
+		})
+		if !nextHandled {
+			break
+		}
+		chain = append(chain, nextAns...)
+		authority = nextAuth
+		rcode = nextRcode
+		if nextRcode != mdns.RcodeSuccess || hasDirectRRType(nextAns, q.Qtype) {
+			break
+		}
+		target = lastCNAMETarget(nextAns)
+	}
+	return chain, authority, rcode, true
+}
+
+// NeedsUpstreamCNAMEChase returns the external CNAME target FQDN when Resolve returned a local
+// CNAME chain for an A/AAAA query whose final target is not defined in the local zone and not a cycle.
+func (z *LocalZone) NeedsUpstreamCNAMEChase(q mdns.Question, answers []mdns.RR, rcode int) (string, bool) {
+	if z == nil || (q.Qtype != mdns.TypeA && q.Qtype != mdns.TypeAAAA) {
+		return "", false
+	}
+	if rcode != mdns.RcodeSuccess || len(answers) == 0 || hasDirectRRType(answers, q.Qtype) {
+		return "", false
+	}
+	target := lastCNAMETarget(answers)
+	if target == "" {
+		return "", false
+	}
+	normTarget := strings.TrimSuffix(strings.ToLower(target), ".")
+	if normTarget == "" || normTarget == strings.TrimSuffix(strings.ToLower(q.Name), ".") {
+		return "", false
+	}
+	for _, rr := range answers {
+		if strings.TrimSuffix(strings.ToLower(rr.Header().Name), ".") == normTarget {
+			return "", false
+		}
+	}
+	_, _, _, handled := z.resolveSingle(mdns.Question{
+		Name:   mdns.Fqdn(target),
+		Qtype:  q.Qtype,
+		Qclass: q.Qclass,
+	})
+	if handled {
+		return "", false
+	}
+	return mdns.Fqdn(target), true
+}
+
+func hasDirectRRType(rrs []mdns.RR, qtype uint16) bool {
+	for _, rr := range rrs {
+		if rr.Header().Rrtype == qtype {
+			return true
+		}
+	}
+	return false
+}
+
+func lastCNAMETarget(rrs []mdns.RR) string {
+	for i := len(rrs) - 1; i >= 0; i-- {
+		if cn, ok := rrs[i].(*mdns.CNAME); ok {
+			return cn.Target
+		}
+	}
+	return ""
+}
+
+func (z *LocalZone) resolveSingle(q mdns.Question) (answers []mdns.RR, authority []mdns.RR, rcode int, handled bool) {
 	qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 	hdrName := q.Name
 

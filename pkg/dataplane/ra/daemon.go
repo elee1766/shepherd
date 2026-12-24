@@ -3,11 +3,14 @@ package ra
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mdlayher/ndp"
@@ -498,11 +501,31 @@ func (d *Daemon) serveInterface(ctx context.Context, netCfg model.Network, reloa
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
+		var backoff time.Duration
 		for {
 			msg, _, from, err := conn.ReadFrom()
 			if err != nil {
-				return
+				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EBADF) {
+					return
+				}
+				if backoff == 0 {
+					backoff = 50 * time.Millisecond
+				} else if backoff < time.Second {
+					backoff *= 2
+					if backoff > time.Second {
+						backoff = time.Second
+					}
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				continue
 			}
+			backoff = 0
 			if _, ok := msg.(*ndp.RouterSolicitation); ok {
 				dst := allNodes
 				if from.IsLinkLocalUnicast() {

@@ -360,10 +360,53 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 
 	liveInit, _ := e.reg.State()
 
-	// Build cross-proposal conflict map across all active proposals.
-	proposalKeys := make(map[string][]string, len(proposals))
+	before := make([]model.Proposal, len(proposals))
+	phase1Decided := make([]bool, len(proposals))
+
+	// Phase 1: Validate all active proposals against liveInit and identify invalid / superseded ones
+	// so invalid or superseded proposals never block valid replacements as conflicted.
+	for i := range proposals {
+		before[i] = snapshotProposal(proposals[i])
+		p := &proposals[i]
+
+		cand := liveInit.Clone()
+		if applyErr := ApplyProposalToState(cand, *p); applyErr != nil {
+			p.Status = model.ProposalStatusInvalid
+			p.ValidationErrors = []string{applyErr.Error()}
+			p.ConflictsWith = nil
+			p.DiffSummary = ""
+			phase1Decided[i] = true
+			continue
+		}
+		if valErrs := registry.NormalizeAndValidate(cand); len(valErrs) > 0 {
+			p.Status = model.ProposalStatusInvalid
+			p.ValidationErrors = formatValidationErrors(valErrs)
+			p.ConflictsWith = nil
+			p.DiffSummary = ""
+			phase1Decided[i] = true
+			continue
+		}
+		diff := registry.Diff(liveInit, cand)
+		if !diff.Changed {
+			p.Status = model.ProposalStatusSuperseded
+			p.ValidationErrors = nil
+			p.ConflictsWith = nil
+			p.DiffSummary = diff.Summary
+			p.ResolvedAt = &now
+			if p.FlagID != "" {
+				e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
+			}
+			phase1Decided[i] = true
+		}
+	}
+
+	// Phase 2: Build cross-proposal conflict map ONLY across valid, non-superseded proposals.
+	proposalKeys := make(map[string][]string)
 	keyToIDs := make(map[string][]string)
-	for _, p := range proposals {
+	for i, p := range proposals {
+		if phase1Decided[i] {
+			continue
+		}
 		keys := enrichedConflictKeys(p, liveInit)
 		proposalKeys[p.ID] = keys
 		for _, k := range keys {
@@ -373,88 +416,92 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 
 	resolvedInPass := make(map[string]bool)
 
-	for _, p := range proposals {
-		summary.Checked++
-		before := snapshotProposal(p)
+	for i := range proposals {
+		p := &proposals[i]
+		if !phase1Decided[i] {
+			live, _ := e.reg.State()
+			cand := live.Clone()
 
-		live, _ := e.reg.State()
-		cand := live.Clone()
-
-		applyErr := ApplyProposalToState(cand, p)
-		if applyErr != nil {
-			p.Status = model.ProposalStatusInvalid
-			p.ValidationErrors = []string{applyErr.Error()}
-			p.ConflictsWith = nil
-			p.DiffSummary = ""
-		} else if valErrs := registry.NormalizeAndValidate(cand); len(valErrs) > 0 {
-			p.Status = model.ProposalStatusInvalid
-			p.ValidationErrors = formatValidationErrors(valErrs)
-			p.ConflictsWith = nil
-			p.DiffSummary = ""
-		} else {
-			diff := registry.Diff(live, cand)
-			if !diff.Changed {
-				p.Status = model.ProposalStatusSuperseded
-				p.ValidationErrors = nil
+			applyErr := ApplyProposalToState(cand, *p)
+			if applyErr != nil {
+				p.Status = model.ProposalStatusInvalid
+				p.ValidationErrors = []string{applyErr.Error()}
 				p.ConflictsWith = nil
-				p.DiffSummary = diff.Summary
-				p.ResolvedAt = &now
+				p.DiffSummary = ""
 				resolvedInPass[p.ID] = true
-				if p.FlagID != "" {
-					e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
-				}
+			} else if valErrs := registry.NormalizeAndValidate(cand); len(valErrs) > 0 {
+				p.Status = model.ProposalStatusInvalid
+				p.ValidationErrors = formatValidationErrors(valErrs)
+				p.ConflictsWith = nil
+				p.DiffSummary = ""
+				resolvedInPass[p.ID] = true
 			} else {
-				conflicts := findConflicts(p.ID, proposalKeys[p.ID], keyToIDs, resolvedInPass)
-				if len(conflicts) > 0 {
-					p.Status = model.ProposalStatusConflicted
-					p.ValidationErrors = nil
-					p.ConflictsWith = conflicts
-					p.DiffSummary = diff.Summary
-				} else {
-					p.Status = model.ProposalStatusValidated
+				diff := registry.Diff(live, cand)
+				if !diff.Changed {
+					p.Status = model.ProposalStatusSuperseded
 					p.ValidationErrors = nil
 					p.ConflictsWith = nil
 					p.DiffSummary = diff.Summary
+					p.ResolvedAt = &now
+					resolvedInPass[p.ID] = true
+					if p.FlagID != "" {
+						e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
+					}
+				} else {
+					conflicts := findConflicts(p.ID, proposalKeys[p.ID], keyToIDs, resolvedInPass)
+					if len(conflicts) > 0 {
+						p.Status = model.ProposalStatusConflicted
+						p.ValidationErrors = nil
+						p.ConflictsWith = conflicts
+						p.DiffSummary = diff.Summary
+					} else {
+						p.Status = model.ProposalStatusValidated
+						p.ValidationErrors = nil
+						p.ConflictsWith = nil
+						p.DiffSummary = diff.Summary
 
-					if shouldAutoApply(live.Reconcile, p) {
-						actor := "reconciler (proposed by " + p.ProposedBy + ")"
-						rev, mutErr := e.reg.Mutate(ctx, actor, proposalApplySummary(p), func(st *model.DesiredState) error {
-							return ApplyProposalToState(st, p)
-						})
-						if mutErr != nil {
-							var valErrs registry.ValidationErrors
-							p.Status = model.ProposalStatusInvalid
-							if errors.As(mutErr, &valErrs) {
-								p.ValidationErrors = formatValidationErrors(valErrs)
+						if shouldAutoApply(live.Reconcile, *p) {
+							actor := "reconciler (proposed by " + p.ProposedBy + ")"
+							rev, mutErr := e.reg.Mutate(ctx, actor, proposalApplySummary(*p), func(st *model.DesiredState) error {
+								return ApplyProposalToState(st, *p)
+							})
+							if mutErr != nil {
+								var valErrs registry.ValidationErrors
+								p.Status = model.ProposalStatusInvalid
+								if errors.As(mutErr, &valErrs) {
+									p.ValidationErrors = formatValidationErrors(valErrs)
+								} else {
+									p.ValidationErrors = []string{mutErr.Error()}
+								}
+								p.DiffSummary = ""
+								resolvedInPass[p.ID] = true
+							} else if rev == nil {
+								p.Status = model.ProposalStatusSuperseded
+								p.ResolvedAt = &now
+								resolvedInPass[p.ID] = true
+								if p.FlagID != "" {
+									e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
+								}
 							} else {
-								p.ValidationErrors = []string{mutErr.Error()}
+								p.Status = model.ProposalStatusApplied
+								p.AppliedRevisionID = rev.ID
+								p.DiffSummary = rev.DiffSummary
+								p.ReviewedBy = "reconciler"
+								p.ResolvedAt = &now
+								resolvedInPass[p.ID] = true
+								if p.FlagID != "" {
+									e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", fmt.Sprintf("auto-applied via proposal %s", p.ID), now)
+								}
+								_ = e.stores.Config.AppendAudit(ctx, actor, "proposal.auto_apply", "proposal:"+p.ID, fmt.Sprintf("revision=%d", rev.ID))
+								e.publish(bus.EventProposalApplied, *p)
 							}
-							p.DiffSummary = ""
-						} else if rev == nil {
-							p.Status = model.ProposalStatusSuperseded
-							p.ResolvedAt = &now
-							resolvedInPass[p.ID] = true
-							if p.FlagID != "" {
-								e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
-							}
-						} else {
-							p.Status = model.ProposalStatusApplied
-							p.AppliedRevisionID = rev.ID
-							p.DiffSummary = rev.DiffSummary
-							p.ReviewedBy = "reconciler"
-							p.ResolvedAt = &now
-							resolvedInPass[p.ID] = true
-							if p.FlagID != "" {
-								e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", fmt.Sprintf("auto-applied via proposal %s", p.ID), now)
-							}
-							_ = e.stores.Config.AppendAudit(ctx, actor, "proposal.auto_apply", "proposal:"+p.ID, fmt.Sprintf("revision=%d", rev.ID))
-							e.publish(bus.EventProposalApplied, p)
 						}
 					}
 				}
 			}
 		}
 
+		summary.Checked++
 		switch p.Status {
 		case model.ProposalStatusValidated:
 			summary.Validated++
@@ -468,13 +515,13 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 			summary.Invalid++
 		}
 
-		if proposalChanged(before, p) || before.ReconciledAt == nil {
+		if proposalChanged(before[i], *p) || before[i].ReconciledAt == nil {
 			p.ReconciledAt = &now
 			p.UpdatedAt = now
-			if err := e.stores.Config.UpdateProposal(ctx, p); err != nil {
+			if err := e.stores.Config.UpdateProposal(ctx, *p); err != nil {
 				return summary, err
 			}
-			e.publish(bus.EventProposalUpdated, p)
+			e.publish(bus.EventProposalUpdated, *p)
 		}
 	}
 
@@ -627,35 +674,98 @@ func enrichedConflictKeys(p model.Proposal, live *model.DesiredState) []string {
 		}
 	}
 
+	addDeviceKeys := func(d model.Device) {
+		if id := strings.TrimSpace(d.ID); id != "" {
+			add("device:" + id)
+		}
+		if host := strings.ToLower(strings.TrimSpace(d.Hostname)); host != "" {
+			add("hostname:" + host)
+		}
+		for _, a := range d.Aliases {
+			if na := strings.ToLower(strings.TrimSpace(a)); na != "" {
+				add("hostname:" + na)
+			}
+		}
+		for _, m := range d.MACs {
+			if nm := normMAC(m); nm != "" {
+				add("mac:" + nm)
+			}
+		}
+		for _, r := range d.Reservations {
+			if ip := normIPv4(r.IPv4); ip != "" {
+				add("ipv4:" + ip)
+			}
+			if iid := normIPv6IIDKey(r.NetworkID, r.IPv6InterfaceID); iid != "" {
+				add("ipv6:" + iid)
+			}
+		}
+	}
+
 	switch p.Kind {
+	case model.ProposalUpsertDevice:
+		var dev model.Device
+		if json.Unmarshal(p.Payload, &dev) == nil {
+			id := strings.TrimSpace(dev.ID)
+			if id != "" {
+				for _, d := range live.Devices {
+					if d.ID == id {
+						addDeviceKeys(d)
+						break
+					}
+				}
+			} else if normHost := strings.ToLower(strings.TrimSpace(dev.Hostname)); normHost != "" {
+				for _, d := range live.Devices {
+					if strings.EqualFold(d.Hostname, normHost) && sharesAnyMAC(d.MACs, dev.MACs) {
+						addDeviceKeys(d)
+						break
+					}
+				}
+			}
+		}
+
 	case model.ProposalDeleteDevice:
 		var pl idPayload
 		if json.Unmarshal(p.Payload, &pl) == nil {
 			id := strings.TrimSpace(pl.ID)
 			for _, d := range live.Devices {
 				if d.ID == id {
-					if host := strings.ToLower(strings.TrimSpace(d.Hostname)); host != "" {
-						add("hostname:" + host)
-					}
-					for _, a := range d.Aliases {
-						if na := strings.ToLower(strings.TrimSpace(a)); na != "" {
-							add("hostname:" + na)
-						}
-					}
-					for _, m := range d.MACs {
-						if nm := normMAC(m); nm != "" {
-							add("mac:" + nm)
-						}
-					}
-					for _, r := range d.Reservations {
-						if ip := normIPv4(r.IPv4); ip != "" {
-							add("ipv4:" + ip)
-						}
-					}
+					addDeviceKeys(d)
 					break
 				}
 			}
 		}
+
+	case model.ProposalUpsertDNSRecord:
+		var rec model.DNSRecord
+		if json.Unmarshal(p.Payload, &rec) == nil {
+			id := strings.TrimSpace(rec.ID)
+			if id != "" {
+				for _, r := range live.DNS.CustomRecords {
+					if r.ID == id {
+						domain := normDomain(r.Domain)
+						typ := strings.ToUpper(strings.TrimSpace(r.Type))
+						if domain != "" && typ != "" {
+							add("dns_record:" + domain + "/" + typ)
+						}
+						break
+					}
+				}
+			} else {
+				domain := normDomain(rec.Domain)
+				typ := strings.ToUpper(strings.TrimSpace(rec.Type))
+				if domain != "" && typ != "" {
+					for _, r := range live.DNS.CustomRecords {
+						if normDomain(r.Domain) == domain && strings.EqualFold(strings.TrimSpace(r.Type), typ) {
+							if rid := strings.TrimSpace(r.ID); rid != "" {
+								add("dns_record:" + rid)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+
 	case model.ProposalDeleteDNSRecord:
 		var pl idPayload
 		if json.Unmarshal(p.Payload, &pl) == nil {

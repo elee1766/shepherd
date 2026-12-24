@@ -52,16 +52,45 @@ func (w *walFile[R]) appendBatch(rows []R) error {
 	return err
 }
 
-func (w *walFile[R]) reset() error {
-	if err := w.f.Close(); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR|os.O_TRUNC|os.O_APPEND, 0o644)
+// reset atomically replaces the WAL with remaining rows via temp file + sync + rename.
+// On any error, w.f remains open and valid.
+func (w *walFile[R]) reset(remaining []R) error {
+	tmpPath := w.path + ".tmp"
+	nf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
-	w.f = f
-	w.size = 0
+	nw := &walFile[R]{path: tmpPath, f: nf}
+	if len(remaining) > 0 {
+		if err := nw.appendBatch(remaining); err != nil {
+			_ = nf.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	}
+	if err := nf.Sync(); err != nil {
+		_ = nf.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := nf.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, w.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	reopened, err := openWAL[R](w.path)
+	if err != nil {
+		return err
+	}
+	old := w.f
+	w.f = reopened.f
+	w.size = reopened.size
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
 }
 
@@ -69,29 +98,33 @@ func (w *walFile[R]) close() error {
 	if w == nil || w.f == nil {
 		return nil
 	}
+	_ = w.f.Sync()
 	err := w.f.Close()
 	w.f = nil
 	return err
 }
 
-func replayWAL[R any](path string) ([]R, error) {
+// replayWAL reads every intact CRC-verified batch from the WAL, ignoring any torn tail frame,
+// and returns the byte offset immediately after the last valid frame.
+func replayWAL[R any](path string) ([]R, int64, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 
 	var out []R
+	var validOff int64
 	var hdr [8]byte
 	for {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			}
-			return out, err
+			return out, validOff, err
 		}
 		plen := binary.LittleEndian.Uint32(hdr[0:4])
 		wantCRC := binary.LittleEndian.Uint32(hdr[4:8])
@@ -113,6 +146,35 @@ func replayWAL[R any](path string) ([]R, error) {
 			break
 		}
 		out = append(out, batch...)
+		validOff += 8 + int64(plen)
 	}
-	return out, nil
+	return out, validOff, nil
+}
+
+// truncateAndSyncWAL trims any trailing torn/corrupt bytes beyond validOff so subsequent
+// appends land directly after the last valid frame.
+func truncateAndSyncWAL(path string, validOff int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if validOff >= fi.Size() {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(validOff); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

@@ -112,10 +112,12 @@ type Engine struct {
 	prevCounts  map[string]portCounterSnapshot // key: nodeID + ":" + ifIndex
 	portRates   map[string]portRate            // key: nodeID + ":" + ifIndex
 
-	pollMu   sync.Mutex
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	pollMu    sync.Mutex
+	runMu     sync.Mutex
+	started   bool
+	runCancel context.CancelFunc
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
 }
 
 // NewEngine creates a topology Engine implementing api.TopologyProvider.
@@ -131,7 +133,6 @@ func NewEngine(reg *registry.Manager, stores *store.Stores, evBus *bus.Bus, opts
 		pollResults: make(map[string]*InfraPollResult),
 		prevCounts:  make(map[string]portCounterSnapshot),
 		portRates:   make(map[string]portRate),
-		stopCh:      make(chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -266,23 +267,27 @@ func (e *Engine) TelemetrySnapshot() InfraTelemetrySnapshot {
 // Start launches the passive LLDP listener, initial topology build, event bus watcher,
 // and periodic SNMP polling loop.
 func (e *Engine) Start(ctx context.Context) {
+	e.runMu.Lock()
+	if e.started {
+		e.runMu.Unlock()
+		return
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	stopCh := make(chan struct{})
+	e.started = true
+	e.runCancel = runCancel
+	e.stopCh = stopCh
+	e.runMu.Unlock()
+
 	st, _ := e.reg.State()
 
 	// Collect local interface MACs for router self-identification.
 	e.discoverLocalRouterMACs()
 
-	if st.Topology.LLDPEnabled && e.lldp != nil {
-		var ifaces []string
-		for _, n := range st.Networks {
-			if n.Enabled && n.Interface != "" {
-				ifaces = append(ifaces, n.Interface)
-			}
-		}
-		e.lldp.Start(ctx, ifaces)
-	}
+	e.reconcileLLDP(runCtx, st)
 
 	// Build initial graph immediately from declarative state + store.
-	e.Rebuild(ctx)
+	e.Rebuild(runCtx)
 
 	// Event bus watcher for reactive graph updates.
 	if e.bus != nil {
@@ -303,15 +308,19 @@ func (e *Engine) Start(ctx context.Context) {
 			defer unsub()
 			for {
 				select {
-				case <-e.stopCh:
+				case <-stopCh:
 					return
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					return
-				case _, ok := <-ch:
+				case ev, ok := <-ch:
 					if !ok {
 						return
 					}
-					e.Rebuild(ctx)
+					if ev.Type == bus.EventConfigApplied || ev.Type == bus.EventConfigRolledBack {
+						st, _ := e.reg.State()
+						e.reconcileLLDP(runCtx, st)
+					}
+					e.Rebuild(runCtx)
 				}
 			}
 		}()
@@ -322,7 +331,7 @@ func (e *Engine) Start(ctx context.Context) {
 	go func() {
 		defer e.wg.Done()
 		// Initial poll shortly after startup.
-		_ = e.TriggerPoll(ctx)
+		_ = e.TriggerPoll(runCtx)
 
 		for {
 			st, _ := e.reg.State()
@@ -332,14 +341,14 @@ func (e *Engine) Start(ctx context.Context) {
 			}
 			timer := time.NewTimer(interval)
 			select {
-			case <-e.stopCh:
+			case <-stopCh:
 				timer.Stop()
 				return
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
-				_ = e.TriggerPoll(ctx)
+				_ = e.TriggerPoll(runCtx)
 			}
 		}
 	}()
@@ -347,13 +356,39 @@ func (e *Engine) Start(ctx context.Context) {
 
 // Stop halts background polling, bus subscriptions, and the passive LLDP listener.
 func (e *Engine) Stop() {
-	e.stopOnce.Do(func() {
-		close(e.stopCh)
-	})
+	e.runMu.Lock()
+	if !e.started {
+		e.runMu.Unlock()
+		return
+	}
+	e.started = false
+	cancel := e.runCancel
+	e.runCancel = nil
+	close(e.stopCh)
+	e.runMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 	if e.lldp != nil {
 		e.lldp.Stop()
 	}
 	e.wg.Wait()
+}
+
+func (e *Engine) reconcileLLDP(ctx context.Context, st *model.DesiredState) {
+	if e.lldp == nil {
+		return
+	}
+	var ifaces []string
+	if st != nil && st.Topology.LLDPEnabled {
+		for _, n := range st.Networks {
+			if n.Enabled && n.Interface != "" {
+				ifaces = append(ifaces, n.Interface)
+			}
+		}
+	}
+	e.lldp.Reconcile(ctx, ifaces)
 }
 
 // TriggerPoll implements api.TopologyProvider. It polls all SNMP-enabled InfraNodes
@@ -418,6 +453,14 @@ func (e *Engine) TriggerPoll(ctx context.Context) error {
 	for id := range e.pollResults {
 		if _, ok := activeIDs[id]; !ok {
 			delete(e.pollResults, id)
+		}
+	}
+	for key := range e.prevCounts {
+		if nodeID, _, ok := strings.Cut(key, ":"); ok {
+			if _, active := activeIDs[nodeID]; !active {
+				delete(e.prevCounts, key)
+				delete(e.portRates, key)
+			}
 		}
 	}
 	for id, pr := range results {

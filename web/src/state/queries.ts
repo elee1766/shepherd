@@ -1,7 +1,7 @@
 import { QueryClient, useQuery } from '@tanstack/react-query'
 import { useSetAtom } from 'jotai'
 import { useEffect, useRef } from 'react'
-import { api, type DNSQueryEntry, type WSEvent } from '../api'
+import { api, setUnauthorizedHandler, type DNSQueryEntry, type WSEvent } from '../api'
 import { lastWSEventAtom, liveDNSStreamAtom, wsConnectedAtom } from './atoms'
 
 export const queryClient = new QueryClient({
@@ -53,6 +53,10 @@ export const qk = {
   stateYAML: ['state', 'yaml'] as const,
   upgrade: ['system', 'upgrade'] as const,
 }
+
+setUnauthorizedHandler(() => {
+  void queryClient.invalidateQueries({ queryKey: qk.authStatus })
+})
 
 export function useAuthStatus() {
   return useQuery({
@@ -130,14 +134,16 @@ export function useShepherdLiveSync(enabled: boolean) {
     let ws: WebSocket | null = null
     let closed = false
     let retryTimer: number | null = null
+    let consecutiveFailures = 0
+    const pending = pendingInvalidations.current
 
     const scheduleInvalidate = (prefixes: string[]) => {
-      for (const p of prefixes) pendingInvalidations.current.add(p)
+      for (const p of prefixes) pending.add(p)
       if (flushTimer.current === null) {
         flushTimer.current = window.setTimeout(() => {
           flushTimer.current = null
-          const keys = Array.from(pendingInvalidations.current)
-          pendingInvalidations.current.clear()
+          const keys = Array.from(pending)
+          pending.clear()
           for (const key of keys) {
             void queryClient.invalidateQueries({ queryKey: [key] })
           }
@@ -148,16 +154,29 @@ export function useShepherdLiveSync(enabled: boolean) {
     const connect = () => {
       if (closed) return
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/ws`)
-      ws.onopen = () => setConnected(true)
-      ws.onclose = () => {
-        setConnected(false)
-        if (!closed) {
-          retryTimer = window.setTimeout(connect, 3000)
-        }
+      const socket = new WebSocket(`${proto}//${window.location.host}/api/v1/ws`)
+      ws = socket
+      socket.onopen = () => {
+        if (closed) return
+        consecutiveFailures = 0
+        setConnected(true)
       }
-      ws.onerror = () => ws?.close()
-      ws.onmessage = (msg) => {
+      socket.onclose = () => {
+        if (closed) return
+        setConnected(false)
+        consecutiveFailures += 1
+        if (consecutiveFailures >= 2) {
+          void queryClient.invalidateQueries({ queryKey: qk.authStatus })
+        }
+        const delay = Math.min(30_000, 3_000 * 2 ** Math.min(consecutiveFailures - 1, 4))
+        retryTimer = window.setTimeout(connect, delay)
+      }
+      socket.onerror = () => {
+        if (closed) return
+        socket.close()
+      }
+      socket.onmessage = (msg) => {
+        if (closed) return
         try {
           const ev = JSON.parse(msg.data) as WSEvent
           setLastEvent(ev)
@@ -168,7 +187,9 @@ export function useShepherdLiveSync(enabled: boolean) {
             }
             return
           }
-          if (ev.type.startsWith('alert.')) {
+          if (ev.type.startsWith('dns.')) {
+            scheduleInvalidate(['dns'])
+          } else if (ev.type.startsWith('alert.')) {
             scheduleInvalidate(['alerts'])
           } else if (ev.type.startsWith('proposal.') || ev.type.startsWith('flag.')) {
             scheduleInvalidate(['proposals', 'flags'])
@@ -176,7 +197,15 @@ export function useShepherdLiveSync(enabled: boolean) {
             scheduleInvalidate(['topology'])
           } else if (ev.type.startsWith('lease.') || ev.type.startsWith('dhcp.')) {
             scheduleInvalidate(['leases', 'dhcp', 'discovered'])
-          } else if (ev.type.startsWith('traffic.') || ev.type.startsWith('wan.')) {
+          } else if (ev.type.startsWith('network.')) {
+            scheduleInvalidate(['networks', 'ra'])
+          } else if (ev.type.startsWith('device.')) {
+            scheduleInvalidate(['devices', 'discovered', 'groups'])
+          } else if (
+            ev.type.startsWith('monitor.') ||
+            ev.type.startsWith('traffic.') ||
+            ev.type.startsWith('wan.')
+          ) {
             scheduleInvalidate(['monitor'])
           } else if (ev.type.startsWith('config.') || ev.type.startsWith('state.')) {
             scheduleInvalidate([
@@ -185,6 +214,8 @@ export function useShepherdLiveSync(enabled: boolean) {
               'groups',
               'dns',
               'topology',
+              'alerts',
+              'reconcile',
               'revisions',
               'audit',
               'state',
@@ -201,8 +232,15 @@ export function useShepherdLiveSync(enabled: boolean) {
     connect()
     return () => {
       closed = true
-      if (retryTimer !== null) window.clearTimeout(retryTimer)
-      if (flushTimer.current !== null) window.clearTimeout(flushTimer.current)
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer)
+        retryTimer = null
+      }
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current)
+        flushTimer.current = null
+      }
+      pending.clear()
       ws?.close()
     }
   }, [enabled, setConnected, setLastEvent, setLiveDNS])

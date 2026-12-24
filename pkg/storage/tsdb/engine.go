@@ -1,10 +1,12 @@
 package tsdb
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +60,7 @@ type Engine struct {
 	dir      string
 	maxBytes int64
 	tiers    map[string]*tier
+	evictMu  sync.Mutex
 }
 
 func defaultPartitionSeconds(res string) int64 {
@@ -114,6 +117,7 @@ func openTier(dir, name string, partSec int64) (*tier, error) {
 	}
 
 	var blocks []*blockMeta
+	var maxSeq uint64
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -125,6 +129,9 @@ func openTier(dir, name string, partSec int64) (*tier, error) {
 		}
 		if !strings.HasSuffix(e.Name(), ".tsb") {
 			continue
+		}
+		if seq := parseSeqSuffix(e.Name(), ".tsb"); seq > maxSeq {
+			maxSeq = seq
 		}
 		bm, err := openBlockMeta(full)
 		if err != nil {
@@ -141,8 +148,11 @@ func openTier(dir, name string, partSec int64) (*tier, error) {
 	})
 
 	walPath := filepath.Join(dir, "head.wal")
-	replayed, err := replayWAL(walPath)
+	replayed, validOff, err := replayWAL(walPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := truncateAndSyncWAL(walPath, validOff); err != nil {
 		return nil, err
 	}
 	wal, err := openWAL(walPath)
@@ -151,12 +161,13 @@ func openTier(dir, name string, partSec int64) (*tier, error) {
 	}
 
 	t := &tier{
-		name:   name,
-		dir:    dir,
+		name:    name,
+		dir:     dir,
 		partSec: partSec,
-		wal:    wal,
-		head:   make(map[seriesKey][]sample),
-		blocks: blocks,
+		wal:     wal,
+		head:    make(map[seriesKey][]sample),
+		blocks:  blocks,
+		seq:     maxSeq,
 	}
 	for _, p := range replayed {
 		ts := p.Timestamp.UTC().Unix()
@@ -250,6 +261,9 @@ func (e *Engine) Query(resolution, series, label string, from, to time.Time) ([]
 		}
 		resMap, err := queryBlock(bm, series, label, fromTS, toTS)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, err
 		}
 		for k, pts := range resMap {
@@ -377,6 +391,7 @@ func (t *tier) flushLocked(flushActive bool) error {
 	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
 
 	flushed := make(map[int64]struct{}, len(pids))
+	var flushErr error
 	for _, pid := range pids {
 		partData := byPart[pid]
 		var minTS, maxTS int64 = 1<<62 - 1, -(1 << 62)
@@ -394,10 +409,14 @@ func (t *tier) flushLocked(flushActive bool) error {
 		fname := fmt.Sprintf("%012d-%012d-%06d.tsb", minTS, maxTS, t.seq)
 		bm, err := writeBlock(filepath.Join(t.dir, fname), partData)
 		if err != nil {
-			return err
+			flushErr = err
+			break
 		}
 		t.blocks = append(t.blocks, bm)
 		flushed[pid] = struct{}{}
+	}
+	if len(flushed) == 0 {
+		return flushErr
 	}
 
 	sort.Slice(t.blocks, func(i, j int) bool {
@@ -427,7 +446,11 @@ func (t *tier) flushLocked(flushActive bool) error {
 		}
 	}
 	t.head = newHead
-	return t.wal.reset(remaining)
+	walErr := t.wal.reset(remaining)
+	if flushErr != nil {
+		return flushErr
+	}
+	return walErr
 }
 
 // Prune drops expired immutable .tsb blocks in O(1) via os.Remove and trims expired head samples.
@@ -493,22 +516,71 @@ func (e *Engine) EnforceMaxBytes(maxBytes int64) (int, error) {
 		return 0, nil
 	}
 
+	e.evictMu.Lock()
+	defer e.evictMu.Unlock()
+
 	evicted := 0
 	for _, res := range []string{Resolution10s, Resolution1m, Resolution1h} {
-		if e.DiskUsageBytes() <= maxBytes {
-			break
-		}
+		otherBytes := e.diskUsageExcluding(res)
 		t := e.tiers[res]
 		t.mu.Lock()
-		for len(t.blocks) > 0 && e.diskUsageExcluding(res)+t.diskBytesLocked() > maxBytes {
+		for len(t.blocks) > 0 && otherBytes+t.diskBytesLocked() > maxBytes {
 			oldest := t.blocks[0]
 			_ = os.Remove(oldest.Path)
 			t.blocks = t.blocks[1:]
 			evicted++
 		}
 		t.mu.Unlock()
+		if e.DiskUsageBytes() <= maxBytes {
+			break
+		}
 	}
 	return evicted, nil
+}
+
+// MaxTimestamp returns the highest sample timestamp present in the given resolution tier
+// across both immutable blocks and the in-memory head.
+func (e *Engine) MaxTimestamp(resolution string) (time.Time, bool) {
+	t, err := e.tier(resolution)
+	if err != nil {
+		return time.Time{}, false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	var maxTS int64
+	found := false
+	for _, bm := range t.blocks {
+		if !found || bm.MaxTS > maxTS {
+			maxTS = bm.MaxTS
+			found = true
+		}
+	}
+	for _, pts := range t.head {
+		for _, p := range pts {
+			if !found || p.TS > maxTS {
+				maxTS = p.TS
+				found = true
+			}
+		}
+	}
+	if !found {
+		return time.Time{}, false
+	}
+	return unixTimeUTC(maxTS), true
+}
+
+func parseSeqSuffix(name, ext string) uint64 {
+	base := strings.TrimSuffix(name, ext)
+	idx := strings.LastIndexByte(base, '-')
+	if idx < 0 || idx+1 >= len(base) {
+		return 0
+	}
+	seq, err := strconv.ParseUint(base[idx+1:], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return seq
 }
 
 func (t *tier) diskBytesLocked() int64 {

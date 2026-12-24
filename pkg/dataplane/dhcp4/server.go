@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,8 +241,13 @@ func (s *Server) reconcileListeners(ctx context.Context) {
 	// Start listeners for newly added or enabled DHCPv4 interfaces
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(dhcpv4.ServerPort))
 	for iface := range desired {
-		if _, exists := s.listeners[iface]; exists {
-			continue
+		if existing, exists := s.listeners[iface]; exists {
+			select {
+			case <-existing.done:
+				delete(s.listeners, iface)
+			default:
+				continue
+			}
 		}
 		pc, err := s.openPacketConn(ctx, iface, addr)
 		if err != nil {
@@ -257,8 +263,7 @@ func (s *Server) reconcileListeners(ctx context.Context) {
 		s.wg.Add(1)
 		go func(l *ifaceListener) {
 			defer s.wg.Done()
-			defer close(l.done)
-			s.serveConn(ctx, l.iface, l.conn)
+			s.serveConn(ctx, l)
 		}(ln)
 		s.logger.Info("dhcp4 listener started", "iface", iface, "addr", pc.LocalAddr().String())
 	}
@@ -331,8 +336,22 @@ func enableBroadcast(pc net.PacketConn) {
 	})
 }
 
-func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketConn) {
+func (s *Server) serveConn(ctx context.Context, l *ifaceListener) {
+	iface := l.iface
+	conn := l.conn
+	defer func() {
+		// Close l.done before acquiring reconcileMu so reconcileListeners/closeAllListeners
+		// waiting on <-l.done while holding reconcileMu can never deadlock.
+		close(l.done)
+		s.reconcileMu.Lock()
+		if cur, ok := s.listeners[iface]; ok && cur == l {
+			delete(s.listeners, iface)
+		}
+		s.reconcileMu.Unlock()
+	}()
+
 	buf := make([]byte, 4096)
+	var backoff time.Duration
 	for {
 		n, peer, err := conn.ReadFrom(buf)
 		if err != nil {
@@ -343,12 +362,31 @@ func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketCon
 				return
 			default:
 			}
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EBADF) {
 				return
 			}
-			s.logger.Debug("dhcp4 read exited", "iface", iface, "err", err)
-			return
+			if backoff == 0 {
+				backoff = 50 * time.Millisecond
+			} else if backoff < time.Second {
+				backoff *= 2
+				if backoff > time.Second {
+					backoff = time.Second
+				}
+			}
+			s.logger.Warn("dhcp4 transient read error; backing off", "iface", iface, "backoff", backoff, "err", err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-s.stopCh:
+				timer.Stop()
+				return
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		backoff = 0
 		req, err := dhcpv4.FromBytes(buf[:n])
 		if err != nil {
 			s.logger.Debug("dhcp4 parse failed", "iface", iface, "err", err)
@@ -362,7 +400,7 @@ func (s *Server) serveConn(ctx context.Context, iface string, conn net.PacketCon
 	}
 }
 
-func replyDestination(peer net.Addr, req *dhcpv4.DHCPv4) net.Addr {
+func replyDestination(peer net.Addr, req, resp *dhcpv4.DHCPv4) net.Addr {
 	// RFC 2131 §4.1: relayed requests always return to giaddr:67.
 	if req.GatewayIPAddr != nil && !req.GatewayIPAddr.IsUnspecified() {
 		return &net.UDPAddr{IP: req.GatewayIPAddr, Port: dhcpv4.ServerPort}
@@ -372,6 +410,11 @@ func replyDestination(peer net.Addr, req *dhcpv4.DHCPv4) net.Addr {
 	if upeer, ok := peer.(*net.UDPAddr); ok && upeer.IP != nil &&
 		(upeer.IP.IsLoopback() || (upeer.Port != 0 && upeer.Port != dhcpv4.ClientPort)) {
 		return upeer
+	}
+
+	// RFC 2131 §4.1: DHCPNAK with giaddr == 0 MUST always be broadcast to 255.255.255.255:68.
+	if resp != nil && resp.MessageType() == dhcpv4.MessageTypeNak {
+		return &net.UDPAddr{IP: net.IPv4bcast, Port: dhcpv4.ClientPort}
 	}
 
 	// Unconfigured client (ciaddr == 0.0.0.0) or explicit Broadcast flag -> 255.255.255.255:68.
@@ -384,7 +427,7 @@ func replyDestination(peer net.Addr, req *dhcpv4.DHCPv4) net.Addr {
 }
 
 func (s *Server) writeReply(conn net.PacketConn, iface string, peer net.Addr, req, resp *dhcpv4.DHCPv4) {
-	dest := replyDestination(peer, req)
+	dest := replyDestination(peer, req, resp)
 	if _, err := conn.WriteTo(resp.ToBytes(), dest); err != nil {
 		s.logger.Debug("dhcp4 write response failed", "iface", iface, "dest", dest, "err", err)
 	}
@@ -433,6 +476,10 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 		return resp
 
 	case dhcpv4.MessageTypeRequest:
+		// RFC 2131 §4.3.2: if client selected a different server via Option 54, ignore silently.
+		if srvID := req.ServerIdentifier(); srvID != nil && !srvID.IsUnspecified() && !srvID.Equal(gwIP) {
+			return nil
+		}
 		reqIP := req.RequestedIPAddress()
 		if reqIP == nil || reqIP.IsUnspecified() {
 			reqIP = req.ClientIPAddr
@@ -529,12 +576,36 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 		return nil
 
 	case dhcpv4.MessageTypeDecline:
+		if srvID := req.ServerIdentifier(); srvID != nil && !srvID.IsUnspecified() && !srvID.Equal(gwIP) {
+			return nil
+		}
 		ip := req.RequestedIPAddress()
-		if ip != nil && !ip.IsUnspecified() {
-			s.mu.Lock()
-			s.declined[ip.String()] = time.Now().UTC().Add(30 * time.Minute)
-			delete(s.leases, ip.String())
-			s.mu.Unlock()
+		if ip == nil || ip.IsUnspecified() {
+			return nil
+		}
+		addr, ok := netip.AddrFromSlice(ip.To4())
+		if !ok || !pfx.Contains(addr) {
+			return nil
+		}
+		ipStr := addr.String()
+		var declinedLease model.Lease
+		var matched bool
+		s.mu.Lock()
+		if l, exists := s.leases[ipStr]; exists && l.NetworkID == netCfg.ID && l.MAC == mac {
+			declinedLease = l
+			declinedLease.State = "declined"
+			delete(s.leases, ipStr)
+			s.declined[ipStr] = time.Now().UTC().Add(30 * time.Minute)
+			matched = true
+		}
+		s.mu.Unlock()
+		if matched {
+			if s.stores != nil {
+				_ = s.stores.Telemetry.DeleteLeaseByIP(ctx, ipStr)
+			}
+			if s.bus != nil {
+				s.bus.Publish(bus.Event{Type: bus.EventLeaseReleased, Payload: declinedLease})
+			}
 		}
 		return nil
 
@@ -693,7 +764,7 @@ func (s *Server) selectIP(netCfg model.Network, pfx netip.Prefix, mac string, de
 			for _, pool := range matchingPools {
 				sA, e1 := netip.ParseAddr(pool.Start)
 				eA, e2 := netip.ParseAddr(pool.End)
-				if e1 == nil && e2 == nil && req32 >= ip4ToUint32(sA) && req32 <= ip4ToUint32(eA) {
+				if e1 == nil && e2 == nil && sA.Is4() && eA.Is4() && req32 >= ip4ToUint32(sA) && req32 <= ip4ToUint32(eA) {
 					if isAvailable(reqAddr.String(), requested.To4()) {
 						return requested.To4(), pool.Name, false, true
 					}
@@ -702,7 +773,7 @@ func (s *Server) selectIP(netCfg model.Network, pfx netip.Prefix, mac string, de
 		}
 	}
 
-	// 4. Reuse existing lease for this MAC if it falls in a matching pool
+	// 4. Reuse existing lease for this MAC if it falls in a matching pool and is still available
 	for ipStr, l := range s.leases {
 		if l.MAC == mac && l.NetworkID == netCfg.ID && l.State == "active" {
 			if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is4() {
@@ -710,8 +781,10 @@ func (s *Server) selectIP(netCfg model.Network, pfx netip.Prefix, mac string, de
 				for _, pool := range matchingPools {
 					sA, e1 := netip.ParseAddr(pool.Start)
 					eA, e2 := netip.ParseAddr(pool.End)
-					if e1 == nil && e2 == nil && v >= ip4ToUint32(sA) && v <= ip4ToUint32(eA) {
-						return net.ParseIP(ipStr).To4(), pool.Name, false, true
+					if e1 == nil && e2 == nil && sA.Is4() && eA.Is4() && v >= ip4ToUint32(sA) && v <= ip4ToUint32(eA) {
+						if ip4 := net.ParseIP(ipStr).To4(); ip4 != nil && isAvailable(ipStr, ip4) {
+							return ip4, pool.Name, false, true
+						}
 					}
 				}
 			}
@@ -722,7 +795,7 @@ func (s *Server) selectIP(netCfg model.Network, pfx netip.Prefix, mac string, de
 	for _, pool := range matchingPools {
 		sA, e1 := netip.ParseAddr(pool.Start)
 		eA, e2 := netip.ParseAddr(pool.End)
-		if e1 != nil || e2 != nil {
+		if e1 != nil || e2 != nil || !sA.Is4() || !eA.Is4() {
 			continue
 		}
 		start32 := ip4ToUint32(sA)
@@ -971,6 +1044,11 @@ func (s *Server) expireLeases(ctx context.Context) {
 			l.State = "expired"
 			s.leases[ip] = l
 			expired = append(expired, l)
+		}
+	}
+	for ip, until := range s.declined {
+		if now.After(until) {
+			delete(s.declined, ip)
 		}
 	}
 	s.mu.Unlock()

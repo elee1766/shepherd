@@ -30,6 +30,7 @@ type ServeOptions struct {
 	Version            string
 	DataDir            string
 	ListenAddr         string
+	PidFile            string
 	SecureCookies      bool
 	DisableDataplane   bool
 	TrustedProxyCIDR   string
@@ -70,6 +71,7 @@ type serverFlags struct {
 type serveCmd struct {
 	DataDir            string `name:"data-dir" env:"SHEPHERD_DATA_DIR" default:"./data" help:"Directory for SQLite databases and caches."`
 	Listen             string `name:"listen" env:"SHEPHERD_LISTEN" default:"127.0.0.1:8080" help:"HTTP API & Web UI listen address."`
+	PidFile            string `name:"pidfile" env:"SHEPHERD_PIDFILE" help:"Optional path to PID file updated atomically across zero-downtime upgrades."`
 	SecureCookies      bool   `name:"secure-cookies" help:"Set Secure flag on session cookies."`
 	NoDataplane        bool   `name:"no-dataplane" help:"Disable binding low-level DNS/DHCP/RA network sockets (for API/UI-only or shadow mode)."`
 	TrustedProxy       string `name:"trusted-proxy" env:"SHEPHERD_TRUSTED_PROXY" help:"Comma-separated trusted proxy CIDRs (e.g. 127.0.0.1/8)."`
@@ -88,6 +90,7 @@ func (c *serveCmd) Run(r *runtimeContext) error {
 		Version:            r.version,
 		DataDir:            c.DataDir,
 		ListenAddr:         c.Listen,
+		PidFile:            c.PidFile,
 		SecureCookies:      c.SecureCookies,
 		DisableDataplane:   c.NoDataplane,
 		TrustedProxyCIDR:   c.TrustedProxy,
@@ -512,6 +515,16 @@ func readStateFile(path string) (*model.DesiredState, error) {
 	}
 	var st model.DesiredState
 	if strings.HasSuffix(strings.ToLower(path), ".json") {
+		// Unwrap optional {"revision_id": ..., "state": DesiredState} envelope from `shepherd export --format json`.
+		var envelope struct {
+			State json.RawMessage `json:"state"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err == nil {
+			trimmed := bytes.TrimSpace(envelope.State)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				raw = trimmed
+			}
+		}
 		if err := json.Unmarshal(raw, &st); err != nil {
 			return nil, err
 		}
