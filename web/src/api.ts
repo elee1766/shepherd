@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from 'react'
 import createClient from 'openapi-fetch'
 import type { components, paths } from './schema'
 
@@ -201,10 +200,12 @@ export const api = {
     logout: () => unwrap(apiClient.POST('/api/v1/auth/logout')),
     listUsers: () => unwrap(apiClient.GET('/api/v1/auth/users')),
     createUser: (body: CreateUserRequest) => unwrap(apiClient.POST('/api/v1/auth/users', { body })),
-    deleteUser: (id: string) => unwrap(apiClient.DELETE('/api/v1/auth/users/{id}', { params: { path: { id } } })),
+    deleteUser: (id: string) =>
+      unwrap(apiClient.DELETE('/api/v1/auth/users/{id}', { params: { path: { id } } })),
     listTokens: () => unwrap(apiClient.GET('/api/v1/auth/tokens')),
     createToken: (body: CreateTokenRequest) => unwrap(apiClient.POST('/api/v1/auth/tokens', { body })),
-    deleteToken: (id: string) => unwrap(apiClient.DELETE('/api/v1/auth/tokens/{id}', { params: { path: { id } } })),
+    deleteToken: (id: string) =>
+      unwrap(apiClient.DELETE('/api/v1/auth/tokens/{id}', { params: { path: { id } } })),
   },
 
   alerts: {
@@ -239,7 +240,8 @@ export const api = {
     create: (body: DeviceGroup) => unwrap(apiClient.POST('/api/v1/groups', { body })),
     update: (name: string, body: DeviceGroup) =>
       unwrap(apiClient.PUT('/api/v1/groups/{name}', { params: { path: { name } }, body })),
-    delete: (name: string) => unwrap(apiClient.DELETE('/api/v1/groups/{name}', { params: { path: { name } } })),
+    delete: (name: string) =>
+      unwrap(apiClient.DELETE('/api/v1/groups/{name}', { params: { path: { name } } })),
   },
 
   networks: {
@@ -258,7 +260,8 @@ export const api = {
     list: (query?: { family?: number; active?: string }) =>
       unwrap(apiClient.GET('/api/v1/leases', { params: { query } })),
     revoke: (ip: string) => unwrap(apiClient.DELETE('/api/v1/leases/{ip}', { params: { path: { ip } } })),
-    makeStatic: (ip: string) => unwrap(apiClient.POST('/api/v1/leases/{ip}/make-static', { params: { path: { ip } } })),
+    makeStatic: (ip: string) =>
+      unwrap(apiClient.POST('/api/v1/leases/{ip}/make-static', { params: { path: { ip } } })),
   },
 
   ra: {
@@ -308,13 +311,8 @@ export const api = {
   },
 
   metrics: {
-    query: (query: {
-      series: string
-      resolution?: string
-      label?: string
-      from?: string
-      to?: string
-    }) => unwrap(apiClient.GET('/api/v1/metrics/query', { params: { query } })),
+    query: (query: { series: string; resolution?: string; label?: string; from?: string; to?: string }) =>
+      unwrap(apiClient.GET('/api/v1/metrics/query', { params: { query } })),
   },
 
   topology: {
@@ -359,7 +357,8 @@ export const api = {
     get: (id: number) => unwrap(apiClient.GET('/api/v1/revisions/{id}', { params: { path: { id } } })),
     diff: (id: number, query?: { against?: string }) =>
       unwrap(apiClient.GET('/api/v1/revisions/{id}/diff', { params: { path: { id }, query } })),
-    rollback: (id: number) => unwrap(apiClient.POST('/api/v1/revisions/{id}/rollback', { params: { path: { id } } })),
+    rollback: (id: number) =>
+      unwrap(apiClient.POST('/api/v1/revisions/{id}/rollback', { params: { path: { id } } })),
   },
 
   // Raw fetch strictly for non-JSON YAML state and binary backup endpoints
@@ -435,7 +434,8 @@ export const api = {
 
   system: {
     upgradeStatus: () => unwrap(apiClient.GET('/api/v1/system/upgrade')),
-    triggerUpgrade: (body?: TriggerUpgradeRequest) => unwrap(apiClient.POST('/api/v1/system/upgrade', { body })),
+    triggerUpgrade: (body?: TriggerUpgradeRequest) =>
+      unwrap(apiClient.POST('/api/v1/system/upgrade', { body })),
     compact: () => unwrap(apiClient.POST('/api/v1/system/compact')),
     async downloadBackup(): Promise<{ blob: Blob; filename: string }> {
       const res = await fetch('/api/v1/system/backup', { credentials: 'include' })
@@ -456,48 +456,6 @@ export const api = {
       return { blob, filename }
     },
   },
-}
-
-export function useShepherdWS(enabled: boolean, onEvent: (ev: WSEvent) => void) {
-  const [connected, setConnected] = useState(false)
-  const cbRef = useRef(onEvent)
-  cbRef.current = onEvent
-
-  useEffect(() => {
-    if (!enabled) return
-    let ws: WebSocket | null = null
-    let timer: number | null = null
-    let closed = false
-
-    const connect = () => {
-      if (closed) return
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/ws`)
-      ws.onopen = () => setConnected(true)
-      ws.onclose = () => {
-        setConnected(false)
-        if (!closed) {
-          timer = window.setTimeout(connect, 2500)
-        }
-      }
-      ws.onerror = () => ws?.close()
-      ws.onmessage = (e) => {
-        try {
-          cbRef.current(JSON.parse(e.data) as WSEvent)
-        } catch {
-          // ignore non-json
-        }
-      }
-    }
-    connect()
-    return () => {
-      closed = true
-      if (timer) window.clearTimeout(timer)
-      ws?.close()
-    }
-  }, [enabled])
-
-  return connected
 }
 
 export function formatBps(bps?: number): string {

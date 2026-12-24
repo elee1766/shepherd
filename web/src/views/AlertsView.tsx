@@ -1,413 +1,779 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   Bell,
+  BellOff,
   Check,
   CheckCircle2,
   ClipboardList,
+  ExternalLink,
   RefreshCw,
+  RotateCcw,
   Save,
-  Search,
+  ShieldAlert,
   Sliders,
+  X,
 } from 'lucide-react'
-import { AlertRecord, AlertsConfig, AuditEntry, api, getErrorMessage, timeAgo } from '../api'
+import React, { useCallback, useMemo, useState } from 'react'
+import { useParams } from 'wouter'
+import { api, getErrorMessage, timeAgo, type AlertRecord, type AlertsConfig, type AuditEntry } from '../api'
+import { DataTable, type UniFiColumnDef } from '../components/ui/DataTable'
+import {
+  InspectorDrawer,
+  MetricTile,
+  Panel,
+  SegmentedTabs,
+  StatusPill,
+} from '../components/ui/UniFiPrimitives'
+import { qk, queryClient } from '../state/queries'
+import { navigateTo } from '../state/router'
 
-interface AlertsViewProps {
-  refreshTick: number
-  onAlertsChanged?: () => void
+type AlertsTab = 'alerts' | 'rules' | 'audit'
+type SeverityFilter = 'all' | 'critical' | 'warning' | 'info'
+
+const VALID_TABS: readonly AlertsTab[] = ['alerts', 'rules', 'audit']
+const SEVERITIES: readonly SeverityFilter[] = ['all', 'critical', 'warning', 'info']
+
+function isValidTab(value?: string): value is AlertsTab {
+  return Boolean(value && (VALID_TABS as readonly string[]).includes(value))
 }
 
-type AlertsTab = 'feed' | 'rules' | 'audit'
+function severityTone(severity: string): 'danger' | 'warn' | 'accent' | 'neutral' {
+  switch (severity) {
+    case 'critical':
+      return 'danger'
+    case 'warning':
+      return 'warn'
+    case 'info':
+      return 'accent'
+    default:
+      return 'neutral'
+  }
+}
 
-export function AlertsView({ refreshTick, onAlertsChanged }: AlertsViewProps) {
-  const [subTab, setSubTab] = useState<AlertsTab>('feed')
+function auditActionTone(action: string): 'danger' | 'ok' | 'accent' | 'neutral' {
+  const lower = action.toLowerCase()
+  if (lower.includes('delete') || lower.includes('revoke') || lower.includes('reject')) return 'danger'
+  if (lower.includes('create') || lower.includes('approve') || lower.includes('setup')) return 'ok'
+  return 'accent'
+}
+
+const RULE_TOGGLES: readonly {
+  key: keyof Pick<
+    AlertsConfig,
+    | 'notify_unknown_device'
+    | 'notify_watched_offline'
+    | 'notify_dns_upstream_down'
+    | 'notify_wan_down'
+    | 'notify_wan_ip_change'
+    | 'notify_prefix_change'
+  >
+  title: string
+  description: string
+}[] = [
+  {
+    key: 'notify_unknown_device',
+    title: 'New Unknown Device',
+    description: 'Alert when an unregistered MAC joins the LAN',
+  },
+  {
+    key: 'notify_watched_offline',
+    title: 'Watched Device Offline',
+    description: 'Alert when a watched device stops responding',
+  },
+  {
+    key: 'notify_dns_upstream_down',
+    title: 'DNS Upstream Degraded',
+    description: 'Alert when a configured upstream fails health checks',
+  },
+  {
+    key: 'notify_wan_down',
+    title: 'WAN Link Down',
+    description: 'Alert on sustained WAN connectivity loss',
+  },
+  {
+    key: 'notify_wan_ip_change',
+    title: 'WAN Public IP Changed',
+    description: 'Alert when ISP assigns a new WAN IPv4/IPv6',
+  },
+  {
+    key: 'notify_prefix_change',
+    title: 'IPv6 PD Prefix Rotated',
+    description: 'Alert when ISP delegates a new IPv6 /64 prefix',
+  },
+]
+
+export function AlertsView() {
+  const params = useParams<{ tab?: string }>()
+  const activeTab: AlertsTab = isValidTab(params.tab) ? params.tab : 'alerts'
+
   const [onlyUnacked, setOnlyUnacked] = useState(true)
-  const [severityFilter, setSeverityFilter] = useState('all')
-  const [auditSearch, setAuditSearch] = useState('')
-
-  const [alerts, setAlerts] = useState<AlertRecord[]>([])
-  const [config, setConfig] = useState<AlertsConfig | null>(null)
-  const [audit, setAudit] = useState<AuditEntry[]>([])
-
-  const [loading, setLoading] = useState(true)
-  const [ackingId, setAckingId] = useState<string | null>(null)
-  const [savingConfig, setSavingConfig] = useState(false)
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all')
+  const [selectedAlert, setSelectedAlert] = useState<AlertRecord | null>(null)
+  const [configDraft, setConfigDraft] = useState<AlertsConfig | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg)
-    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3000)
-  }
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200)
+  }, [])
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [alRes, cfgRes, audRes] = await Promise.all([
-        api.alerts.list({ limit: 150, unacked: onlyUnacked }),
-        api.alerts.getConfig(),
-        api.audit.list({ limit: 150 }),
-      ])
-      setAlerts(Array.isArray(alRes) ? alRes : [])
-      setConfig(cfgRes || null)
-      setAudit(Array.isArray(audRes) ? audRes : [])
-      setError(null)
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to load alerts & audit log'))
-    } finally {
-      setLoading(false)
-    }
-  }, [onlyUnacked])
+  const switchTab = useCallback((next: AlertsTab) => {
+    navigateTo(`/alerts/${next}`, { replace: true })
+  }, [])
 
-  useEffect(() => {
-    loadAll()
-  }, [loadAll, refreshTick])
+  // --- Queries ---
+  const alertsQuery = useQuery({
+    queryKey: qk.alerts({ unacked: onlyUnacked, limit: 200 }),
+    queryFn: () => api.alerts.list({ unacked: onlyUnacked, limit: 200 }),
+  })
+
+  const configQuery = useQuery({
+    queryKey: qk.alertsConfig,
+    queryFn: () => api.alerts.getConfig(),
+  })
+
+  const auditQuery = useQuery({
+    queryKey: qk.audit(200),
+    queryFn: () => api.audit.list({ limit: 200 }),
+  })
+
+  const alerts = useMemo(() => alertsQuery.data ?? [], [alertsQuery.data])
+  const auditEntries = useMemo(() => auditQuery.data ?? [], [auditQuery.data])
+  const configForm = configDraft ?? configQuery.data ?? null
 
   const filteredAlerts = useMemo(() => {
-    return alerts.filter((a) => (severityFilter === 'all' ? true : a.severity === severityFilter))
+    if (severityFilter === 'all') return alerts
+    return alerts.filter((a) => a.severity === severityFilter)
   }, [alerts, severityFilter])
 
-  const filteredAudit = useMemo(() => {
-    const q = auditSearch.trim().toLowerCase()
-    if (!q) return audit
-    return audit.filter(
-      (e) =>
-        e.actor.toLowerCase().includes(q) ||
-        e.action.toLowerCase().includes(q) ||
-        e.target.toLowerCase().includes(q) ||
-        (e.detail || '').toLowerCase().includes(q),
-    )
-  }, [audit, auditSearch])
+  // Keep drawer synced with latest query data if alert is still in list
+  const inspectedAlert = useMemo(() => {
+    if (!selectedAlert) return null
+    return alerts.find((a) => a.id === selectedAlert.id) ?? selectedAlert
+  }, [selectedAlert, alerts])
 
-  const ackAlert = async (id: string) => {
-    setAckingId(id)
-    try {
-      await api.alerts.ack(id)
-      await loadAll()
-      onAlertsChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to acknowledge alert'))
-    } finally {
-      setAckingId(null)
-    }
-  }
+  // --- Mutations ---
+  const ackMutation = useMutation({
+    mutationFn: (id: string) => api.alerts.ack(id),
+    onSuccess: (_data, id) => {
+      setError(null)
+      setSelectedAlert((cur) =>
+        cur && cur.id === id ? { ...cur, acknowledged_at: new Date().toISOString() } : cur,
+      )
+      void queryClient.invalidateQueries({ queryKey: ['alerts'] })
+      showToast('Alert acknowledged')
+    },
+    onError: (err) => setError(getErrorMessage(err, 'Failed to acknowledge alert')),
+  })
 
-  const saveConfig = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!config) return
-    setSavingConfig(true)
-    setError(null)
-    try {
-      await api.alerts.updateConfig({
-        ...config,
-        dhcp_pool_warn_pct: Number(config.dhcp_pool_warn_pct) || 80,
-        wan_latency_warn_ms: Number(config.wan_latency_warn_ms) || 150,
-        cooldown_sec: Number(config.cooldown_sec) || 300,
-        db_quota_warn_mb: Number(config.db_quota_warn_mb) || 1024,
-      })
+  const updateConfigMutation = useMutation({
+    mutationFn: (body: AlertsConfig) => api.alerts.updateConfig(body),
+    onSuccess: () => {
+      setError(null)
+      setConfigDraft(null)
+      void queryClient.invalidateQueries({ queryKey: qk.alertsConfig })
       showToast('Alert rules and thresholds saved')
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to save alert rules'))
-    } finally {
-      setSavingConfig(false)
-    }
+    },
+    onError: (err) => setError(getErrorMessage(err, 'Failed to save alert rules')),
+  })
+
+  const patchConfig = (patch: Partial<AlertsConfig>) => {
+    if (!configForm) return
+    setConfigDraft({ ...configForm, ...patch })
   }
+
+  const handleSaveConfig = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!configForm) return
+    updateConfigMutation.mutate({
+      ...configForm,
+      dhcp_pool_warn_pct: Number(configForm.dhcp_pool_warn_pct) || 80,
+      wan_latency_warn_ms: Number(configForm.wan_latency_warn_ms) || 150,
+      cooldown_sec: Math.max(0, Number(configForm.cooldown_sec) || 0),
+      db_quota_warn_mb: Number(configForm.db_quota_warn_mb) || 1024,
+    })
+  }
+
+  // --- Table Columns ---
+  const alertColumns = useMemo<UniFiColumnDef<AlertRecord>[]>(
+    () => [
+      {
+        accessorKey: 'severity',
+        header: 'Severity',
+        cell: ({ row }) => (
+          <StatusPill tone={severityTone(row.original.severity)} dot>
+            <span className="uppercase">{row.original.severity}</span>
+          </StatusPill>
+        ),
+      },
+      {
+        id: 'title',
+        header: 'Title / Message',
+        accessorFn: (a) => `${a.title} ${a.message} ${a.entity_key || ''}`.trim(),
+        cell: ({ row }) => {
+          const a = row.original
+          return (
+            <div className="max-w-md min-w-[200px]">
+              <div className="truncate font-medium text-ink">{a.title}</div>
+              <div className="mt-0.5 truncate text-[11px] text-ink-secondary" title={a.message}>
+                {a.message}
+              </div>
+            </div>
+          )
+        },
+      },
+      {
+        accessorKey: 'rule',
+        header: 'Rule',
+        cell: ({ row }) => (
+          <span className="rounded border border-line bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
+            {row.original.rule}
+          </span>
+        ),
+      },
+      {
+        accessorKey: 'created_at',
+        header: 'Time',
+        cell: ({ row }) => (
+          <span
+            className="whitespace-nowrap text-[11px] text-ink-secondary tabular-nums"
+            title={new Date(row.original.created_at).toLocaleString()}
+          >
+            {timeAgo(row.original.created_at)}
+          </span>
+        ),
+      },
+      {
+        id: 'status',
+        header: 'Status',
+        accessorFn: (a) => (a.resolved_at ? 'resolved' : a.acknowledged_at ? 'acknowledged' : 'unacked'),
+        cell: ({ row }) => {
+          const a = row.original
+          if (a.resolved_at) {
+            return (
+              <StatusPill tone="accent" dot>
+                Resolved
+              </StatusPill>
+            )
+          }
+          if (a.acknowledged_at) {
+            return (
+              <StatusPill tone="ok" dot>
+                Acked
+              </StatusPill>
+            )
+          }
+          return (
+            <StatusPill tone="warn" dot>
+              Unacked
+            </StatusPill>
+          )
+        },
+      },
+      {
+        id: 'ack_action',
+        header: '',
+        enableSorting: false,
+        enableGlobalFilter: false,
+        cell: ({ row }) => {
+          const a = row.original
+          if (a.acknowledged_at) {
+            return (
+              <span className="text-[11px] text-ink-muted tabular-nums">{timeAgo(a.acknowledged_at)}</span>
+            )
+          }
+          const isPending = ackMutation.isPending && ackMutation.variables === a.id
+          return (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={isPending}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  ackMutation.mutate(a.id)
+                }}
+                className="btn-secondary px-2.5 py-1 text-[11px]"
+              >
+                <Check className="h-3 w-3 text-ok" />
+                {isPending ? 'Acking...' : 'Ack'}
+              </button>
+            </div>
+          )
+        },
+      },
+    ],
+    [ackMutation],
+  )
+
+  const auditColumns = useMemo<UniFiColumnDef<AuditEntry>[]>(
+    () => [
+      {
+        accessorKey: 'created_at',
+        header: 'Time',
+        cell: ({ row }) => (
+          <div className="whitespace-nowrap tabular-nums">
+            <div className="font-mono text-[11px] text-ink">
+              {new Date(row.original.created_at).toLocaleString()}
+            </div>
+            <div className="text-[10px] text-ink-muted">{timeAgo(row.original.created_at)}</div>
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'actor',
+        header: 'Actor',
+        cell: ({ row }) => <span className="font-medium text-ink">{row.original.actor}</span>,
+      },
+      {
+        accessorKey: 'action',
+        header: 'Action',
+        cell: ({ row }) => (
+          <StatusPill tone={auditActionTone(row.original.action)}>
+            <span className="font-mono">{row.original.action}</span>
+          </StatusPill>
+        ),
+      },
+      {
+        accessorKey: 'target',
+        header: 'Target',
+        cell: ({ row }) => (
+          <span
+            className="block max-w-[220px] truncate font-mono text-ink-secondary"
+            title={row.original.target}
+          >
+            {row.original.target}
+          </span>
+        ),
+      },
+      {
+        accessorKey: 'detail',
+        header: 'Detail',
+        cell: ({ row }) => (
+          <span className="block max-w-md truncate text-ink-secondary" title={row.original.detail || ''}>
+            {row.original.detail || '—'}
+          </span>
+        ),
+      },
+    ],
+    [],
+  )
+
+  const criticalCount = alerts.filter((a) => a.severity === 'critical').length
+  const warningCount = alerts.filter((a) => a.severity === 'warning').length
+  const unackedInView = alerts.filter((a) => !a.acknowledged_at).length
+
+  const loadError =
+    error ||
+    (alertsQuery.isError ? getErrorMessage(alertsQuery.error, 'Failed to load alerts') : null) ||
+    (configQuery.isError ? getErrorMessage(configQuery.error, 'Failed to load alert rules') : null) ||
+    (auditQuery.isError ? getErrorMessage(auditQuery.error, 'Failed to load audit log') : null)
 
   return (
     <div className="space-y-4">
-      {error && (
-        <div className="flex items-center justify-between rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
-          <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-xs underline">
-            Dismiss
+      {loadError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger/10 px-4 py-2.5 text-xs text-danger">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="rounded p-0.5 text-danger hover:bg-danger/15 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
       {toast && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-400">
+        <div className="flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-4 py-2.5 text-xs text-ok">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
-          {toast}
+          <span>{toast}</span>
         </div>
       )}
 
-      {/* Sub-Tabs */}
-      <div className="card p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
-          {(
-            [
-              ['feed', 'Alerts Feed', Bell],
-              ['rules', 'Rules & Thresholds', Sliders],
-              ['audit', 'Config Audit Log', ClipboardList],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              onClick={() => setSubTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                subTab === id
-                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <button onClick={loadAll} className="btn-secondary text-xs">
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+      {/* KPI Summary Strip */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <MetricTile
+          label={onlyUnacked ? 'Unacked Alerts' : 'Total Alerts'}
+          value={alerts.length}
+          subtext={onlyUnacked ? 'Awaiting acknowledgement' : `${unackedInView} unacknowledged`}
+          tone={unackedInView > 0 ? 'warn' : 'ok'}
+          icon={<Bell className="h-3.5 w-3.5" />}
+        />
+        <MetricTile
+          label="Critical"
+          value={criticalCount}
+          subtext={criticalCount > 0 ? 'Requires immediate attention' : 'No critical events'}
+          tone={criticalCount > 0 ? 'danger' : 'ok'}
+          icon={<ShieldAlert className="h-3.5 w-3.5" />}
+        />
+        <MetricTile
+          label="Warnings"
+          value={warningCount}
+          subtext={warningCount > 0 ? 'Degraded conditions observed' : 'No active warnings'}
+          tone={warningCount > 0 ? 'warn' : 'ok'}
+          icon={<AlertTriangle className="h-3.5 w-3.5" />}
+        />
+        <MetricTile
+          label="Alert Engine"
+          value={configForm?.enabled === false ? 'Paused' : 'Active'}
+          subtext={
+            configForm
+              ? `Cooldown ${configForm.cooldown_sec}s · Pool ${configForm.dhcp_pool_warn_pct}%`
+              : 'Loading policy...'
+          }
+          tone={configForm?.enabled === false ? 'warn' : 'ok'}
+          icon={
+            configForm?.enabled === false ? (
+              <BellOff className="h-3.5 w-3.5" />
+            ) : (
+              <Sliders className="h-3.5 w-3.5" />
+            )
+          }
+          onClick={() => switchTab('rules')}
+        />
       </div>
 
-      {/* TAB 1: Alerts Feed */}
-      {subTab === 'feed' && (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 text-xs dark:border-slate-800 dark:bg-slate-900">
-              <button
-                onClick={() => setOnlyUnacked(true)}
-                className={`rounded-md px-3 py-1 font-medium transition ${
-                  onlyUnacked ? 'bg-blue-600 text-white' : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                Unacknowledged
-              </button>
-              <button
-                onClick={() => setOnlyUnacked(false)}
-                className={`rounded-md px-3 py-1 font-medium transition ${
-                  !onlyUnacked ? 'bg-blue-600 text-white' : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                All Alerts
-              </button>
-            </div>
+      {/* Sub-Navigation */}
+      <SegmentedTabs<AlertsTab>
+        value={activeTab}
+        onChange={switchTab}
+        tabs={[
+          {
+            id: 'alerts',
+            label: 'Alerts Feed',
+            count: alerts.length,
+            icon: <Bell className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'rules',
+            label: 'Notification Rules & Thresholds',
+            icon: <Sliders className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'audit',
+            label: 'Audit Log',
+            count: auditEntries.length,
+            icon: <ClipboardList className="h-3.5 w-3.5" />,
+          },
+        ]}
+        rightSlot={
+          <button
+            type="button"
+            onClick={() => {
+              void queryClient.invalidateQueries({ queryKey: ['alerts'] })
+              void queryClient.invalidateQueries({ queryKey: qk.audit(200) })
+            }}
+            className="btn-secondary px-2.5 py-1 text-xs"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                alertsQuery.isFetching || auditQuery.isFetching ? 'animate-spin' : ''
+              }`}
+            />
+            Refresh
+          </button>
+        }
+      />
 
-            <select
-              value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
-              className="input-field w-40 py-1.5 text-xs"
-            >
-              <option value="all">All Severities</option>
-              <option value="critical">Critical</option>
-              <option value="warning">Warning</option>
-              <option value="info">Info</option>
-            </select>
-          </div>
-
-          <div className="card divide-y divide-slate-200 dark:divide-slate-800">
-            {filteredAlerts.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-12 text-xs text-slate-500 dark:text-slate-400">
-                <Check className="mb-2 h-6 w-6 text-emerald-500" />
-                {onlyUnacked ? 'No unacknowledged alerts.' : 'No alerts recorded yet.'}
+      {/* TAB: ALERTS */}
+      {activeTab === 'alerts' && (
+        <DataTable<AlertRecord>
+          data={filteredAlerts}
+          columns={alertColumns}
+          pageSize={25}
+          searchPlaceholder="Search alert title, message, rule, entity..."
+          emptyText={onlyUnacked ? 'No unacknowledged alerts.' : 'No alerts match the current filter.'}
+          onRowClick={(row) => setSelectedAlert(row)}
+          getRowActive={(row) => inspectedAlert?.id === row.id}
+          toolbarRight={
+            <>
+              <div className="flex items-center rounded-lg border border-line bg-surface p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setOnlyUnacked(true)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+                    onlyUnacked
+                      ? 'bg-accent text-white'
+                      : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+                  }`}
+                >
+                  Unacked
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOnlyUnacked(false)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
+                    !onlyUnacked
+                      ? 'bg-accent text-white'
+                      : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+                  }`}
+                >
+                  All
+                </button>
               </div>
-            ) : (
-              filteredAlerts.map((a) => (
-                <div key={a.id} className="flex flex-wrap items-start justify-between gap-3 p-4">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                          a.severity === 'critical'
-                            ? 'bg-red-500/15 text-red-400'
-                            : a.severity === 'warning'
-                              ? 'bg-amber-500/15 text-amber-400'
-                              : 'bg-blue-500/15 text-blue-400'
-                        }`}
-                      >
-                        {a.severity}
-                      </span>
-                      <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{a.title}</h4>
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                        {a.rule}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-300">{a.message}</p>
-                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
-                      <span>Triggered {timeAgo(a.created_at)}</span>
-                      {a.entity_key && <span className="font-mono">Entity: {a.entity_key}</span>}
-                      {a.acknowledged_at && (
-                        <span className="text-emerald-500">Acked {timeAgo(a.acknowledged_at)}</span>
-                      )}
-                      {a.resolved_at && <span className="text-blue-400">Resolved {timeAgo(a.resolved_at)}</span>}
-                    </div>
-                  </div>
-                  {!a.acknowledged_at && (
+
+              <div className="flex items-center rounded-lg border border-line bg-surface p-0.5">
+                {SEVERITIES.map((sev) => {
+                  const active = severityFilter === sev
+                  return (
                     <button
-                      onClick={() => ackAlert(a.id)}
-                      disabled={ackingId === a.id}
-                      className="btn-secondary text-xs shrink-0"
+                      key={sev}
+                      type="button"
+                      onClick={() => setSeverityFilter(sev)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition cursor-pointer ${
+                        active
+                          ? 'bg-accent text-white'
+                          : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+                      }`}
                     >
-                      <Check className="h-3.5 w-3.5 text-emerald-500" />
-                      {ackingId === a.id ? 'Acking...' : 'Acknowledge'}
+                      {sev}
                     </button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
+                  )
+                })}
+              </div>
+            </>
+          }
+        />
       )}
 
-      {/* TAB 2: Alert Rules & Thresholds */}
-      {subTab === 'rules' && config && (
-        <form onSubmit={saveConfig} className="card max-w-3xl p-5 space-y-5">
-          <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">In-UI Alert Engine Rules</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Configure which network events raise alerts in Shepherd&apos;s live feed
-              </p>
-            </div>
-            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
-              <input
-                type="checkbox"
-                checked={config.enabled}
-                onChange={(e) => setConfig({ ...config, enabled: e.target.checked })}
-                className="h-4 w-4 rounded"
-              />
-              Alerts Enabled
-            </label>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {(
-              [
-                ['notify_unknown_device', 'New Unknown Device', 'Alert when an unregistered MAC joins the LAN'],
-                ['notify_watched_offline', 'Watched Device Offline', 'Alert when a watched device stops responding'],
-                ['notify_dns_upstream_down', 'DNS Upstream Degraded', 'Alert when a configured upstream fails health checks'],
-                ['notify_wan_down', 'WAN Link Down', 'Alert on sustained WAN connectivity loss'],
-                ['notify_wan_ip_change', 'WAN Public IP Changed', 'Alert when ISP assigns a new WAN IPv4/IPv6'],
-                ['notify_prefix_change', 'IPv6 PD Prefix Rotated', 'Alert when ISP delegates a new IPv6 /64 prefix'],
-              ] as const
-            ).map(([key, title, desc]) => (
-              <label
-                key={key}
-                className="flex items-start gap-2.5 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800"
-              >
+      {/* TAB: NOTIFICATION RULES & THRESHOLDS */}
+      {activeTab === 'rules' && configForm && (
+        <form onSubmit={handleSaveConfig} className="max-w-3xl space-y-4">
+          <Panel
+            title="In-UI Alert Engine Rules"
+            subtitle="Configure which network events raise alerts in Shepherd's live feed"
+            action={
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-ink cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={config[key]}
-                  onChange={(e) => setConfig({ ...config, [key]: e.target.checked })}
-                  className="mt-0.5 h-4 w-4 rounded"
+                  checked={configForm.enabled}
+                  onChange={(e) => patchConfig({ enabled: e.target.checked })}
+                  className="h-4 w-4 rounded border-line-strong accent-accent"
                 />
-                <div>
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">{title}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">{desc}</div>
-                </div>
+                Alerts Enabled
               </label>
-            ))}
-          </div>
+            }
+          >
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {RULE_TOGGLES.map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-start gap-2.5 rounded-lg border border-line bg-canvas p-3 text-xs transition hover:border-line-strong cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={configForm[item.key]}
+                      onChange={(e) => patchConfig({ [item.key]: e.target.checked })}
+                      className="mt-0.5 h-4 w-4 rounded border-line-strong accent-accent"
+                    />
+                    <div>
+                      <div className="font-semibold text-ink">{item.title}</div>
+                      <div className="mt-0.5 text-[11px] text-ink-secondary">{item.description}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
 
-          <div className="grid grid-cols-1 gap-3 border-t border-slate-200 pt-4 sm:grid-cols-2 lg:grid-cols-4 dark:border-slate-800">
-            <div>
-              <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">DHCP Pool Warn (%)</label>
-              <input
-                type="number"
-                min={10}
-                max={100}
-                value={config.dhcp_pool_warn_pct}
-                onChange={(e) => setConfig({ ...config, dhcp_pool_warn_pct: Number(e.target.value) })}
-                className="input-field font-mono"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">WAN Latency Warn (ms)</label>
-              <input
-                type="number"
-                min={10}
-                value={config.wan_latency_warn_ms}
-                onChange={(e) => setConfig({ ...config, wan_latency_warn_ms: Number(e.target.value) })}
-                className="input-field font-mono"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">Alert Cooldown (sec)</label>
-              <input
-                type="number"
-                min={0}
-                value={config.cooldown_sec}
-                onChange={(e) => setConfig({ ...config, cooldown_sec: Number(e.target.value) })}
-                className="input-field font-mono"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">DB Quota Warn (MB)</label>
-              <input
-                type="number"
-                min={64}
-                value={config.db_quota_warn_mb}
-                onChange={(e) => setConfig({ ...config, db_quota_warn_mb: Number(e.target.value) })}
-                className="input-field font-mono"
-              />
-            </div>
-          </div>
+              <div className="grid grid-cols-1 gap-3 border-t border-line pt-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label className="mb-1 block text-xs text-ink-secondary">DHCP Pool Warn (%)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    value={configForm.dhcp_pool_warn_pct}
+                    onChange={(e) => patchConfig({ dhcp_pool_warn_pct: Number(e.target.value) })}
+                    className="input-field font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-ink-secondary">WAN Latency Warn (ms)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    value={configForm.wan_latency_warn_ms}
+                    onChange={(e) => patchConfig({ wan_latency_warn_ms: Number(e.target.value) })}
+                    className="input-field font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-ink-secondary">Alert Cooldown (sec)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={configForm.cooldown_sec}
+                    onChange={(e) => patchConfig({ cooldown_sec: Number(e.target.value) })}
+                    className="input-field font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-ink-secondary">DB Quota Warn (MB)</label>
+                  <input
+                    type="number"
+                    min={64}
+                    value={configForm.db_quota_warn_mb}
+                    onChange={(e) => patchConfig({ db_quota_warn_mb: Number(e.target.value) })}
+                    className="input-field font-mono tabular-nums"
+                  />
+                </div>
+              </div>
 
-          <div className="flex justify-end">
-            <button type="submit" disabled={savingConfig} className="btn-primary text-xs">
-              <Save className="h-3.5 w-3.5" />
-              {savingConfig ? 'Saving...' : 'Save Alert Rules'}
-            </button>
-          </div>
+              <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                {configDraft !== null && (
+                  <button
+                    type="button"
+                    onClick={() => setConfigDraft(null)}
+                    className="btn-secondary text-xs"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={updateConfigMutation.isPending}
+                  className="btn-primary text-xs"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {updateConfigMutation.isPending ? 'Saving...' : 'Save Alert Rules'}
+                </button>
+              </div>
+            </div>
+          </Panel>
         </form>
       )}
 
-      {/* TAB 3: Config Audit Log */}
-      {subTab === 'audit' && (
-        <div className="card overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 p-4 dark:border-slate-800">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Configuration & Auth Audit Log ({filteredAudit.length})
-            </h3>
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-              <input
-                value={auditSearch}
-                onChange={(e) => setAuditSearch(e.target.value)}
-                placeholder="Filter audit entries..."
-                className="input-field py-1.5 pl-8 text-xs"
-              />
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-                <tr>
-                  <th className="px-4 py-2.5">Time</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">Action</th>
-                  <th className="px-4 py-2.5">Target</th>
-                  <th className="px-4 py-2.5">Detail</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
-                {filteredAudit.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                      No audit entries recorded yet.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredAudit.map((e) => (
-                    <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-4 py-2.5 whitespace-nowrap text-slate-500 dark:text-slate-400">
-                        {new Date(e.created_at).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100">{e.actor}</td>
-                      <td className="px-4 py-2.5">
-                        <span className="rounded bg-blue-500/15 px-2 py-0.5 font-mono text-[11px] text-blue-400">
-                          {e.action}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-slate-700 dark:text-slate-300">{e.target}</td>
-                      <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400 max-w-xs truncate">{e.detail || '—'}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {/* TAB: AUDIT LOG */}
+      {activeTab === 'audit' && (
+        <DataTable<AuditEntry>
+          data={auditEntries}
+          columns={auditColumns}
+          pageSize={30}
+          searchPlaceholder="Search actor, action, target, detail..."
+          emptyText="No audit log entries recorded yet."
+        />
       )}
+
+      {/* Right-Hand Alert Inspector Drawer */}
+      <InspectorDrawer
+        open={inspectedAlert !== null}
+        onClose={() => setSelectedAlert(null)}
+        title={inspectedAlert?.title ?? ''}
+        subtitle={inspectedAlert?.id}
+        badge={
+          inspectedAlert && (
+            <StatusPill tone={severityTone(inspectedAlert.severity)} dot>
+              <span className="uppercase">{inspectedAlert.severity}</span>
+            </StatusPill>
+          )
+        }
+        footer={
+          inspectedAlert && (
+            <div className="flex items-center justify-between gap-2">
+              <button type="button" onClick={() => setSelectedAlert(null)} className="btn-secondary text-xs">
+                Close
+              </button>
+              {!inspectedAlert.acknowledged_at ? (
+                <button
+                  type="button"
+                  disabled={ackMutation.isPending}
+                  onClick={() => ackMutation.mutate(inspectedAlert.id)}
+                  className="btn-primary text-xs"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {ackMutation.isPending ? 'Acknowledging...' : 'Acknowledge Alert'}
+                </button>
+              ) : (
+                <StatusPill tone="ok" dot>
+                  Acknowledged {timeAgo(inspectedAlert.acknowledged_at)}
+                </StatusPill>
+              )}
+            </div>
+          )
+        }
+      >
+        {inspectedAlert && (
+          <div className="space-y-5 text-xs">
+            <div className="rounded-lg border border-line bg-canvas p-3.5 leading-relaxed text-ink">
+              {inspectedAlert.message}
+            </div>
+
+            <dl className="divide-y divide-line rounded-lg border border-line bg-surface">
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <dt className="text-ink-muted">Rule</dt>
+                <dd className="font-mono text-ink">{inspectedAlert.rule}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <dt className="text-ink-muted">Entity Key</dt>
+                <dd className="font-mono text-ink">{inspectedAlert.entity_key || '—'}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <dt className="text-ink-muted">Device</dt>
+                <dd>
+                  {inspectedAlert.device_id ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedAlert(null)
+                        navigateTo(`/clients/${encodeURIComponent(inspectedAlert.device_id || '')}`)
+                      }}
+                      className="inline-flex items-center gap-1 font-mono text-accent hover:underline cursor-pointer"
+                    >
+                      {inspectedAlert.device_id}
+                      <ExternalLink className="h-3 w-3" />
+                    </button>
+                  ) : (
+                    <span className="text-ink-muted">—</span>
+                  )}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <dt className="text-ink-muted">Triggered</dt>
+                <dd className="text-right tabular-nums">
+                  <div className="font-mono text-ink">
+                    {new Date(inspectedAlert.created_at).toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-ink-muted">{timeAgo(inspectedAlert.created_at)}</div>
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <dt className="text-ink-muted">Acknowledged</dt>
+                <dd className="text-right tabular-nums">
+                  {inspectedAlert.acknowledged_at ? (
+                    <>
+                      <div className="font-mono text-ok">
+                        {new Date(inspectedAlert.acknowledged_at).toLocaleString()}
+                      </div>
+                      <div className="text-[10px] text-ink-muted">
+                        {timeAgo(inspectedAlert.acknowledged_at)}
+                      </div>
+                    </>
+                  ) : (
+                    <StatusPill tone="warn">Pending</StatusPill>
+                  )}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <dt className="text-ink-muted">Resolved</dt>
+                <dd className="text-right tabular-nums">
+                  {inspectedAlert.resolved_at ? (
+                    <>
+                      <div className="font-mono text-accent">
+                        {new Date(inspectedAlert.resolved_at).toLocaleString()}
+                      </div>
+                      <div className="text-[10px] text-ink-muted">{timeAgo(inspectedAlert.resolved_at)}</div>
+                    </>
+                  ) : (
+                    <span className="text-ink-muted">Active</span>
+                  )}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        )}
+      </InspectorDrawer>
     </div>
   )
 }

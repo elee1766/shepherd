@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   Check,
+  Clock,
   Cpu,
   Globe,
   HardDrive,
@@ -18,121 +19,211 @@ import {
   ShieldOff,
   X,
 } from 'lucide-react'
+import { useMemo, useState } from 'react'
 import {
-  AlertRecord,
-  DNSStatsSnapshot,
-  Device,
-  DeviceTrafficStats,
-  DiscoveredDevice,
-  DNSPause,
-  HostHealthSnapshot,
-  MetricPoint,
-  OverviewSnapshot,
-  WANHealthSnapshot,
   api,
   formatBps,
   formatBytes,
   getErrorMessage,
   timeAgo,
+  type AlertRecord,
+  type Device,
+  type DeviceTrafficStats,
+  type DiscoveredDevice,
+  type DNSPause,
+  type MetricPoint,
 } from '../api'
-import { ProgressBar, TimeSeriesChart } from '../components/Charts'
+import { ISPUptimeBar, ProgressBar, TimeSeriesChart } from '../components/Charts'
+import { MetricTile, Panel, StatusPill } from '../components/ui/UniFiPrimitives'
+import { qk, queryClient } from '../state/queries'
+import { navigateTo } from '../state/router'
 
-interface OverviewViewProps {
-  refreshTick: number
-  onNavigate?: (tab: string) => void
-  onAlertsChanged?: () => void
+const EMPTY_PAUSES: DNSPause[] = []
+const EMPTY_DEVICES: Device[] = []
+const EMPTY_DISCOVERED: DiscoveredDevice[] = []
+const EMPTY_TRAFFIC: DeviceTrafficStats[] = []
+const EMPTY_ALERTS: AlertRecord[] = []
+const EMPTY_POINTS: MetricPoint[] = []
+
+type TimeRange = '15m' | '1h' | '6h' | '24h'
+type TelemetryMode = 'both' | 'latency' | 'dns'
+
+const TIME_RANGES: { id: TimeRange; label: string; windowMs: number; resolution: string }[] = [
+  { id: '15m', label: '15m', windowMs: 15 * 60 * 1000, resolution: '10s' },
+  { id: '1h', label: '1H', windowMs: 60 * 60 * 1000, resolution: '10s' },
+  { id: '6h', label: '6H', windowMs: 6 * 60 * 60 * 1000, resolution: '1m' },
+  { id: '24h', label: '24H', windowMs: 24 * 60 * 60 * 1000, resolution: '1m' },
+]
+
+function formatUptime(sec?: number): string {
+  if (!sec || sec <= 0) return '—'
+  const days = Math.floor(sec / 86400)
+  const hours = Math.floor((sec % 86400) / 3600)
+  const mins = Math.floor((sec % 3600) / 60)
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${mins}m`
 }
 
-export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: OverviewViewProps) {
-  const [range, setRange] = useState<'1h' | '6h' | '24h'>('1h')
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [busyPause, setBusyPause] = useState(false)
-  const [ackingId, setAckingId] = useState<string | null>(null)
+function toChartPoints(pts: MetricPoint[]): { x: number; y: number }[] {
+  return pts
+    .map((p) => ({ x: new Date(p.timestamp).getTime(), y: p.value }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+}
 
-  const [overview, setOverview] = useState<OverviewSnapshot | null>(null)
-  const [dnsStats, setDnsStats] = useState<DNSStatsSnapshot | null>(null)
-  const [pauses, setPauses] = useState<DNSPause[]>([])
-  const [devices, setDevices] = useState<Device[]>([])
-  const [discovered, setDiscovered] = useState<DiscoveredDevice[]>([])
-  const [deviceTraffic, setDeviceTraffic] = useState<DeviceTrafficStats[]>([])
-  const [alerts, setAlerts] = useState<AlertRecord[]>([])
-  const [wanRxPts, setWanRxPts] = useState<MetricPoint[]>([])
-  const [wanTxPts, setWanTxPts] = useState<MetricPoint[]>([])
-  const [dnsQpsPts, setDnsQpsPts] = useState<MetricPoint[]>([])
-  const [dnsBlockedPts, setDnsBlockedPts] = useState<MetricPoint[]>([])
+function alertTone(severity: string): 'danger' | 'warn' | 'accent' {
+  if (severity === 'critical') return 'danger'
+  if (severity === 'warning') return 'warn'
+  return 'accent'
+}
+
+export function OverviewView() {
+  const [range, setRange] = useState<TimeRange>('1h')
+  const [telemetryMode, setTelemetryMode] = useState<TelemetryMode>('both')
+  const [actionError, setActionError] = useState<string | null>(null)
   const [dismissedWarningsKey, setDismissedWarningsKey] = useState<string | null>(null)
 
-  const loadData = useCallback(async () => {
-    try {
-      const now = new Date()
-      const hours = range === '24h' ? 24 : range === '6h' ? 6 : 1
-      const from = new Date(now.getTime() - hours * 3600 * 1000).toISOString()
-      const to = now.toISOString()
-      const res = range === '1h' ? '10s' : '1m'
+  const rangeSpec = TIME_RANGES.find((r) => r.id === range) ?? TIME_RANGES[1]
 
-      const [
-        ovRes,
-        dnsRes,
-        pauseRes,
-        devRes,
-        discRes,
-        devMonRes,
-        alertRes,
-        rxRes,
-        txRes,
-        qpsRes,
-        blkQpsRes,
-      ] = await Promise.allSettled([
-        api.monitor.overview(),
-        api.dns.stats(),
-        api.dns.listPauses(),
-        api.devices.list(),
-        api.discovered.list(),
-        api.monitor.devices(),
-        api.alerts.list({ unacked: true, limit: 8 }),
-        api.metrics.query({ series: 'wan_rx_bps', resolution: res, from, to }),
-        api.metrics.query({ series: 'wan_tx_bps', resolution: res, from, to }),
-        api.metrics.query({ series: 'dns_qps', resolution: res, from, to }),
-        api.metrics.query({ series: 'dns_blocked_qps', resolution: res, from, to }),
-      ])
+  const overviewQ = useQuery({
+    queryKey: qk.overview,
+    queryFn: () => api.monitor.overview(),
+    refetchInterval: 10_000,
+  })
 
-      const ov = ovRes.status === 'fulfilled' && ovRes.value && 'wan' in ovRes.value && 'host' in ovRes.value ? ovRes.value : null
-      setOverview(ov)
+  const dnsStatsQ = useQuery({
+    queryKey: qk.dnsStats,
+    queryFn: () => api.dns.stats(),
+    refetchInterval: 15_000,
+  })
 
-      if (dnsRes.status === 'fulfilled') {
-        setDnsStats(dnsRes.value && 'total_queries' in dnsRes.value ? dnsRes.value : null)
-      }
-      if (pauseRes.status === 'fulfilled') setPauses(Array.isArray(pauseRes.value) ? pauseRes.value : [])
-      if (devRes.status === 'fulfilled') setDevices(Array.isArray(devRes.value) ? devRes.value : [])
-      if (discRes.status === 'fulfilled') setDiscovered(Array.isArray(discRes.value) ? discRes.value : [])
-      if (devMonRes.status === 'fulfilled') {
-        setDeviceTraffic(Array.isArray(devMonRes.value) ? devMonRes.value : [])
-      }
-      if (alertRes.status === 'fulfilled') setAlerts(Array.isArray(alertRes.value) ? alertRes.value : [])
-      if (rxRes.status === 'fulfilled') setWanRxPts(Array.isArray(rxRes.value) ? rxRes.value : [])
-      if (txRes.status === 'fulfilled') setWanTxPts(Array.isArray(txRes.value) ? txRes.value : [])
-      if (qpsRes.status === 'fulfilled') setDnsQpsPts(Array.isArray(qpsRes.value) ? qpsRes.value : [])
-      if (blkQpsRes.status === 'fulfilled') setDnsBlockedPts(Array.isArray(blkQpsRes.value) ? blkQpsRes.value : [])
-      setError(null)
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to load dashboard telemetry'))
-    } finally {
-      setLoading(false)
-    }
-  }, [range])
+  const pausesQ = useQuery({
+    queryKey: qk.dnsPauses,
+    queryFn: () => api.dns.listPauses(),
+    refetchInterval: 15_000,
+  })
 
-  useEffect(() => {
-    loadData()
-  }, [loadData, refreshTick])
+  const devicesQ = useQuery({
+    queryKey: qk.devices,
+    queryFn: () => api.devices.list(),
+  })
 
-  useEffect(() => {
-    const id = window.setInterval(loadData, 15000)
-    return () => window.clearInterval(id)
-  }, [loadData])
+  const discoveredQ = useQuery({
+    queryKey: qk.discovered,
+    queryFn: () => api.discovered.list(),
+    refetchInterval: 15_000,
+  })
 
-  const wan: WANHealthSnapshot | null = overview?.wan ?? null
-  const host: HostHealthSnapshot | null = overview?.host ?? null
+  const deviceTrafficQ = useQuery({
+    queryKey: qk.monitorDevices,
+    queryFn: () => api.monitor.devices(),
+    refetchInterval: 10_000,
+  })
+
+  const alertsQ = useQuery({
+    queryKey: qk.alerts({ unacked: true, limit: 8 }),
+    queryFn: () => api.alerts.list({ unacked: true, limit: 8 }),
+    refetchInterval: 15_000,
+  })
+
+  const querySeries = (series: string) => {
+    const now = Date.now()
+    const from = new Date(now - rangeSpec.windowMs).toISOString()
+    const to = new Date(now).toISOString()
+    return api.metrics.query({ series, resolution: rangeSpec.resolution, from, to })
+  }
+
+  const wanRxQ = useQuery({
+    queryKey: qk.metrics({ resolution: rangeSpec.resolution, series: 'wan_rx_bps', from: range }),
+    queryFn: () => querySeries('wan_rx_bps'),
+    refetchInterval: 15_000,
+  })
+
+  const wanTxQ = useQuery({
+    queryKey: qk.metrics({ resolution: rangeSpec.resolution, series: 'wan_tx_bps', from: range }),
+    queryFn: () => querySeries('wan_tx_bps'),
+    refetchInterval: 15_000,
+  })
+
+  const wanLatencyQ = useQuery({
+    queryKey: qk.metrics({ resolution: rangeSpec.resolution, series: 'wan_latency_ms', from: range }),
+    queryFn: () => querySeries('wan_latency_ms'),
+    refetchInterval: 15_000,
+  })
+
+  const dnsQpsQ = useQuery({
+    queryKey: qk.metrics({ resolution: rangeSpec.resolution, series: 'dns_qps', from: range }),
+    queryFn: () => querySeries('dns_qps'),
+    refetchInterval: 15_000,
+  })
+
+  const pauseGlobalMutation = useMutation({
+    mutationFn: (seconds: number) =>
+      api.dns.setPause({
+        scope: 'global',
+        duration_seconds: seconds,
+        reason: `Quick pause (${Math.round(seconds / 60)}m) from Dashboard`,
+      }),
+    onSuccess: () => {
+      setActionError(null)
+      void queryClient.invalidateQueries({ queryKey: qk.dnsPauses })
+      void queryClient.invalidateQueries({ queryKey: qk.dnsStats })
+    },
+    onError: (err: unknown) => {
+      setActionError(getErrorMessage(err, 'Failed to pause DNS filtering'))
+    },
+  })
+
+  const clearPauseMutation = useMutation({
+    mutationFn: (scope: string) => api.dns.clearPause(scope),
+    onSuccess: () => {
+      setActionError(null)
+      void queryClient.invalidateQueries({ queryKey: qk.dnsPauses })
+      void queryClient.invalidateQueries({ queryKey: qk.dnsStats })
+    },
+    onError: (err: unknown) => {
+      setActionError(getErrorMessage(err, 'Failed to resume DNS filtering'))
+    },
+  })
+
+  const ackAlertMutation = useMutation({
+    mutationFn: (id: string) => api.alerts.ack(id),
+    onSuccess: () => {
+      setActionError(null)
+      void queryClient.invalidateQueries({ queryKey: ['alerts'] })
+    },
+    onError: (err: unknown) => {
+      setActionError(getErrorMessage(err, 'Failed to acknowledge alert'))
+    },
+  })
+
+  const overview = overviewQ.data ?? null
+  const wan = overview?.wan ?? null
+  const host = overview?.host ?? null
+  const dnsStats = dnsStatsQ.data ?? null
+  const pauses = pausesQ.data ?? EMPTY_PAUSES
+  const devices = devicesQ.data ?? EMPTY_DEVICES
+  const discovered = discoveredQ.data ?? EMPTY_DISCOVERED
+  const deviceTraffic = deviceTrafficQ.data ?? EMPTY_TRAFFIC
+  const alerts: AlertRecord[] = alertsQ.data ?? EMPTY_ALERTS
+  const wanRxPts = wanRxQ.data ?? EMPTY_POINTS
+  const wanTxPts = wanTxQ.data ?? EMPTY_POINTS
+  const wanLatencyPts = wanLatencyQ.data ?? EMPTY_POINTS
+  const dnsQpsPts = dnsQpsQ.data ?? EMPTY_POINTS
+
+  const globalPaused = pauses.some((p) => p.scope === 'global')
+  const busyPause = pauseGlobalMutation.isPending || clearPauseMutation.isPending
+  const isRefreshing =
+    overviewQ.isFetching || wanRxQ.isFetching || wanTxQ.isFetching || wanLatencyQ.isFetching
+
+  const handleRefreshAll = () => {
+    void queryClient.invalidateQueries({ queryKey: qk.overview })
+    void queryClient.invalidateQueries({ queryKey: qk.dnsStats })
+    void queryClient.invalidateQueries({ queryKey: qk.dnsPauses })
+    void queryClient.invalidateQueries({ queryKey: qk.monitorDevices })
+    void queryClient.invalidateQueries({ queryKey: ['metrics'] })
+    void queryClient.invalidateQueries({ queryKey: ['alerts'] })
+  }
 
   const clientStats = useMemo(() => {
     const knownMacs = new Set<string>()
@@ -163,7 +254,7 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const liveRxBps = overview?.total_rx_bps ?? (wanRxPts.length > 0 ? wanRxPts[wanRxPts.length - 1].value : 0)
   const liveTxBps = overview?.total_tx_bps ?? (wanTxPts.length > 0 ? wanTxPts[wanTxPts.length - 1].value : 0)
 
-  const topTalkers = useMemo(() => {
+  const topTalkers = useMemo<DeviceTrafficStats[]>(() => {
     const list = [...deviceTraffic]
     list.sort((a, b) => {
       const rateA = a.rx_bps + a.tx_bps
@@ -174,59 +265,17 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
     return list.slice(0, 6)
   }, [deviceTraffic])
 
-  const wanStatusLabel = wan ? (wan.up ? 'Online' : 'Offline') : 'Monitoring'
-  const wanIsUp = Boolean(wan?.up)
-  const wanIP = wan?.ipv4 || '—'
-  const wanLatency = wan ? wan.latency_ms : null
-  const wanLoss = wan ? wan.packet_loss_pct : null
-
-  const cpuPct = host?.cpu_pct ?? 0
-  const memPct = host?.mem_pct ?? 0
-  const diskPct = host?.disk_pct ?? 0
-  const load1 = host?.load1
-
-  const pauseGlobal = async (seconds: number) => {
-    setBusyPause(true)
-    try {
-      await api.dns.setPause({
-        scope: 'global',
-        duration_seconds: seconds,
-        reason: `Quick pause (${Math.round(seconds / 60)}m) from Overview`,
-      })
-      await loadData()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to pause adblocking'))
-    } finally {
-      setBusyPause(false)
-    }
-  }
-
-  const clearPause = async (scope: string) => {
-    setBusyPause(true)
-    try {
-      await api.dns.clearPause(scope)
-      await loadData()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to resume blocking'))
-    } finally {
-      setBusyPause(false)
-    }
-  }
-
-  const ackAlert = async (id: string) => {
-    setAckingId(id)
-    try {
-      await api.alerts.ack(id)
-      setAlerts((prev) => prev.filter((a) => a.id !== id))
-      onAlertsChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to acknowledge alert'))
-    } finally {
-      setAckingId(null)
-    }
-  }
-
-  const globalPaused = pauses.some((p) => p.scope === 'global')
+  const wanUptimeSamples = useMemo(
+    () =>
+      wanLatencyPts
+        .map((p) => ({
+          x: new Date(p.timestamp).getTime(),
+          latencyMs: p.value,
+          up: p.value >= 0,
+        }))
+        .filter((p) => Number.isFinite(p.x)),
+    [wanLatencyPts],
+  )
 
   const systemWarnings = useMemo(() => {
     const out: string[] = []
@@ -249,27 +298,49 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
   const warningsKey = systemWarnings.join('|')
   const showWarningsBanner = systemWarnings.length > 0 && dismissedWarningsKey !== warningsKey
 
+  const displayError =
+    actionError ||
+    (overviewQ.isError ? getErrorMessage(overviewQ.error, 'Failed to load dashboard telemetry') : null)
+
+  const wanStatusLabel = wan ? (wan.up ? 'Online' : 'Offline') : 'Monitoring'
+  const wanTone: 'ok' | 'danger' | 'accent' = wan ? (wan.up ? 'ok' : 'danger') : 'accent'
+  const blockedPct = dnsStats?.blocked_pct ?? overview?.dns.blocked_pct ?? 0
+  const totalQueries = dnsStats?.total_queries ?? overview?.dns.total_queries ?? 0
+  const blockedQueries = dnsStats?.blocked_queries ?? overview?.dns.blocked_queries ?? 0
+  const cpuPct = host?.cpu_pct ?? 0
+  const memPct = host?.mem_pct ?? 0
+  const diskPct = host?.disk_pct ?? 0
+  const hasCriticalAlert = alerts.some((a) => a.severity === 'critical')
+  const upstreams = dnsStats?.upstreams ?? overview?.dns.upstreams ?? []
+
   return (
-    <div className="space-y-5">
-      {error && (
-        <div className="flex items-center justify-between rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
-          <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-xs underline">
-            Dismiss
-          </button>
+    <div className="space-y-4">
+      {displayError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-danger/30 bg-red-500/10 px-4 py-2.5 text-xs text-danger">
+          <span>{displayError}</span>
+          {actionError && (
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="font-medium underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 
       {showWarningsBanner && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
+        <div className="rounded-lg border border-warn/35 bg-amber-500/10 px-4 py-3 text-xs text-warn">
           <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-              <div className="space-y-1.5 min-w-0">
-                <div className="font-semibold text-amber-700 dark:text-amber-300">
-                  System Operational {systemWarnings.length === 1 ? 'Warning' : `Warnings (${systemWarnings.length})`}
+            <div className="flex min-w-0 items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
+              <div className="min-w-0 space-y-1">
+                <div className="font-semibold text-ink">
+                  System Operational{' '}
+                  {systemWarnings.length === 1 ? 'Warning' : `Warnings (${systemWarnings.length})`}
                 </div>
-                <ul className="space-y-1 text-amber-700/90 dark:text-amber-200/90">
+                <ul className="space-y-1 text-ink-secondary">
                   {systemWarnings.map((w, idx) => (
                     <li key={idx} className="leading-relaxed">
                       {w}
@@ -279,8 +350,9 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
               </div>
             </div>
             <button
+              type="button"
               onClick={() => setDismissedWarningsKey(warningsKey)}
-              className="rounded-lg p-1 text-amber-500/80 transition hover:bg-amber-500/15 hover:text-amber-300 shrink-0"
+              className="shrink-0 rounded-md p-1 text-ink-muted transition hover:bg-surface-hover hover:text-ink cursor-pointer"
               title="Dismiss warning banner"
             >
               <X className="h-4 w-4" />
@@ -289,423 +361,658 @@ export function OverviewView({ refreshTick, onNavigate, onAlertsChanged }: Overv
         </div>
       )}
 
-      {/* Quick Action Bar */}
-      <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          {globalPaused ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-400 ring-1 ring-amber-500/30">
-              <ShieldOff className="h-3.5 w-3.5" />
-              Adblocking Paused Globally
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-500 ring-1 ring-emerald-500/30">
-              <Shield className="h-3.5 w-3.5" />
-              DNS Protection Active
-            </span>
-          )}
-
-          {pauses.map((p) => (
-            <span
-              key={p.scope}
-              className="inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs text-amber-300"
-            >
-              <span>
-                <strong>{p.scope}</strong> until {new Date(p.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+      {/* Top ISP / WAN Health Hero Strip */}
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Globe className="h-4 w-4 text-accent" />
+            <span>ISP & WAN Health</span>
+            {wan?.interface && (
+              <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-ink-muted">
+                {wan.interface}
               </span>
-              <button
-                onClick={() => clearPause(p.scope)}
-                disabled={busyPause}
-                className="inline-flex items-center gap-0.5 font-semibold text-amber-200 hover:text-white"
-              >
-                <PlayCircle className="h-3.5 w-3.5" />
-                Resume
-              </button>
-            </span>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {!globalPaused ? (
-            <button onClick={() => pauseGlobal(900)} disabled={busyPause} className="btn-secondary text-xs">
-              <PauseCircle className="h-3.5 w-3.5 text-amber-500" />
-              Pause Adblocking 15m
-            </button>
-          ) : (
-            <button onClick={() => clearPause('global')} disabled={busyPause} className="btn-primary text-xs">
-              <PlayCircle className="h-3.5 w-3.5" />
-              Resume Global Blocking
-            </button>
-          )}
-          <button onClick={loadData} disabled={loading} className="btn-secondary text-xs" title="Refresh metrics">
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        </div>
-      </div>
-
-      {/* Top KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {/* WAN Status */}
-        <div className="card p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              WAN Uplink
-            </span>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                wanIsUp
-                  ? 'bg-emerald-500/15 text-emerald-500'
-                  : wanStatusLabel.toLowerCase() === 'offline'
-                    ? 'bg-red-500/15 text-red-400'
-                    : 'bg-blue-500/15 text-blue-400'
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  wanIsUp ? 'bg-emerald-500' : wanStatusLabel.toLowerCase() === 'offline' ? 'bg-red-500' : 'bg-blue-500'
-                }`}
-              />
+            )}
+          </span>
+        }
+        subtitle={
+          wan?.last_checked
+            ? `Last probe ${timeAgo(wan.last_checked)}${wan.last_error ? ` · ${wan.last_error}` : ''}`
+            : 'Real-time gateway connectivity and ISP probe history'
+        }
+        action={
+          <>
+            <StatusPill tone={wanTone} dot>
               {wanStatusLabel}
-            </span>
+            </StatusPill>
+            <button
+              type="button"
+              onClick={handleRefreshAll}
+              disabled={isRefreshing}
+              className="btn-secondary text-xs"
+              title="Refresh telemetry"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-lg border border-line bg-canvas/60 px-3 py-2.5">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-ink-muted">
+                Public IPv4
+              </div>
+              <div className="mt-1 truncate font-mono text-xs font-semibold text-ink tabular-nums">
+                {wan?.ipv4 || '—'}
+              </div>
+              {wan?.ipv6 && (
+                <div
+                  className="mt-0.5 truncate font-mono text-[10px] text-ink-muted tabular-nums"
+                  title={wan.ipv6}
+                >
+                  {wan.ipv6}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-line bg-canvas/60 px-3 py-2.5">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-ink-muted">Latency</div>
+              <div className="mt-1 text-sm font-semibold text-ink tabular-nums">
+                {wan ? `${wan.latency_ms.toFixed(1)} ms` : '—'}
+              </div>
+              <div className="mt-0.5 text-[10px] text-ink-muted tabular-nums">
+                Jitter {wan ? `${wan.jitter_ms.toFixed(1)} ms` : '—'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-line bg-canvas/60 px-3 py-2.5">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-ink-muted">
+                Packet Loss
+              </div>
+              <div
+                className={`mt-1 text-sm font-semibold tabular-nums ${
+                  wan && wan.packet_loss_pct > 2
+                    ? 'text-danger'
+                    : wan && wan.packet_loss_pct > 0
+                      ? 'text-warn'
+                      : 'text-ok'
+                }`}
+              >
+                {wan ? `${wan.packet_loss_pct.toFixed(1)}%` : '—'}
+              </div>
+              <div className="mt-0.5 text-[10px] text-ink-muted">ICMP probe</div>
+            </div>
+
+            <div className="rounded-lg border border-line bg-canvas/60 px-3 py-2.5">
+              <div className="text-[10px] font-medium uppercase tracking-wider text-ink-muted">Uptime</div>
+              <div className="mt-1 text-sm font-semibold text-ok tabular-nums">
+                {wan ? `${wan.uptime_pct.toFixed(2)}%` : '—'}
+              </div>
+              <div className="mt-0.5 text-[10px] text-ink-muted">Rolling probe window</div>
+            </div>
+
+            <div className="rounded-lg border border-line bg-canvas/60 px-3 py-2.5">
+              <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-ink-muted">
+                <ArrowDownLeft className="h-3 w-3 text-ok" />
+                Download
+              </div>
+              <div className="mt-1 text-sm font-semibold text-ink tabular-nums">{formatBps(liveRxBps)}</div>
+              <div className="mt-0.5 text-[10px] text-ink-muted">Live Rx rate</div>
+            </div>
+
+            <div className="rounded-lg border border-line bg-canvas/60 px-3 py-2.5">
+              <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-ink-muted">
+                <ArrowUpRight className="h-3 w-3 text-accent" />
+                Upload
+              </div>
+              <div className="mt-1 text-sm font-semibold text-ink tabular-nums">{formatBps(liveTxBps)}</div>
+              <div className="mt-0.5 text-[10px] text-ink-muted">Live Tx rate</div>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <Globe className="h-5 w-5 text-blue-500 shrink-0" />
-            <span className="truncate font-mono text-lg font-bold text-slate-900 dark:text-slate-100">{wanIP}</span>
-          </div>
-          <div className="mt-2 flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
-            <span>Latency: {wanLatency !== null ? `${wanLatency.toFixed(1)} ms` : '—'}</span>
-            <span>Loss: {wanLoss !== null ? `${wanLoss.toFixed(1)}%` : '—'}</span>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-ink-secondary">
+                ISP Availability & Latency Strip ({rangeSpec.label})
+              </span>
+              <span className="text-ink-muted tabular-nums">
+                {wanUptimeSamples.length > 0
+                  ? `${wanUptimeSamples.length} samples · hover bar for latency`
+                  : 'Collecting WAN probe history'}
+              </span>
+            </div>
+            <ISPUptimeBar samples={wanUptimeSamples} segments={48} />
           </div>
         </div>
+      </Panel>
 
-        {/* Live Throughput */}
-        <div className="card p-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Live Throughput
-            </span>
-            <Activity className="h-4 w-4 text-blue-500" />
-          </div>
-          <div className="mt-2 text-lg font-bold text-slate-900 dark:text-slate-100">
-            {formatBps(liveRxBps + liveTxBps)}
-          </div>
-          <div className="mt-2 flex items-center gap-4 text-xs">
-            <span className="inline-flex items-center gap-1 text-emerald-500 font-medium">
-              <ArrowDownLeft className="h-3.5 w-3.5" />
-              {formatBps(liveRxBps)}
-            </span>
-            <span className="inline-flex items-center gap-1 text-indigo-400 font-medium">
-              <ArrowUpRight className="h-3.5 w-3.5" />
-              {formatBps(liveTxBps)}
-            </span>
+      {/* Active DNS Pause Banner (when any pause scope is active) */}
+      {pauses.length > 0 && (
+        <div className="card flex flex-wrap items-center justify-between gap-2 border-warn/30 bg-amber-500/5 px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <StatusPill tone="warn" dot>
+              <ShieldOff className="h-3 w-3" />
+              DNS Filtering Paused
+            </StatusPill>
+            {pauses.map((p) => (
+              <span
+                key={p.scope}
+                className="inline-flex items-center gap-2 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] text-ink-secondary tabular-nums"
+              >
+                <span>
+                  <strong className="text-ink">{p.scope}</strong> until{' '}
+                  {new Date(p.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => clearPauseMutation.mutate(p.scope)}
+                  disabled={busyPause}
+                  className="inline-flex items-center gap-0.5 font-semibold text-accent hover:underline cursor-pointer"
+                >
+                  <PlayCircle className="h-3 w-3" />
+                  Resume
+                </button>
+              </span>
+            ))}
           </div>
         </div>
+      )}
 
-        {/* Active Clients */}
-        <button
-          onClick={() => onNavigate?.('clients')}
-          className="card p-4 text-left transition hover:border-blue-500/50"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Active Clients
-            </span>
-            <Laptop className="h-4 w-4 text-cyan-500" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-900 dark:text-slate-100">{clientStats.totalOnline}</span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              online ({clientStats.totalKnown + clientStats.totalUnknown} total)
-            </span>
-          </div>
-          <div className="mt-2 flex items-center gap-3 text-xs">
-            <span className="text-emerald-500 font-medium">
-              {clientStats.onlineKnown}/{clientStats.totalKnown} Known
-            </span>
-            <span className={clientStats.totalUnknown > 0 ? 'text-amber-500 font-medium' : 'text-slate-400'}>
-              {clientStats.onlineUnknown} Unknown
-            </span>
-          </div>
-        </button>
+      {/* KPI Metric Row */}
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        <MetricTile
+          label="Active Clients"
+          value={clientStats.totalOnline}
+          subtext={`${clientStats.onlineKnown}/${clientStats.totalKnown} known · ${clientStats.onlineUnknown} unknown`}
+          tone="accent"
+          icon={<Laptop className="h-4 w-4" />}
+          onClick={() => navigateTo('/clients')}
+        />
 
-        {/* DNS Queries & Block % */}
-        <button
-          onClick={() => onNavigate?.('dns')}
-          className="card p-4 text-left transition hover:border-blue-500/50"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              DNS Queries
+        <MetricTile
+          label="Live Throughput"
+          value={formatBps(liveRxBps + liveTxBps)}
+          subtext={`↓ ${formatBps(liveRxBps)} · ↑ ${formatBps(liveTxBps)}`}
+          tone="ok"
+          icon={<Activity className="h-4 w-4" />}
+        />
+
+        <MetricTile
+          label="DNS Filtering"
+          value={`${blockedPct.toFixed(1)}%`}
+          subtext={
+            <span className="flex items-center justify-between gap-2">
+              <span className="truncate">
+                {blockedQueries.toLocaleString()} / {totalQueries.toLocaleString()} blocked
+              </span>
             </span>
-            <ShieldAlert className="h-4 w-4 text-purple-500" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-900 dark:text-slate-100">
-              {(dnsStats?.total_queries ?? 0).toLocaleString()}
+          }
+          tone={globalPaused ? 'warn' : 'ok'}
+          icon={
+            <button
+              type="button"
+              disabled={busyPause}
+              onClick={(e) => {
+                e.stopPropagation()
+                if (globalPaused) {
+                  clearPauseMutation.mutate('global')
+                } else {
+                  pauseGlobalMutation.mutate(900)
+                }
+              }}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+                globalPaused
+                  ? 'border-accent/30 bg-accent-soft text-accent hover:bg-accent hover:text-white'
+                  : 'border-line-strong bg-surface-subtle text-ink-secondary hover:border-warn/50 hover:text-warn'
+              }`}
+              title={globalPaused ? 'Resume global DNS blocking' : 'Pause global DNS blocking for 15 minutes'}
+            >
+              {globalPaused ? (
+                <>
+                  <PlayCircle className="h-3 w-3" />
+                  Resume
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="h-3 w-3" />
+                  Pause 15m
+                </>
+              )}
+            </button>
+          }
+          onClick={() => navigateTo('/dns')}
+        />
+
+        <MetricTile
+          label="Unacked Alerts"
+          value={alerts.length}
+          subtext={
+            alerts.length === 0
+              ? 'All systems nominal'
+              : hasCriticalAlert
+                ? 'Critical alert requires review'
+                : `Latest ${timeAgo(alerts[0].created_at)}`
+          }
+          tone={hasCriticalAlert ? 'danger' : alerts.length > 0 ? 'warn' : 'ok'}
+          icon={<ShieldAlert className="h-4 w-4" />}
+          onClick={() => navigateTo('/alerts')}
+        />
+
+        <MetricTile
+          label="Host Health"
+          value={`CPU ${cpuPct.toFixed(0)}% · RAM ${memPct.toFixed(0)}%`}
+          subtext={
+            <span className="inline-flex items-center gap-1.5">
+              <Clock className="h-3 w-3 shrink-0 text-ink-muted" />
+              <span>
+                Up {formatUptime(host?.uptime_sec)}
+                {typeof host?.load1 === 'number' ? ` · load ${host.load1.toFixed(2)}` : ''}
+              </span>
             </span>
-            <span className="rounded bg-purple-500/15 px-1.5 py-0.5 text-xs font-semibold text-purple-400">
-              {(dnsStats?.blocked_pct ?? 0).toFixed(1)}% blocked
-            </span>
-          </div>
-          <div className="mt-2 flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
-            <span>{(dnsStats?.blocked_queries ?? 0).toLocaleString()} blocked</span>
-            <span>Avg {(dnsStats?.avg_latency_ms ?? 0).toFixed(1)} ms</span>
-          </div>
-        </button>
+          }
+          tone={cpuPct >= 85 || memPct >= 85 ? 'warn' : 'neutral'}
+          icon={<Server className="h-4 w-4" />}
+          onClick={() => navigateTo('/system')}
+        />
       </div>
 
-      {/* Charts Row */}
+      {/* Main Charts Row */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">WAN Throughput</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Live download & upload bandwidth</p>
-            </div>
-            <div className="flex items-center gap-1 rounded-lg border border-slate-200 p-0.5 text-xs dark:border-slate-800">
-              {(['1h', '6h', '24h'] as const).map((r) => (
+        <Panel
+          title="WAN Throughput"
+          subtitle="Download (Rx) and upload (Tx) gateway bandwidth"
+          action={
+            <div className="flex items-center gap-0.5 rounded-lg border border-line bg-canvas p-0.5 text-[11px]">
+              {TIME_RANGES.map((r) => (
                 <button
-                  key={r}
-                  onClick={() => setRange(r)}
-                  className={`rounded-md px-2 py-1 font-medium transition ${
-                    range === r
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  key={r.id}
+                  type="button"
+                  onClick={() => setRange(r.id)}
+                  className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
+                    range === r.id
+                      ? 'bg-accent text-white'
+                      : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
                   }`}
                 >
-                  {r}
+                  {r.label}
                 </button>
               ))}
             </div>
-          </div>
+          }
+        >
           <TimeSeriesChart
-            height={190}
+            height={236}
             formatValue={(v) => formatBps(v)}
             series={[
               {
                 name: 'Download (Rx)',
                 color: '#10b981',
-                points: wanRxPts.map((p) => ({ x: new Date(p.timestamp).getTime(), y: p.value })),
+                points: toChartPoints(wanRxPts),
               },
               {
                 name: 'Upload (Tx)',
-                color: '#6366f1',
-                points: wanTxPts.map((p) => ({ x: new Date(p.timestamp).getTime(), y: p.value })),
+                color: '#2e85ff',
+                points: toChartPoints(wanTxPts),
               },
             ]}
           />
-        </div>
+        </Panel>
 
-        <div className="card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">DNS Query Rate</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Queries per second & blocked traffic</p>
+        <Panel
+          title="WAN Latency & DNS QPS"
+          subtitle={
+            dnsStats
+              ? `${dnsStats.filter_rules.toLocaleString()} filter rules · avg DNS ${dnsStats.avg_latency_ms.toFixed(1)} ms`
+              : 'Gateway probe latency and live resolver query rate'
+          }
+          action={
+            <div className="flex items-center gap-0.5 rounded-lg border border-line bg-canvas p-0.5 text-[11px]">
+              {(
+                [
+                  { id: 'both', label: 'Both' },
+                  { id: 'latency', label: 'Latency' },
+                  { id: 'dns', label: 'DNS QPS' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setTelemetryMode(m.id)}
+                  className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
+                    telemetryMode === m.id
+                      ? 'bg-accent text-white'
+                      : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              {(dnsStats?.filter_rules ?? 0).toLocaleString()} active rules
-            </span>
-          </div>
-          <TimeSeriesChart
-            height={190}
-            formatValue={(v) => `${v.toFixed(1)} q/s`}
-            series={[
-              {
-                name: 'Total QPS',
-                color: '#3b82f6',
-                points: dnsQpsPts.map((p) => ({ x: new Date(p.timestamp).getTime(), y: p.value })),
-              },
-              {
-                name: 'Blocked QPS',
-                color: '#f43f5e',
-                points: dnsBlockedPts.map((p) => ({ x: new Date(p.timestamp).getTime(), y: p.value })),
-              },
-            ]}
-          />
-        </div>
+          }
+        >
+          {telemetryMode === 'both' ? (
+            <div className="space-y-3">
+              <TimeSeriesChart
+                height={102}
+                formatValue={(v) => `${v.toFixed(1)} ms`}
+                emptyText="Waiting for WAN latency samples..."
+                series={[
+                  {
+                    name: 'WAN Latency',
+                    color: '#f59e0b',
+                    points: toChartPoints(wanLatencyPts),
+                  },
+                ]}
+              />
+              <div className="border-t border-line pt-2.5">
+                <TimeSeriesChart
+                  height={102}
+                  formatValue={(v) => `${v.toFixed(1)} q/s`}
+                  emptyText="Waiting for DNS QPS samples..."
+                  series={[
+                    {
+                      name: 'DNS QPS',
+                      color: '#006fff',
+                      points: toChartPoints(dnsQpsPts),
+                    },
+                  ]}
+                />
+              </div>
+            </div>
+          ) : telemetryMode === 'latency' ? (
+            <TimeSeriesChart
+              height={236}
+              formatValue={(v) => `${v.toFixed(1)} ms`}
+              emptyText="Waiting for WAN latency samples..."
+              series={[
+                {
+                  name: 'WAN Latency',
+                  color: '#f59e0b',
+                  points: toChartPoints(wanLatencyPts),
+                },
+              ]}
+            />
+          ) : (
+            <TimeSeriesChart
+              height={236}
+              formatValue={(v) => `${v.toFixed(1)} q/s`}
+              emptyText="Waiting for DNS QPS samples..."
+              series={[
+                {
+                  name: 'DNS QPS',
+                  color: '#006fff',
+                  points: toChartPoints(dnsQpsPts),
+                },
+              ]}
+            />
+          )}
+        </Panel>
       </div>
 
       {/* Bottom Insights Grid */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Top Talkers */}
-        <div className="card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Top Talkers</h3>
-            <button onClick={() => onNavigate?.('clients')} className="text-xs font-medium text-blue-500 hover:underline">
-              All Clients
+        {/* Top Active Clients */}
+        <Panel
+          title="Top Active Clients"
+          subtitle="Ranked by live bandwidth, click to open client profile"
+          action={
+            <button
+              type="button"
+              onClick={() => navigateTo('/clients')}
+              className="text-xs font-medium text-accent hover:underline cursor-pointer"
+            >
+              All Clients →
             </button>
-          </div>
+          }
+        >
           {topTalkers.length === 0 ? (
-            <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">No active device traffic recorded yet.</p>
+            <p className="py-8 text-center text-xs text-ink-muted">No active client traffic recorded yet.</p>
           ) : (
-            <div className="space-y-2.5">
+            <div className="space-y-1.5">
               {topTalkers.map((t, idx) => {
                 const label = t.display_name || t.hostname || t.ipv4 || t.mac || `Client ${idx + 1}`
                 const totalRate = t.rx_bps + t.tx_bps
                 const totalBytes = t.total_rx_bytes + t.total_tx_bytes
                 const maxRate = Math.max(1, topTalkers[0].rx_bps + topTalkers[0].tx_bps)
-                const pct = totalRate > 0 ? (totalRate / maxRate) * 100 : 15
+                const pct = totalRate > 0 ? (totalRate / maxRate) * 100 : 12
+                const target = t.device_id ? `/clients/${encodeURIComponent(t.device_id)}` : '/clients'
                 return (
-                  <div key={`${t.device_id || label}-${idx}`} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{label}</span>
-                        {t.ipv4 && <span className="font-mono text-[11px] text-slate-400">{t.ipv4}</span>}
+                  <button
+                    key={`${t.device_id || label}-${idx}`}
+                    type="button"
+                    onClick={() => navigateTo(target)}
+                    className="w-full rounded-lg px-2 py-2 text-left transition hover:bg-surface-hover cursor-pointer"
+                  >
+                    <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${t.online ? 'bg-ok' : 'bg-ink-muted'}`}
+                        />
+                        <span className="truncate font-medium text-ink">{label}</span>
+                        {t.ipv4 && <span className="font-mono text-[11px] text-ink-muted">{t.ipv4}</span>}
                       </div>
-                      <div className="shrink-0 font-mono text-slate-600 dark:text-slate-300">
+                      <span className="shrink-0 font-mono text-xs font-medium text-ink-secondary tabular-nums">
                         {totalRate > 0 ? formatBps(totalRate) : formatBytes(totalBytes)}
+                      </span>
+                    </div>
+                    <ProgressBar percent={pct} colorClass="bg-accent" />
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </Panel>
+
+        {/* Top Blocked Domains & DNS Upstreams Health */}
+        <Panel
+          title="DNS Filtering & Upstreams"
+          subtitle="Most frequently blocked domains and resolver upstream health"
+          action={
+            <button
+              type="button"
+              onClick={() => navigateTo('/dns')}
+              className="text-xs font-medium text-accent hover:underline cursor-pointer"
+            >
+              DNS Log →
+            </button>
+          }
+        >
+          <div className="space-y-4">
+            <div>
+              <div className="mb-2 flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-ink-muted">
+                <span>Top Blocked Domains</span>
+                <span className="inline-flex items-center gap-1 normal-case tracking-normal text-ink-secondary">
+                  <Shield className="h-3 w-3 text-ok" />
+                  {globalPaused ? 'Paused' : 'Active'}
+                </span>
+              </div>
+              {!dnsStats?.top_blocked || dnsStats.top_blocked.length === 0 ? (
+                <p className="py-4 text-center text-xs text-ink-muted">No blocked queries recorded yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {dnsStats.top_blocked.slice(0, 5).map((item) => {
+                    const maxCount = Math.max(1, dnsStats.top_blocked[0]?.count || 1)
+                    return (
+                      <div key={item.key} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="truncate font-mono text-ink">{item.key}</span>
+                          <span className="shrink-0 font-mono text-danger tabular-nums">
+                            {item.count.toLocaleString()}
+                          </span>
+                        </div>
+                        <ProgressBar percent={(item.count / maxCount) * 100} colorClass="bg-danger" />
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            {upstreams.length > 0 && (
+              <div className="border-t border-line pt-3">
+                <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-ink-muted">
+                  DNS Upstreams
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {upstreams.slice(0, 4).map((u) => (
+                    <div
+                      key={u.address}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-line bg-canvas/60 px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div
+                          className="truncate font-mono text-[11px] font-medium text-ink"
+                          title={u.address}
+                        >
+                          {u.address}
+                        </div>
+                        <div className="text-[10px] uppercase text-ink-muted">{u.protocol || 'dns'}</div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
+                          {u.avg_latency_ms.toFixed(0)} ms
+                        </span>
+                        <StatusPill tone={u.healthy ? 'ok' : 'danger'} dot>
+                          {u.healthy ? 'OK' : 'Down'}
+                        </StatusPill>
                       </div>
                     </div>
-                    <ProgressBar percent={pct} colorClass="bg-blue-500" />
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Top Blocked Domains */}
-        <div className="card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Top Blocked Domains</h3>
-            <button onClick={() => onNavigate?.('dns')} className="text-xs font-medium text-blue-500 hover:underline">
-              DNS Log
-            </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-          {!dnsStats?.top_blocked || dnsStats.top_blocked.length === 0 ? (
-            <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">No blocked queries recorded yet.</p>
-          ) : (
-            <div className="space-y-2.5">
-              {dnsStats.top_blocked.slice(0, 6).map((item) => {
-                const maxCount = Math.max(1, dnsStats.top_blocked?.[0]?.count || 1)
-                return (
-                  <div key={item.key} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="truncate font-mono text-slate-800 dark:text-slate-200">{item.key}</span>
-                      <span className="shrink-0 font-mono text-rose-400">{item.count.toLocaleString()}</span>
-                    </div>
-                    <ProgressBar percent={(item.count / maxCount) * 100} colorClass="bg-rose-500" />
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
+        </Panel>
 
         {/* Recent Unacknowledged Alerts */}
-        <div className="card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Recent Unacknowledged Alerts</h3>
-            <button onClick={() => onNavigate?.('alerts')} className="text-xs font-medium text-blue-500 hover:underline">
-              View All
+        <Panel
+          title="Recent Unacknowledged Alerts"
+          subtitle={alerts.length > 0 ? `${alerts.length} pending acknowledgement` : 'No pending alerts'}
+          action={
+            <button
+              type="button"
+              onClick={() => navigateTo('/alerts')}
+              className="text-xs font-medium text-accent hover:underline cursor-pointer"
+            >
+              View All →
             </button>
-          </div>
+          }
+        >
           {alerts.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-6 text-xs text-slate-500 dark:text-slate-400">
-              <Check className="mb-1 h-5 w-5 text-emerald-500" />
+            <div className="flex flex-col items-center justify-center py-8 text-xs text-ink-muted">
+              <Check className="mb-1.5 h-5 w-5 text-ok" />
               All caught up — no unacknowledged alerts.
             </div>
           ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {alerts.slice(0, 5).map((al) => (
-                <div key={al.id} className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                          al.severity === 'critical'
-                            ? 'bg-red-500/15 text-red-400'
-                            : al.severity === 'warning'
-                              ? 'bg-amber-500/15 text-amber-400'
-                              : 'bg-blue-500/15 text-blue-400'
-                        }`}
-                      >
-                        {al.severity}
-                      </span>
-                      <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">{al.title}</span>
-                    </div>
-                    <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">{al.message}</p>
-                    <span className="text-[10px] text-slate-400">{timeAgo(al.created_at)}</span>
-                  </div>
-                  <button
-                    onClick={() => ackAlert(al.id)}
-                    disabled={ackingId === al.id}
-                    className="btn-secondary shrink-0 px-2 py-1 text-xs"
+            <div className="divide-y divide-line">
+              {alerts.slice(0, 5).map((al) => {
+                const isAcking = ackAlertMutation.isPending && ackAlertMutation.variables === al.id
+                return (
+                  <div
+                    key={al.id}
+                    className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
                   >
-                    Ack
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <StatusPill tone={alertTone(al.severity)}>{al.severity}</StatusPill>
+                        <span className="truncate text-xs font-semibold text-ink">{al.title}</span>
+                      </div>
+                      <p className="mt-1 truncate text-xs text-ink-secondary">{al.message}</p>
+                      <span className="text-[10px] text-ink-muted tabular-nums">
+                        {timeAgo(al.created_at)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => ackAlertMutation.mutate(al.id)}
+                      disabled={isAcking}
+                      className="btn-secondary shrink-0 px-2.5 py-1 text-xs"
+                    >
+                      {isAcking ? '...' : 'Ack'}
+                    </button>
+                  </div>
+                )
+              })}
             </div>
           )}
-        </div>
+        </Panel>
 
-        {/* Host CPU / RAM / Disk Mini-Card */}
-        <div className="card p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-blue-500" />
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Host Health</h3>
-            </div>
-            <button onClick={() => onNavigate?.('system')} className="text-xs font-medium text-blue-500 hover:underline">
-              System Details
+        {/* Host Resources */}
+        <Panel
+          title="Host Resources"
+          subtitle={
+            overview
+              ? `${overview.active_flows.toLocaleString()} active flows · DB ${formatBytes(overview.db_size_bytes)}`
+              : 'Gateway appliance CPU, memory, and storage utilization'
+          }
+          action={
+            <button
+              type="button"
+              onClick={() => navigateTo('/system')}
+              className="text-xs font-medium text-accent hover:underline cursor-pointer"
+            >
+              System Details →
             </button>
-          </div>
+          }
+        >
           <div className="space-y-3.5">
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-                  <Cpu className="h-3.5 w-3.5 text-blue-400" />
+                <span className="inline-flex items-center gap-1.5 text-ink-secondary">
+                  <Cpu className="h-3.5 w-3.5 text-accent" />
                   CPU Utilization
                 </span>
-                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                <span className="font-mono font-semibold text-ink tabular-nums">
                   {cpuPct.toFixed(1)}%
-                  {typeof load1 === 'number' ? ` · load ${load1.toFixed(2)}` : ''}
+                  {typeof host?.load1 === 'number' ? ` · load ${host.load1.toFixed(2)}` : ''}
                 </span>
               </div>
-              <ProgressBar percent={cpuPct} colorClass="bg-blue-500" />
+              <ProgressBar percent={cpuPct} colorClass="bg-accent" />
             </div>
 
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-                  <Activity className="h-3.5 w-3.5 text-indigo-400" />
+                <span className="inline-flex items-center gap-1.5 text-ink-secondary">
+                  <Activity className="h-3.5 w-3.5 text-accent" />
                   Memory
                 </span>
-                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                <span className="font-mono font-semibold text-ink tabular-nums">
                   {memPct.toFixed(1)}%
                   {host?.mem_used_bytes && host?.mem_total_bytes
                     ? ` (${formatBytes(host.mem_used_bytes)} / ${formatBytes(host.mem_total_bytes)})`
                     : ''}
                 </span>
               </div>
-              <ProgressBar percent={memPct} colorClass="bg-indigo-500" />
+              <ProgressBar percent={memPct} colorClass="bg-accent" />
             </div>
 
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-                  <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="inline-flex items-center gap-1.5 text-ink-secondary">
+                  <HardDrive className="h-3.5 w-3.5 text-ok" />
                   Storage / Disk
                 </span>
-                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                <span className="font-mono font-semibold text-ink tabular-nums">
                   {diskPct.toFixed(1)}%
                   {host?.disk_used_bytes && host?.disk_total_bytes
                     ? ` (${formatBytes(host.disk_used_bytes)} / ${formatBytes(host.disk_total_bytes)})`
                     : ''}
                 </span>
               </div>
-              <ProgressBar percent={diskPct} colorClass="bg-emerald-500" />
+              <ProgressBar percent={diskPct} colorClass="bg-ok" />
             </div>
 
-            {alerts.some((a) => a.severity === 'critical') && (
-              <div className="flex items-center gap-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-400">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                Active critical alerts detected — review Alerts & Activity.
-              </div>
-            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5 text-[11px] text-ink-muted tabular-nums">
+              <span>Host uptime: {formatUptime(host?.uptime_sec)}</span>
+              {host && (
+                <span>
+                  Load avg: {host.load1.toFixed(2)} / {host.load5.toFixed(2)} / {host.load15.toFixed(2)}
+                </span>
+              )}
+            </div>
           </div>
-        </div>
+        </Panel>
       </div>
     </div>
   )

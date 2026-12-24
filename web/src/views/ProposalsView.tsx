@@ -1,12 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useClipboard } from '@mantine/hooks'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Code2,
+  Copy,
   Flag,
   GitPullRequest,
   Link2,
@@ -14,22 +14,41 @@ import {
   Plus,
   RefreshCw,
   Save,
-  Search,
   ShieldAlert,
   Sliders,
   X,
   XCircle,
 } from 'lucide-react'
-import { DataFlag, Proposal, ReconcileConfig, api, getErrorMessage, timeAgo } from '../api'
+import React, { useMemo, useState } from 'react'
+import { useParams } from 'wouter'
+import {
+  api,
+  getErrorMessage,
+  timeAgo,
+  type CreateFlagRequest,
+  type DataFlag,
+  type Proposal,
+  type ReconcileConfig,
+  type ReconcileSummary,
+  type SubmitProposalRequest,
+} from '../api'
+import { DataTable, type UniFiColumnDef } from '../components/ui/DataTable'
+import {
+  InspectorDrawer,
+  MetricTile,
+  ModalDialog,
+  Panel,
+  SegmentedTabs,
+  StatusPill,
+} from '../components/ui/UniFiPrimitives'
+import { qk, queryClient } from '../state/queries'
+import { navigateTo } from '../state/router'
 
-interface ProposalsViewProps {
-  refreshTick: number
-  onQueueChanged?: () => void
-}
-
-type MainSubTab = 'proposals' | 'flags' | 'policy'
+type ReviewTab = 'proposals' | 'flags' | 'policy'
 type ProposalFilter = 'active' | 'validated' | 'conflicted' | 'invalid' | 'applied' | 'rejected' | 'all'
 type FlagFilter = 'active' | 'resolved' | 'dismissed' | 'all'
+type FlagResolutionStatus = 'resolved' | 'dismissed' | 'open' | 'in_review'
+type PillTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger'
 
 const PROPOSAL_FILTERS: { id: ProposalFilter; label: string }[] = [
   { id: 'active', label: 'Active' },
@@ -66,21 +85,106 @@ const FLAG_REASONS: { value: string; label: string }[] = [
   { value: 'missing_metadata', label: 'Missing Metadata' },
 ]
 
-const PROPOSAL_KINDS: { kind: string; label: string; description: string; destructive?: boolean }[] = [
-  { kind: 'upsert_device', label: 'Upsert Device', description: 'Create or update device inventory, MACs, aliases & reservations' },
-  { kind: 'delete_device', label: 'Delete Device', description: 'Remove a device from the Shepherd registry', destructive: true },
-  { kind: 'upsert_dns_record', label: 'Upsert DNS Record', description: 'Create or modify a custom local DNS record' },
-  { kind: 'delete_dns_record', label: 'Delete DNS Record', description: 'Remove a custom local DNS record', destructive: true },
-  { kind: 'add_user_rule', label: 'Add DNS Rule', description: 'Append a custom AdGuard/AdBlock filter rule' },
-  { kind: 'remove_user_rule', label: 'Remove DNS Rule', description: 'Remove a custom DNS filter rule', destructive: true },
-  { kind: 'upsert_group', label: 'Upsert Group', description: 'Create or modify a device group and its DNS profile' },
-  { kind: 'delete_group', label: 'Delete Group', description: 'Remove a device group', destructive: true },
-  { kind: 'upsert_network', label: 'Upsert Network', description: 'Create or modify a network subnet, DHCP pool, or RA config' },
-  { kind: 'delete_network', label: 'Delete Network', description: 'Remove a network configuration', destructive: true },
-  { kind: 'upsert_infra_node', label: 'Upsert Infra Node', description: 'Create or modify a switch, AP, or topology node' },
-  { kind: 'delete_infra_node', label: 'Delete Infra Node', description: 'Remove an infrastructure node from topology', destructive: true },
-  { kind: 'upsert_device_link', label: 'Upsert Device Link', description: 'Create or modify a manual device-to-infrastructure link' },
-  { kind: 'delete_device_link', label: 'Delete Device Link', description: 'Remove a manual device link', destructive: true },
+const PROPOSAL_KINDS: {
+  kind: string
+  label: string
+  description: string
+  destructive?: boolean
+  samplePayload: string
+}[] = [
+  {
+    kind: 'upsert_device',
+    label: 'Upsert Device',
+    description: 'Create or update device inventory, MACs, aliases & reservations',
+    samplePayload:
+      '{\n  "id": "dev-example",\n  "hostname": "example-host",\n  "macs": ["aa:bb:cc:dd:ee:ff"]\n}',
+  },
+  {
+    kind: 'delete_device',
+    label: 'Delete Device',
+    description: 'Remove a device from the Shepherd registry',
+    destructive: true,
+    samplePayload: '{\n  "id": "dev-example"\n}',
+  },
+  {
+    kind: 'upsert_dns_record',
+    label: 'Upsert DNS Record',
+    description: 'Create or modify a custom local DNS record',
+    samplePayload:
+      '{\n  "id": "rec-example",\n  "name": "app.lan",\n  "type": "A",\n  "value": "192.168.1.50"\n}',
+  },
+  {
+    kind: 'delete_dns_record',
+    label: 'Delete DNS Record',
+    description: 'Remove a custom local DNS record',
+    destructive: true,
+    samplePayload: '{\n  "id": "rec-example"\n}',
+  },
+  {
+    kind: 'add_user_rule',
+    label: 'Add DNS Rule',
+    description: 'Append a custom AdGuard/AdBlock filter rule',
+    samplePayload: '{\n  "rule": "||ads.example.com^"\n}',
+  },
+  {
+    kind: 'remove_user_rule',
+    label: 'Remove DNS Rule',
+    description: 'Remove a custom DNS filter rule',
+    destructive: true,
+    samplePayload: '{\n  "rule": "||ads.example.com^"\n}',
+  },
+  {
+    kind: 'upsert_group',
+    label: 'Upsert Group',
+    description: 'Create or modify a device group and its DNS profile',
+    samplePayload: '{\n  "name": "iot",\n  "description": "IoT devices"\n}',
+  },
+  {
+    kind: 'delete_group',
+    label: 'Delete Group',
+    description: 'Remove a device group',
+    destructive: true,
+    samplePayload: '{\n  "name": "iot"\n}',
+  },
+  {
+    kind: 'upsert_network',
+    label: 'Upsert Network',
+    description: 'Create or modify a network subnet, DHCP pool, or RA config',
+    samplePayload: '{\n  "id": "lan",\n  "name": "Primary LAN"\n}',
+  },
+  {
+    kind: 'delete_network',
+    label: 'Delete Network',
+    description: 'Remove a network configuration',
+    destructive: true,
+    samplePayload: '{\n  "id": "lan"\n}',
+  },
+  {
+    kind: 'upsert_infra_node',
+    label: 'Upsert Infra Node',
+    description: 'Create or modify a switch, AP, or topology node',
+    samplePayload: '{\n  "id": "sw-core",\n  "name": "Core Switch",\n  "kind": "switch"\n}',
+  },
+  {
+    kind: 'delete_infra_node',
+    label: 'Delete Infra Node',
+    description: 'Remove an infrastructure node from topology',
+    destructive: true,
+    samplePayload: '{\n  "id": "sw-core"\n}',
+  },
+  {
+    kind: 'upsert_device_link',
+    label: 'Upsert Device Link',
+    description: 'Create or modify a manual device-to-infrastructure link',
+    samplePayload: '{\n  "device_id": "dev-example",\n  "node_id": "sw-core",\n  "port": "eth1"\n}',
+  },
+  {
+    kind: 'delete_device_link',
+    label: 'Delete Device Link',
+    description: 'Remove a manual device link',
+    destructive: true,
+    samplePayload: '{\n  "device_id": "dev-example"\n}',
+  },
 ]
 
 const DEFAULT_RECONCILE_CONFIG: ReconcileConfig = {
@@ -91,75 +195,68 @@ const DEFAULT_RECONCILE_CONFIG: ReconcileConfig = {
   kind_policies: {},
 }
 
+const EMPTY_PROPOSALS: Proposal[] = []
+const EMPTY_FLAGS: DataFlag[] = []
+
 function isProposalActive(status: string): boolean {
   return status === 'pending' || status === 'validated' || status === 'invalid' || status === 'conflicted'
 }
 
-function isFlagActive(status: string): boolean {
-  return status === 'open' || status === 'in_review'
-}
-
-function proposalStatusClass(status: string): string {
+function proposalStatusTone(status: string): PillTone {
   switch (status) {
     case 'validated':
-      return 'border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+      return 'accent'
     case 'conflicted':
-      return 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+      return 'warn'
     case 'invalid':
-      return 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+      return 'danger'
     case 'applied':
-      return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+      return 'ok'
     case 'rejected':
-      return 'border-slate-400/30 bg-slate-500/10 text-slate-600 dark:text-slate-400'
     case 'superseded':
-      return 'border-purple-500/30 bg-purple-500/10 text-purple-600 dark:text-purple-400'
+      return 'neutral'
     default:
-      return 'border-cyan-500/30 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400'
+      return 'accent'
   }
 }
 
-function proposalKindClass(kind: string): string {
-  if (kind.startsWith('delete_') || kind.startsWith('remove_')) {
-    return 'border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-300'
-  }
-  return 'border-indigo-500/25 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300'
+function isDestructiveKind(kind: string): boolean {
+  return kind.startsWith('delete_') || kind.startsWith('remove_')
 }
 
-function confidenceClass(confidence: number): string {
-  if (confidence >= 0.85) return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-  if (confidence >= 0.6) return 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-  return 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+function confidenceToneClass(confidence: number): string {
+  if (confidence >= 0.85) return 'text-ok'
+  if (confidence >= 0.6) return 'text-warn'
+  return 'text-danger'
 }
 
-function flagReasonClass(reason: string): string {
+function flagReasonTone(reason: string): PillTone {
   switch (reason) {
-    case 'outdated':
-      return 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
     case 'possibly_incorrect':
-      return 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+      return 'danger'
+    case 'outdated':
     case 'stale':
-      return 'border-orange-500/30 bg-orange-500/10 text-orange-600 dark:text-orange-400'
+      return 'warn'
     case 'duplicate':
-      return 'border-purple-500/30 bg-purple-500/10 text-purple-600 dark:text-purple-400'
     case 'missing_metadata':
-      return 'border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+      return 'accent'
     default:
-      return 'border-slate-400/30 bg-slate-500/10 text-slate-600 dark:text-slate-300'
+      return 'neutral'
   }
 }
 
-function flagStatusClass(status: string): string {
+function flagStatusTone(status: string): PillTone {
   switch (status) {
     case 'open':
-      return 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+      return 'warn'
     case 'in_review':
-      return 'border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+      return 'accent'
     case 'resolved':
-      return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+      return 'ok'
     case 'dismissed':
-      return 'border-slate-400/30 bg-slate-500/10 text-slate-500 dark:text-slate-400'
+      return 'neutral'
     default:
-      return 'border-slate-400/30 bg-slate-500/10 text-slate-500 dark:text-slate-400'
+      return 'neutral'
   }
 }
 
@@ -179,28 +276,45 @@ function formatPayloadJSON(payload: unknown): string {
   }
 }
 
-export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProps) {
-  const [subTab, setSubTab] = useState<MainSubTab>('proposals')
+function normalizeFlagResolutionStatus(status: string): FlagResolutionStatus {
+  if (status === 'open' || status === 'in_review' || status === 'resolved' || status === 'dismissed') {
+    return status
+  }
+  return 'resolved'
+}
 
-  // Proposals state
+export function ProposalsView() {
+  const params = useParams<{ tab?: string }>()
+  const activeTab: ReviewTab = params.tab === 'flags' || params.tab === 'policy' ? params.tab : 'proposals'
+
+  const setTab = (next: ReviewTab) => {
+    navigateTo(`/review/${next}`, { replace: true })
+  }
+
+  // Filter & selection state
   const [proposalFilter, setProposalFilter] = useState<ProposalFilter>('active')
-  const [proposalSearch, setProposalSearch] = useState('')
-  const [proposals, setProposals] = useState<Proposal[]>([])
-  const [activeProposalsCount, setActiveProposalsCount] = useState(0)
-  const [expandedPayloads, setExpandedPayloads] = useState<Record<string, boolean>>({})
-  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({})
-  const [actingProposalId, setActingProposalId] = useState<string | null>(null)
-  const [reconciling, setReconciling] = useState(false)
-
-  // Flags state
   const [flagFilter, setFlagFilter] = useState<FlagFilter>('active')
-  const [flagSearch, setFlagSearch] = useState('')
-  const [flags, setFlags] = useState<DataFlag[]>([])
-  const [activeFlagsCount, setActiveFlagsCount] = useState(0)
-  const [flagResolutionNotes, setFlagResolutionNotes] = useState<Record<string, string>>({})
-  const [actingFlagId, setActingFlagId] = useState<string | null>(null)
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null)
+  const [selectedFlagId, setSelectedFlagId] = useState<string | null>(null)
 
-  // Create Flag modal state
+  // Inspector review inputs
+  const [proposalReviewNote, setProposalReviewNote] = useState('')
+  const [flagResolutionStatus, setFlagResolutionStatus] = useState<FlagResolutionStatus>('resolved')
+  const [flagResolutionNote, setFlagResolutionNote] = useState('')
+
+  // Modals state
+  const [newProposalOpen, setNewProposalOpen] = useState(false)
+  const [proposalForm, setProposalForm] = useState({
+    kind: 'upsert_device',
+    target_key: '',
+    summary: '',
+    confidence: 0.9,
+    flag_id: '',
+    rationale: '',
+    payloadText: PROPOSAL_KINDS[0].samplePayload,
+  })
+  const [proposalPayloadError, setProposalPayloadError] = useState<string | null>(null)
+
   const [flagModalOpen, setFlagModalOpen] = useState(false)
   const [flagForm, setFlagForm] = useState({
     target_kind: 'device',
@@ -209,248 +323,306 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     reason: 'outdated',
     note: '',
   })
-  const [creatingFlag, setCreatingFlag] = useState(false)
 
-  // Reconciler Policy state
-  const [policy, setPolicy] = useState<ReconcileConfig>(DEFAULT_RECONCILE_CONFIG)
-  const [policyLoaded, setPolicyLoaded] = useState(false)
-  const [savingPolicy, setSavingPolicy] = useState(false)
+  // Policy editable draft (null = clean, synced with server query)
+  const [policyOverrides, setPolicyOverrides] = useState<ReconcileConfig | null>(null)
 
-  // Shared UI state
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  // Feedback banners
+  const [reconcileSummary, setReconcileSummary] = useState<ReconcileSummary | null>(null)
+  const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+
+  const payloadClipboard = useClipboard({ timeout: 2000 })
 
   const showToast = (msg: string) => {
     setToast(msg)
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000)
   }
 
-  const loadProposals = useCallback(async () => {
-    const [listRes, activeRes] = await Promise.allSettled([
-      api.proposals.list(proposalFilter === 'all' ? undefined : { status: proposalFilter }),
-      proposalFilter === 'active' ? Promise.resolve(null) : api.proposals.list({ status: 'active' }),
-    ])
-    if (listRes.status === 'fulfilled') {
-      const rows = Array.isArray(listRes.value) ? listRes.value : []
-      setProposals(rows)
-      if (proposalFilter === 'active') {
-        setActiveProposalsCount(rows.length)
-      }
-    } else {
-      throw listRes.reason
-    }
-    if (proposalFilter !== 'active' && activeRes.status === 'fulfilled' && Array.isArray(activeRes.value)) {
-      setActiveProposalsCount(activeRes.value.length)
-    }
-  }, [proposalFilter])
+  // Queries
+  const activeProposalsQ = useQuery({
+    queryKey: qk.proposals({ status: 'active' }),
+    queryFn: () => api.proposals.list({ status: 'active' }),
+  })
 
-  const loadFlags = useCallback(async () => {
-    const [listRes, activeRes] = await Promise.allSettled([
-      api.flags.list(flagFilter === 'all' ? undefined : { status: flagFilter }),
-      flagFilter === 'active' ? Promise.resolve(null) : api.flags.list({ status: 'active' }),
-    ])
-    if (listRes.status === 'fulfilled') {
-      const rows = Array.isArray(listRes.value) ? listRes.value : []
-      setFlags(rows)
-      if (flagFilter === 'active') {
-        setActiveFlagsCount(rows.length)
-      }
-    } else {
-      throw listRes.reason
-    }
-    if (flagFilter !== 'active' && activeRes.status === 'fulfilled' && Array.isArray(activeRes.value)) {
-      setActiveFlagsCount(activeRes.value.length)
-    }
-  }, [flagFilter])
+  const proposalsParams = proposalFilter === 'all' ? undefined : { status: proposalFilter }
+  const proposalsQ = useQuery({
+    queryKey: qk.proposals(proposalsParams),
+    queryFn: () => api.proposals.list(proposalsParams),
+  })
 
-  const loadPolicy = useCallback(async () => {
-    const cfg = await api.reconcile.getConfig()
-    if (cfg) {
-      setPolicy({
-        enabled: Boolean(cfg.enabled),
-        interval_sec: Number(cfg.interval_sec) || 60,
-        default_action: cfg.default_action || 'require_approval',
-        min_auto_apply_confidence:
-          typeof cfg.min_auto_apply_confidence === 'number' ? cfg.min_auto_apply_confidence : 0.9,
-        kind_policies: { ...(cfg.kind_policies || {}) },
-      })
-      setPolicyLoaded(true)
+  const activeFlagsQ = useQuery({
+    queryKey: qk.flags({ status: 'active' }),
+    queryFn: () => api.flags.list({ status: 'active' }),
+  })
+
+  const flagsParams = flagFilter === 'all' ? undefined : { status: flagFilter }
+  const flagsQ = useQuery({
+    queryKey: qk.flags(flagsParams),
+    queryFn: () => api.flags.list(flagsParams),
+  })
+
+  const policyQ = useQuery({
+    queryKey: qk.reconcileConfig,
+    queryFn: () => api.reconcile.getConfig(),
+  })
+
+  const basePolicy = useMemo<ReconcileConfig>(() => {
+    if (!policyQ.data) return DEFAULT_RECONCILE_CONFIG
+    return {
+      enabled: Boolean(policyQ.data.enabled),
+      interval_sec: Number(policyQ.data.interval_sec) || 60,
+      default_action: policyQ.data.default_action || 'require_approval',
+      min_auto_apply_confidence:
+        typeof policyQ.data.min_auto_apply_confidence === 'number'
+          ? policyQ.data.min_auto_apply_confidence
+          : 0.9,
+      kind_policies: { ...policyQ.data.kind_policies },
     }
-  }, [])
+  }, [policyQ.data])
 
-  const loadAll = useCallback(async () => {
-    setLoading(true)
-    try {
-      const tasks: Promise<unknown>[] = [loadProposals(), loadFlags()]
-      if (subTab === 'policy' || !policyLoaded) {
-        tasks.push(loadPolicy())
-      }
-      const results = await Promise.allSettled(tasks)
-      const firstRejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined
-      if (firstRejected) {
-        setError(getErrorMessage(firstRejected.reason, 'Failed to load review queue data'))
-      } else {
-        setError(null)
-      }
-    } finally {
-      setLoading(false)
-    }
-  }, [loadProposals, loadFlags, loadPolicy, subTab, policyLoaded])
+  const policyDraft = policyOverrides ?? basePolicy
+  const updatePolicyDraft = (updater: (prev: ReconcileConfig) => ReconcileConfig) => {
+    setPolicyOverrides((prev) => updater(prev ?? basePolicy))
+  }
 
-  useEffect(() => {
-    loadAll()
-  }, [loadAll, refreshTick])
+  const activeProposals = activeProposalsQ.data ?? EMPTY_PROPOSALS
+  const proposals = proposalsQ.data ?? EMPTY_PROPOSALS
+  const activeFlags = activeFlagsQ.data ?? EMPTY_FLAGS
+  const flags = flagsQ.data ?? EMPTY_FLAGS
 
-  const filteredProposals = useMemo(() => {
-    const q = proposalSearch.trim().toLowerCase()
-    if (!q) return proposals
-    return proposals.filter(
-      (p) =>
-        p.id.toLowerCase().includes(q) ||
-        p.kind.toLowerCase().includes(q) ||
-        p.target_key.toLowerCase().includes(q) ||
-        p.summary.toLowerCase().includes(q) ||
-        (p.rationale || '').toLowerCase().includes(q) ||
-        p.proposed_by.toLowerCase().includes(q) ||
-        (p.flag_id || '').toLowerCase().includes(q),
+  // Resolve selected proposal from loaded lists or fetch by ID if cross-linked
+  const proposalFromLists = useMemo(() => {
+    if (!selectedProposalId) return null
+    return (
+      proposals.find((p) => p.id === selectedProposalId) ??
+      activeProposals.find((p) => p.id === selectedProposalId) ??
+      null
     )
-  }, [proposals, proposalSearch])
+  }, [selectedProposalId, proposals, activeProposals])
 
-  const filteredFlags = useMemo(() => {
-    const q = flagSearch.trim().toLowerCase()
-    if (!q) return flags
-    return flags.filter(
-      (f) =>
-        f.id.toLowerCase().includes(q) ||
-        f.target_kind.toLowerCase().includes(q) ||
-        f.target_id.toLowerCase().includes(q) ||
-        (f.field || '').toLowerCase().includes(q) ||
-        f.reason.toLowerCase().includes(q) ||
-        f.note.toLowerCase().includes(q) ||
-        f.reported_by.toLowerCase().includes(q) ||
-        (f.linked_proposal_id || '').toLowerCase().includes(q),
+  const proposalDetailQ = useQuery({
+    queryKey: ['proposals', 'detail', selectedProposalId],
+    queryFn: () => api.proposals.get(selectedProposalId as string),
+    enabled: Boolean(selectedProposalId && !proposalFromLists),
+  })
+
+  const selectedProposal: Proposal | null = proposalFromLists ?? proposalDetailQ.data ?? null
+
+  const selectedFlag: DataFlag | null = useMemo(() => {
+    if (!selectedFlagId) return null
+    return (
+      flags.find((f) => f.id === selectedFlagId) ?? activeFlags.find((f) => f.id === selectedFlagId) ?? null
     )
-  }, [flags, flagSearch])
+  }, [selectedFlagId, flags, activeFlags])
 
-  const handleReconcileNow = async () => {
-    setReconciling(true)
-    setError(null)
-    try {
-      const res = await api.reconcile.run()
-      if (res) {
-        const parts: string[] = [
-          `${res.checked} checked`,
-          `${res.validated} validated`,
-          `${res.applied} applied`,
-        ]
-        if (res.conflicted > 0) parts.push(`${res.conflicted} conflicted`)
-        if (res.invalid > 0) parts.push(`${res.invalid} invalid`)
-        if (res.superseded > 0) parts.push(`${res.superseded} superseded`)
-        showToast(`Reconciliation complete: ${parts.join(', ')}`)
-      } else {
-        showToast('Reconciliation pass completed')
-      }
-      await loadAll()
-      onQueueChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Reconciliation run failed'))
-    } finally {
-      setReconciling(false)
-    }
+  const openProposal = (id: string) => {
+    setSelectedProposalId(id)
+    setProposalReviewNote('')
   }
 
-  const handleApproveProposal = async (p: Proposal) => {
-    setActingProposalId(p.id)
-    setError(null)
-    try {
-      const note = (reviewNotes[p.id] || '').trim()
-      await api.proposals.approve(p.id, { note })
-      setReviewNotes((prev) => {
-        const next = { ...prev }
-        delete next[p.id]
-        return next
-      })
-      showToast(`Approved and applied proposal "${p.summary}"`)
-      await loadAll()
-      onQueueChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to approve proposal'))
-    } finally {
-      setActingProposalId(null)
-    }
+  const openFlag = (flag: DataFlag) => {
+    setSelectedFlagId(flag.id)
+    setFlagResolutionStatus(
+      flag.status === 'open' || flag.status === 'in_review'
+        ? 'resolved'
+        : normalizeFlagResolutionStatus(flag.status),
+    )
+    setFlagResolutionNote(flag.resolution_note ?? '')
   }
 
-  const handleRejectProposal = async (p: Proposal) => {
-    setActingProposalId(p.id)
-    setError(null)
-    try {
-      const note = (reviewNotes[p.id] || '').trim()
-      await api.proposals.reject(p.id, { note })
-      setReviewNotes((prev) => {
-        const next = { ...prev }
-        delete next[p.id]
-        return next
-      })
-      showToast(`Rejected proposal "${p.summary}"`)
-      await loadAll()
-      onQueueChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to reject proposal'))
-    } finally {
-      setActingProposalId(null)
+  // Metrics
+  const { validatedCount, conflictedCount, invalidCount, conflictedOrInvalid } = useMemo(() => {
+    let validated = 0
+    let conflicted = 0
+    let invalid = 0
+    for (const p of activeProposals) {
+      if (p.status === 'validated') validated++
+      else if (p.status === 'conflicted') conflicted++
+      else if (p.status === 'invalid') invalid++
     }
+    return {
+      validatedCount: validated,
+      conflictedCount: conflicted,
+      invalidCount: invalid,
+      conflictedOrInvalid: conflicted + invalid,
+    }
+  }, [activeProposals])
+
+  const inReviewFlagsCount = useMemo(
+    () => activeFlags.filter((f) => f.status === 'in_review').length,
+    [activeFlags],
+  )
+
+  // Mutations
+  const invalidateReviewQueries = async (includeState = false) => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['proposals'] }),
+      queryClient.invalidateQueries({ queryKey: ['flags'] }),
+      ...(includeState
+        ? [
+            queryClient.invalidateQueries({ queryKey: ['revisions'] }),
+            queryClient.invalidateQueries({ queryKey: qk.stateYAML }),
+            queryClient.invalidateQueries({ queryKey: qk.devices }),
+            queryClient.invalidateQueries({ queryKey: qk.networks }),
+            queryClient.invalidateQueries({ queryKey: qk.groups }),
+            queryClient.invalidateQueries({ queryKey: ['dns'] }),
+            queryClient.invalidateQueries({ queryKey: ['topology'] }),
+          ]
+        : []),
+    ])
   }
 
-  const handleCreateFlag = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!flagForm.target_id.trim()) return
-    setCreatingFlag(true)
-    setError(null)
-    try {
-      await api.flags.create({
-        target_kind: flagForm.target_kind,
-        target_id: flagForm.target_id.trim(),
-        field: flagForm.field.trim() || undefined,
-        reason: flagForm.reason,
-        note: flagForm.note.trim(),
+  const reconcileMutation = useMutation({
+    mutationFn: () => api.reconcile.run(),
+    onSuccess: async (summary) => {
+      setErrorBanner(null)
+      setReconcileSummary(summary)
+      await invalidateReviewQueries(summary.applied > 0)
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Reconciliation run failed'))
+    },
+  })
+
+  const approveMutation = useMutation({
+    mutationFn: ({ id, note }: { id: string; note?: string }) =>
+      api.proposals.approve(id, note ? { note } : undefined),
+    onSuccess: async (updated) => {
+      setErrorBanner(null)
+      setProposalReviewNote('')
+      showToast(`Approved and applied "${updated.summary || updated.id}"`)
+      await invalidateReviewQueries(true)
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to approve proposal'))
+    },
+  })
+
+  const rejectMutation = useMutation({
+    mutationFn: ({ id, note }: { id: string; note?: string }) =>
+      api.proposals.reject(id, note ? { note } : undefined),
+    onSuccess: async (updated) => {
+      setErrorBanner(null)
+      setProposalReviewNote('')
+      showToast(`Rejected "${updated.summary || updated.id}"`)
+      await invalidateReviewQueries(false)
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to reject proposal'))
+    },
+  })
+
+  const submitProposalMutation = useMutation({
+    mutationFn: (body: SubmitProposalRequest) => api.proposals.submit(body),
+    onSuccess: async (created) => {
+      setErrorBanner(null)
+      setNewProposalOpen(false)
+      setProposalPayloadError(null)
+      setProposalForm({
+        kind: 'upsert_device',
+        target_key: '',
+        summary: '',
+        confidence: 0.9,
+        flag_id: '',
+        rationale: '',
+        payloadText: PROPOSAL_KINDS[0].samplePayload,
       })
+      showToast(`Submitted proposal "${created.summary || created.id}"`)
+      await invalidateReviewQueries(false)
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to submit proposal'))
+    },
+  })
+
+  const createFlagMutation = useMutation({
+    mutationFn: (body: CreateFlagRequest) => api.flags.create(body),
+    onSuccess: async () => {
+      setErrorBanner(null)
       setFlagModalOpen(false)
       setFlagForm({ target_kind: 'device', target_id: '', field: '', reason: 'outdated', note: '' })
       showToast('Data quality flag created')
-      await loadAll()
-      onQueueChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to create data flag'))
-    } finally {
-      setCreatingFlag(false)
-    }
+      await queryClient.invalidateQueries({ queryKey: ['flags'] })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to create data flag'))
+    },
+  })
+
+  const resolveFlagMutation = useMutation({
+    mutationFn: ({ id, status, note }: { id: string; status: FlagResolutionStatus; note?: string }) =>
+      api.flags.resolve(id, { status, note: note || undefined }),
+    onSuccess: async (updated) => {
+      setErrorBanner(null)
+      showToast(`Flag on ${updated.target_kind}/${updated.target_id} marked ${updated.status}`)
+      await queryClient.invalidateQueries({ queryKey: ['flags'] })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to update data flag'))
+    },
+  })
+
+  const savePolicyMutation = useMutation({
+    mutationFn: (body: ReconcileConfig) => api.reconcile.updateConfig(body),
+    onSuccess: async (saved) => {
+      setErrorBanner(null)
+      queryClient.setQueryData(qk.reconcileConfig, saved)
+      setPolicyOverrides(null)
+      showToast('Reconciler policy saved')
+      await queryClient.invalidateQueries({ queryKey: qk.reconcileConfig })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to save reconciler policy'))
+    },
+  })
+
+  // Handlers
+  const handleRefresh = () => {
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['proposals'] }),
+      queryClient.invalidateQueries({ queryKey: ['flags'] }),
+      queryClient.invalidateQueries({ queryKey: qk.reconcileConfig }),
+    ])
   }
 
-  const handleResolveFlag = async (f: DataFlag, status: 'resolved' | 'dismissed') => {
-    setActingFlagId(f.id)
-    setError(null)
+  const handleSubmitNewProposal = (e: React.FormEvent) => {
+    e.preventDefault()
+    setProposalPayloadError(null)
+    let parsedPayload: unknown
     try {
-      const note = (flagResolutionNotes[f.id] || '').trim()
-      await api.flags.resolve(f.id, { status, note })
-      setFlagResolutionNotes((prev) => {
-        const next = { ...prev }
-        delete next[f.id]
-        return next
-      })
-      showToast(`Flag on ${f.target_kind}/${f.target_id} marked ${status}`)
-      await loadAll()
-      onQueueChanged?.()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, `Failed to mark flag ${status}`))
-    } finally {
-      setActingFlagId(null)
+      parsedPayload = JSON.parse(proposalForm.payloadText)
+    } catch (err: unknown) {
+      setProposalPayloadError(getErrorMessage(err, 'Payload must be valid JSON'))
+      return
     }
+    const clampedConf = Math.max(0, Math.min(1, Number(proposalForm.confidence) || 0))
+    submitProposalMutation.mutate({
+      kind: proposalForm.kind,
+      target_key: proposalForm.target_key.trim() || undefined,
+      summary: proposalForm.summary.trim() || undefined,
+      confidence: Number(clampedConf.toFixed(2)),
+      flag_id: proposalForm.flag_id.trim() || undefined,
+      rationale: proposalForm.rationale.trim() || undefined,
+      payload: parsedPayload,
+    })
+  }
+
+  const handleCreateFlag = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!flagForm.target_id.trim()) return
+    createFlagMutation.mutate({
+      target_kind: flagForm.target_kind,
+      target_id: flagForm.target_id.trim(),
+      field: flagForm.field.trim() || undefined,
+      reason: flagForm.reason,
+      note: flagForm.note.trim(),
+    })
   }
 
   const handleKindPolicyChange = (kind: string, value: string) => {
-    setPolicy((prev) => {
-      const nextMap = { ...(prev.kind_policies || {}) }
+    updatePolicyDraft((prev) => {
+      const nextMap = { ...prev.kind_policies }
       if (value === 'inherit') {
         delete nextMap[kind]
       } else {
@@ -460,636 +632,623 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
     })
   }
 
-  const handleSavePolicy = async (e: React.FormEvent) => {
+  const handleSavePolicy = (e: React.FormEvent) => {
     e.preventDefault()
-    setSavingPolicy(true)
-    setError(null)
-    try {
-      const cleanPolicies: Record<string, string> = {}
-      for (const [k, v] of Object.entries(policy.kind_policies || {})) {
-        if (v === 'require_approval' || v === 'auto_apply') {
-          cleanPolicies[k] = v
-        }
+    const cleanPolicies: Record<string, string> = {}
+    for (const [k, v] of Object.entries(policyDraft.kind_policies || {})) {
+      if (v === 'require_approval' || v === 'auto_apply') {
+        cleanPolicies[k] = v
       }
-      const clampedConf = Math.max(0, Math.min(1, Number(policy.min_auto_apply_confidence) || 0))
-      const payload: ReconcileConfig = {
-        enabled: Boolean(policy.enabled),
-        interval_sec: Math.max(5, Number(policy.interval_sec) || 60),
-        default_action: policy.default_action === 'auto_apply' ? 'auto_apply' : 'require_approval',
-        min_auto_apply_confidence: Number(clampedConf.toFixed(2)),
-        kind_policies: cleanPolicies,
-      }
-      await api.reconcile.updateConfig(payload)
-      setPolicy(payload)
-      showToast('Reconciler policy saved')
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to save reconciler policy'))
-    } finally {
-      setSavingPolicy(false)
     }
+    const clampedConf = Math.max(0, Math.min(1, Number(policyDraft.min_auto_apply_confidence) || 0))
+    savePolicyMutation.mutate({
+      enabled: Boolean(policyDraft.enabled),
+      interval_sec: Math.max(5, Number(policyDraft.interval_sec) || 60),
+      default_action: policyDraft.default_action === 'auto_apply' ? 'auto_apply' : 'require_approval',
+      min_auto_apply_confidence: Number(clampedConf.toFixed(2)),
+      kind_policies: cleanPolicies,
+    })
   }
 
   const jumpToFlag = (flagId: string) => {
-    setSubTab('flags')
+    setSelectedProposalId(null)
+    setTab('flags')
     setFlagFilter('all')
-    setFlagSearch(flagId)
+    const existing = flags.find((f) => f.id === flagId) ?? activeFlags.find((f) => f.id === flagId) ?? null
+    if (existing) {
+      openFlag(existing)
+    } else {
+      setSelectedFlagId(flagId)
+      setFlagResolutionStatus('resolved')
+      setFlagResolutionNote('')
+    }
   }
 
   const jumpToProposal = (proposalId: string) => {
-    setSubTab('proposals')
+    setSelectedFlagId(null)
+    setTab('proposals')
     setProposalFilter('all')
-    setProposalSearch(proposalId)
+    openProposal(proposalId)
   }
 
+  const actingProposalId = approveMutation.isPending
+    ? approveMutation.variables?.id
+    : rejectMutation.isPending
+      ? rejectMutation.variables?.id
+      : null
+
+  // Table columns: Proposals
+  const proposalColumns = useMemo<UniFiColumnDef<Proposal>[]>(
+    () => [
+      {
+        accessorKey: 'status',
+        header: 'Status',
+        cell: ({ row }) => (
+          <StatusPill tone={proposalStatusTone(row.original.status)} dot>
+            {row.original.status}
+          </StatusPill>
+        ),
+      },
+      {
+        accessorKey: 'kind',
+        header: 'Kind',
+        cell: ({ row }) => {
+          const destructive = isDestructiveKind(row.original.kind)
+          return (
+            <span
+              className={`inline-flex rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap ${
+                destructive
+                  ? 'border-danger/25 bg-danger/10 text-danger'
+                  : 'border-accent/25 bg-accent-soft text-accent'
+              }`}
+            >
+              {row.original.kind}
+            </span>
+          )
+        },
+      },
+      {
+        accessorKey: 'summary',
+        header: 'Summary',
+        cell: ({ row }) => {
+          const p = row.original
+          const errCount = p.validation_errors?.length ?? 0
+          const conflictCount = p.conflicts_with?.length ?? 0
+          return (
+            <div className="max-w-xs space-y-0.5">
+              <div className="truncate font-medium text-ink">{p.summary || '(No summary)'}</div>
+              {(errCount > 0 || conflictCount > 0 || p.flag_id) && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {errCount > 0 && (
+                    <span className="inline-flex items-center gap-0.5 font-medium text-danger">
+                      <ShieldAlert className="h-3 w-3" />
+                      {errCount} err
+                    </span>
+                  )}
+                  {conflictCount > 0 && (
+                    <span className="inline-flex items-center gap-0.5 font-medium text-warn">
+                      <AlertTriangle className="h-3 w-3" />
+                      {conflictCount} conflict{conflictCount === 1 ? '' : 's'}
+                    </span>
+                  )}
+                  {p.flag_id && (
+                    <span className="inline-flex items-center gap-0.5 font-mono text-ink-muted">
+                      <Flag className="h-2.5 w-2.5 text-warn" />
+                      {p.flag_id}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        },
+      },
+      {
+        accessorKey: 'target_key',
+        header: 'Target',
+        cell: ({ row }) => (
+          <code className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
+            {row.original.target_key}
+          </code>
+        ),
+      },
+      {
+        accessorKey: 'confidence',
+        header: 'Confidence',
+        cell: ({ row }) => {
+          const pct = Math.round((row.original.confidence ?? 0) * 100)
+          return (
+            <span
+              className={`font-mono text-xs font-semibold tabular-nums ${confidenceToneClass(row.original.confidence)}`}
+            >
+              {pct}%
+            </span>
+          )
+        },
+      },
+      {
+        accessorKey: 'proposed_by',
+        header: 'Proposed By',
+        cell: ({ row }) => (
+          <span className="inline-flex items-center gap-1.5 text-xs text-ink-secondary whitespace-nowrap">
+            <Bot className="h-3.5 w-3.5 text-ink-muted" />
+            {row.original.proposed_by}
+          </span>
+        ),
+      },
+      {
+        id: 'updated_at',
+        accessorFn: (row) => row.updated_at || row.created_at,
+        header: 'Updated',
+        cell: ({ row }) => {
+          const ts = row.original.updated_at || row.original.created_at
+          return (
+            <span
+              className="whitespace-nowrap text-xs text-ink-muted tabular-nums"
+              title={new Date(ts).toLocaleString()}
+            >
+              {timeAgo(ts)}
+            </span>
+          )
+        },
+      },
+      {
+        id: 'actions',
+        header: '',
+        enableSorting: false,
+        enableGlobalFilter: false,
+        cell: ({ row }) => {
+          const p = row.original
+          const active = isProposalActive(p.status)
+          const busy = actingProposalId === p.id
+          if (!active) {
+            return (
+              <div className="flex justify-end">
+                {p.applied_revision_id ? (
+                  <StatusPill tone="ok">Rev #{p.applied_revision_id}</StatusPill>
+                ) : (
+                  <span className="text-[11px] text-ink-muted">{p.reviewed_by || '—'}</span>
+                )}
+              </div>
+            )
+          }
+          return (
+            <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => approveMutation.mutate({ id: p.id })}
+                title="Approve & Apply"
+                className="btn-primary px-2 py-1 text-[11px]"
+              >
+                <Check className="h-3 w-3" />
+                Approve
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => rejectMutation.mutate({ id: p.id })}
+                title="Reject Proposal"
+                className="btn-secondary px-2 py-1 text-[11px] text-danger hover:border-danger/40"
+              >
+                <XCircle className="h-3 w-3" />
+                Reject
+              </button>
+            </div>
+          )
+        },
+      },
+    ],
+    [actingProposalId, approveMutation, rejectMutation],
+  )
+
+  // Table columns: Data Quality Flags
+  const flagColumns = useMemo<UniFiColumnDef<DataFlag>[]>(
+    () => [
+      {
+        accessorKey: 'status',
+        header: 'Status',
+        cell: ({ row }) => (
+          <StatusPill tone={flagStatusTone(row.original.status)} dot>
+            {row.original.status.replace(/_/g, ' ')}
+          </StatusPill>
+        ),
+      },
+      {
+        accessorKey: 'reason',
+        header: 'Reason',
+        cell: ({ row }) => (
+          <StatusPill tone={flagReasonTone(row.original.reason)}>
+            {row.original.reason.replace(/_/g, ' ')}
+          </StatusPill>
+        ),
+      },
+      {
+        id: 'target',
+        accessorFn: (row) => `${row.target_kind}/${row.target_id} ${row.field ?? ''}`,
+        header: 'Target',
+        cell: ({ row }) => {
+          const f = row.original
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <code className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink">
+                {f.target_kind}/{f.target_id}
+              </code>
+              {f.field && (
+                <code className="rounded border border-line px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
+                  .{f.field}
+                </code>
+              )}
+            </div>
+          )
+        },
+      },
+      {
+        accessorKey: 'note',
+        header: 'Note',
+        cell: ({ row }) => (
+          <div className="max-w-md space-y-0.5">
+            <div className="truncate text-xs text-ink">{row.original.note || '—'}</div>
+            {row.original.linked_proposal_id && (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-accent">
+                <Link2 className="h-2.5 w-2.5" />
+                {row.original.linked_proposal_id}
+              </span>
+            )}
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'reported_by',
+        header: 'Reported By',
+        cell: ({ row }) => <span className="text-xs text-ink-secondary">{row.original.reported_by}</span>,
+      },
+      {
+        id: 'updated_at',
+        accessorFn: (row) => row.updated_at || row.created_at,
+        header: 'Updated',
+        cell: ({ row }) => {
+          const ts = row.original.updated_at || row.original.created_at
+          return (
+            <span
+              className="whitespace-nowrap text-xs text-ink-muted tabular-nums"
+              title={new Date(ts).toLocaleString()}
+            >
+              {timeAgo(ts)}
+            </span>
+          )
+        },
+      },
+    ],
+    [],
+  )
+
+  const queryError =
+    (activeTab === 'proposals' && proposalsQ.error) ||
+    (activeTab === 'flags' && flagsQ.error) ||
+    (activeTab === 'policy' && policyQ.error) ||
+    null
+
+  const displayError =
+    errorBanner || (queryError ? getErrorMessage(queryError, 'Failed to load review queue') : null)
+  const isRefreshing = proposalsQ.isFetching || flagsQ.isFetching || policyQ.isFetching
+  const livePolicy = policyQ.data ?? policyDraft
+
   return (
-    <div className="space-y-4">
-      {error && (
-        <div className="flex items-center justify-between rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
-          <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-xs underline">
-            Dismiss
-          </button>
-        </div>
-      )}
-      {toast && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-500 dark:text-emerald-400">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          {toast}
-        </div>
-      )}
-
-      {/* Top Sub-Tab Switcher */}
-      <div className="card p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
-          <button
-            onClick={() => setSubTab('proposals')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-              subTab === 'proposals'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-            }`}
-          >
-            <GitPullRequest className="h-3.5 w-3.5" />
-            Pending Proposals
-            {activeProposalsCount > 0 && (
-              <span className="rounded-full bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-bold text-blue-600 dark:text-blue-400">
-                {activeProposalsCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => setSubTab('flags')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-              subTab === 'flags'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-            }`}
-          >
-            <Flag className="h-3.5 w-3.5" />
-            Data Flags
-            {activeFlagsCount > 0 && (
-              <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-400">
-                {activeFlagsCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => setSubTab('policy')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-              subTab === 'policy'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-            }`}
-          >
-            <Sliders className="h-3.5 w-3.5" />
-            Reconciler Policy
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button onClick={loadAll} disabled={loading} className="btn-secondary text-xs" title="Refresh">
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-          {subTab === 'proposals' && (
-            <button onClick={handleReconcileNow} disabled={reconciling} className="btn-primary text-xs">
-              <Play className={`h-3.5 w-3.5 ${reconciling ? 'animate-pulse' : ''}`} />
-              {reconciling ? 'Reconciling...' : 'Reconcile Now'}
-            </button>
-          )}
-          {subTab === 'flags' && (
-            <button onClick={() => setFlagModalOpen(true)} className="btn-primary text-xs">
-              <Plus className="h-3.5 w-3.5" />
-              Flag Data
-            </button>
-          )}
-        </div>
+    <div className="space-y-5">
+      {/* Top MetricTile Bar */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <MetricTile
+          label="Active Proposals"
+          value={activeProposals.length}
+          subtext={`${validatedCount} validated ready for review`}
+          tone={activeProposals.length > 0 ? 'accent' : 'neutral'}
+          icon={<GitPullRequest className="h-4 w-4" />}
+          onClick={() => {
+            setTab('proposals')
+            setProposalFilter('active')
+          }}
+        />
+        <MetricTile
+          label="Conflicted / Invalid"
+          value={conflictedOrInvalid}
+          subtext={`${conflictedCount} conflicted · ${invalidCount} invalid`}
+          tone={conflictedOrInvalid > 0 ? 'danger' : 'ok'}
+          icon={<AlertTriangle className="h-4 w-4" />}
+          onClick={() => {
+            setTab('proposals')
+            setProposalFilter(conflictedCount > 0 ? 'conflicted' : 'invalid')
+          }}
+        />
+        <MetricTile
+          label="Open Flags"
+          value={activeFlags.length}
+          subtext={`${inReviewFlagsCount} in review`}
+          tone={activeFlags.length > 0 ? 'warn' : 'ok'}
+          icon={<Flag className="h-4 w-4" />}
+          onClick={() => {
+            setTab('flags')
+            setFlagFilter('active')
+          }}
+        />
+        <MetricTile
+          label="Reconciler Policy"
+          value={livePolicy.default_action === 'auto_apply' ? 'Auto-Apply' : 'Require Approval'}
+          subtext={`${livePolicy.enabled ? `Every ${livePolicy.interval_sec}s` : 'Disabled'} · ≥${Math.round(livePolicy.min_auto_apply_confidence * 100)}% conf`}
+          tone={
+            !livePolicy.enabled ? 'neutral' : livePolicy.default_action === 'auto_apply' ? 'ok' : 'accent'
+          }
+          icon={<Sliders className="h-4 w-4" />}
+          onClick={() => setTab('policy')}
+        />
       </div>
 
-      {/* SUB-TAB 1: Pending Proposals */}
-      {subTab === 'proposals' && (
-        <div className="space-y-4">
-          <div className="card p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
+      {/* Feedback Banners */}
+      {displayError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger/10 px-4 py-2.5 text-xs text-danger">
+          <span>{displayError}</span>
+          {errorBanner && (
+            <button type="button" onClick={() => setErrorBanner(null)} className="underline cursor-pointer">
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+
+      {toast && (
+        <div className="flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-4 py-2.5 text-xs font-medium text-ok">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{toast}</span>
+        </div>
+      )}
+
+      {reconcileSummary && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-accent/30 bg-accent-soft px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
+            <span className="font-semibold text-ink">Reconcile Pass Complete</span>
+            <span className="text-ink-secondary tabular-nums">
+              {reconcileSummary.checked} checked · {reconcileSummary.validated} validated ·{' '}
+              <strong className="text-ok">{reconcileSummary.applied} applied</strong>
+              {reconcileSummary.conflicted > 0 && (
+                <>
+                  {' · '}
+                  <strong className="text-warn">{reconcileSummary.conflicted} conflicted</strong>
+                </>
+              )}
+              {reconcileSummary.invalid > 0 && (
+                <>
+                  {' · '}
+                  <strong className="text-danger">{reconcileSummary.invalid} invalid</strong>
+                </>
+              )}
+              {reconcileSummary.superseded > 0 && <> · {reconcileSummary.superseded} superseded</>}
+            </span>
+            {reconcileSummary.ran_at && (
+              <span className="font-mono text-[11px] text-ink-muted">
+                ({timeAgo(reconcileSummary.ran_at)})
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setReconcileSummary(null)}
+            aria-label="Dismiss reconcile summary"
+            className="rounded p-1 text-ink-muted transition hover:bg-surface hover:text-ink cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Segmented Tabs + Quick Actions */}
+      <SegmentedTabs<ReviewTab>
+        value={activeTab}
+        onChange={setTab}
+        tabs={[
+          {
+            id: 'proposals',
+            label: 'Proposals',
+            count: activeProposals.length,
+            icon: <GitPullRequest className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'flags',
+            label: 'Data Flags',
+            count: activeFlags.length,
+            icon: <Flag className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'policy',
+            label: 'Reconciler Policy',
+            icon: <Sliders className="h-3.5 w-3.5" />,
+          },
+        ]}
+        rightSlot={
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={isRefreshing}
+              className="btn-secondary text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button type="button" onClick={() => setNewProposalOpen(true)} className="btn-secondary text-xs">
+              <Plus className="h-3.5 w-3.5" />
+              New Proposal
+            </button>
+            <button type="button" onClick={() => setFlagModalOpen(true)} className="btn-secondary text-xs">
+              <Flag className="h-3.5 w-3.5" />
+              Flag Data
+            </button>
+            <button
+              type="button"
+              onClick={() => reconcileMutation.mutate()}
+              disabled={reconcileMutation.isPending}
+              className="btn-primary text-xs"
+            >
+              <Play className={`h-3.5 w-3.5 ${reconcileMutation.isPending ? 'animate-pulse' : ''}`} />
+              {reconcileMutation.isPending ? 'Reconciling...' : 'Run Reconcile'}
+            </button>
+          </div>
+        }
+      />
+
+      {/* TAB 1: Proposals */}
+      {activeTab === 'proposals' && (
+        <Panel
+          title="Agent Proposals"
+          subtitle="Click any proposal to inspect full rationale, JSON payload, validation errors, and conflicts"
+        >
+          <DataTable
+            data={proposals}
+            columns={proposalColumns}
+            searchPlaceholder="Search proposals by summary, target, kind, or agent..."
+            emptyText={
+              proposalsQ.isLoading ? 'Loading proposals...' : 'No proposals match the current filter.'
+            }
+            onRowClick={(p) => openProposal(p.id)}
+            getRowActive={(p) => p.id === selectedProposalId}
+            toolbarRight={
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-surface-subtle p-0.5">
                 {PROPOSAL_FILTERS.map((f) => (
                   <button
                     key={f.id}
+                    type="button"
                     onClick={() => setProposalFilter(f.id)}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
                       proposalFilter === f.id
-                        ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
                     }`}
                   >
                     {f.label}
                   </button>
                 ))}
               </div>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                {filteredProposals.length} proposal{filteredProposals.length === 1 ? '' : 's'}
-              </span>
-            </div>
-
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-              <input
-                value={proposalSearch}
-                onChange={(e) => setProposalSearch(e.target.value)}
-                placeholder="Filter by summary, target key, kind, agent, rationale, or proposal ID..."
-                className="input-field pl-9 text-xs"
-              />
-            </div>
-          </div>
-
-          {filteredProposals.length === 0 ? (
-            <div className="card p-10 text-center space-y-2">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-blue-500/10 text-blue-500">
-                <GitPullRequest className="h-5 w-5" />
-              </div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {loading ? 'Loading proposals...' : 'No proposals match this filter'}
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Agent-submitted inventory, DNS, and topology changes appear here for validation and review.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredProposals.map((p) => {
-                const active = isProposalActive(p.status)
-                const payloadOpen = Boolean(expandedPayloads[p.id])
-                const pct = Math.round((p.confidence ?? 0) * 100)
-                const busy = actingProposalId === p.id
-                return (
-                  <div key={p.id} className="card p-4 space-y-3">
-                    {/* Header Row */}
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${proposalKindClass(p.kind)}`}
-                          >
-                            {p.kind}
-                          </span>
-                          <span
-                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${proposalStatusClass(p.status)}`}
-                          >
-                            {p.status}
-                          </span>
-                          <span
-                            className={`inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${confidenceClass(p.confidence)}`}
-                            title="Agent confidence score"
-                          >
-                            {pct}% conf
-                          </span>
-                          {p.flag_id && (
-                            <button
-                              type="button"
-                              onClick={() => jumpToFlag(p.flag_id!)}
-                              className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-600 transition hover:bg-amber-500/20 dark:text-amber-400"
-                              title="View linked data flag"
-                            >
-                              <Flag className="h-2.5 w-2.5" />
-                              {p.flag_id}
-                            </button>
-                          )}
-                          {p.applied_revision_id ? (
-                            <span className="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                              Rev #{p.applied_revision_id}
-                            </span>
-                          ) : null}
-                        </div>
-
-                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {p.summary || '(No summary)'}
-                        </h3>
-
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                          <span className="inline-flex items-center gap-1">
-                            Target:
-                            <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                              {p.target_key}
-                            </code>
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <Bot className="h-3.5 w-3.5 text-slate-400" />
-                            <span className="font-medium text-slate-700 dark:text-slate-200">{p.proposed_by}</span>
-                          </span>
-                          <span title={new Date(p.created_at).toLocaleString()}>Created {timeAgo(p.created_at)}</span>
-                          {p.reconciled_at && (
-                            <span title={new Date(p.reconciled_at).toLocaleString()}>
-                              Reconciled {timeAgo(p.reconciled_at)}
-                            </span>
-                          )}
-                          <span className="font-mono text-[10px] text-slate-400">{p.id}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Rationale */}
-                    {p.rationale && (
-                      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{p.rationale}</p>
-                    )}
-
-                    {/* Diff Summary */}
-                    {p.diff_summary && (
-                      <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 px-3 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-200">
-                        <span className="mr-2 font-sans text-[10px] font-bold uppercase tracking-wider text-blue-500">
-                          Diff
-                        </span>
-                        {p.diff_summary}
-                      </div>
-                    )}
-
-                    {/* Validation Errors Callout */}
-                    {p.validation_errors && p.validation_errors.length > 0 && (
-                      <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-300 space-y-1">
-                        <div className="flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
-                          <ShieldAlert className="h-4 w-4 shrink-0" />
-                          Validation Errors ({p.validation_errors.length})
-                        </div>
-                        <ul className="list-disc pl-5 space-y-0.5 font-mono text-[11px]">
-                          {p.validation_errors.map((ve, idx) => (
-                            <li key={idx}>{ve}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {/* Cross-Proposal Conflicts Callout */}
-                    {p.conflicts_with && p.conflicts_with.length > 0 && (
-                      <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 space-y-1.5">
-                        <div className="flex items-center gap-1.5 font-semibold text-amber-600 dark:text-amber-400">
-                          <AlertTriangle className="h-4 w-4 shrink-0" />
-                          Cross-Proposal Conflicts ({p.conflicts_with.length})
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {p.conflicts_with.map((cid) => (
-                            <button
-                              key={cid}
-                              type="button"
-                              onClick={() => setProposalSearch(cid)}
-                              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] hover:bg-amber-500/20"
-                            >
-                              {cid}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Collapsible JSON Payload Preview */}
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedPayloads((prev) => ({
-                            ...prev,
-                            [p.id]: !prev[p.id],
-                          }))
-                        }
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                      >
-                        {payloadOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                        <Code2 className="h-3.5 w-3.5" />
-                        {payloadOpen ? 'Hide JSON Payload' : 'Inspect JSON Payload'}
-                      </button>
-                      {payloadOpen && (
-                        <pre className="mt-2 max-h-64 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200 dark:border-slate-800">
-                          {formatPayloadJSON(p.payload)}
-                        </pre>
-                      )}
-                    </div>
-
-                    {/* Review Actions or Resolution Metadata */}
-                    {active ? (
-                      <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
-                        <input
-                          value={reviewNotes[p.id] || ''}
-                          onChange={(e) =>
-                            setReviewNotes((prev) => ({
-                              ...prev,
-                              [p.id]: e.target.value,
-                            }))
-                          }
-                          placeholder="Optional review note..."
-                          className="input-field flex-1 min-w-[200px] py-1.5 text-xs"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleRejectProposal(p)}
-                            className="btn-secondary text-xs text-rose-500 hover:border-rose-500/40 dark:text-rose-400"
-                          >
-                            <XCircle className="h-3.5 w-3.5" />
-                            Reject
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleApproveProposal(p)}
-                            className="btn-primary text-xs"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            {busy ? 'Applying...' : 'Approve & Apply'}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      (p.reviewed_by || p.review_note || p.resolved_at) && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-200 pt-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                          {p.reviewed_by && (
-                            <span>
-                              Reviewed by{' '}
-                              <strong className="text-slate-700 dark:text-slate-200">{p.reviewed_by}</strong>
-                            </span>
-                          )}
-                          {p.resolved_at && <span>{timeAgo(p.resolved_at)}</span>}
-                          {p.review_note && <span className="italic">&ldquo;{p.review_note}&rdquo;</span>}
-                        </div>
-                      )
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
+            }
+          />
+        </Panel>
       )}
 
-      {/* SUB-TAB 2: Data Flags */}
-      {subTab === 'flags' && (
-        <div className="space-y-4">
-          <div className="card p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
+      {/* TAB 2: Data Flags */}
+      {activeTab === 'flags' && (
+        <Panel
+          title="Data Quality Flags"
+          subtitle="Click any flag to view details, jump to linked proposals, or update resolution status"
+        >
+          <DataTable
+            data={flags}
+            columns={flagColumns}
+            searchPlaceholder="Search flags by target, field, reason, note, or reporter..."
+            emptyText={
+              flagsQ.isLoading ? 'Loading data flags...' : 'No data quality flags match the current filter.'
+            }
+            onRowClick={(f) => openFlag(f)}
+            getRowActive={(f) => f.id === selectedFlagId}
+            toolbarRight={
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-surface-subtle p-0.5">
                 {FLAG_FILTERS.map((f) => (
                   <button
                     key={f.id}
+                    type="button"
                     onClick={() => setFlagFilter(f.id)}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                      flagFilter === f.id
-                        ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                      flagFilter === f.id ? 'bg-surface text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
                     }`}
                   >
                     {f.label}
                   </button>
                 ))}
               </div>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                {filteredFlags.length} flag{filteredFlags.length === 1 ? '' : 's'}
-              </span>
-            </div>
-
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-              <input
-                value={flagSearch}
-                onChange={(e) => setFlagSearch(e.target.value)}
-                placeholder="Filter by target kind/ID, field, reason, reporter, note, or linked proposal..."
-                className="input-field pl-9 text-xs"
-              />
-            </div>
-          </div>
-
-          {filteredFlags.length === 0 ? (
-            <div className="card p-10 text-center space-y-2">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-amber-500/10 text-amber-500">
-                <Flag className="h-5 w-5" />
-              </div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {loading ? 'Loading data flags...' : 'No data quality flags match this filter'}
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Flag outdated or possibly incorrect records so curator agents and operators can verify and update them.
-              </p>
-              <div className="pt-1">
-                <button onClick={() => setFlagModalOpen(true)} className="btn-primary text-xs">
-                  <Plus className="h-3.5 w-3.5" />
-                  Flag Data
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredFlags.map((f) => {
-                const active = isFlagActive(f.status)
-                const busy = actingFlagId === f.id
-                return (
-                  <div key={f.id} className="card p-4 space-y-3">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
-                            {f.target_kind} / {f.target_id}
-                          </span>
-                          {f.field && (
-                            <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-950 dark:text-slate-300">
-                              field: {f.field}
-                            </span>
-                          )}
-                          <span
-                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${flagReasonClass(f.reason)}`}
-                          >
-                            {f.reason.replace(/_/g, ' ')}
-                          </span>
-                          <span
-                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${flagStatusClass(f.status)}`}
-                          >
-                            {f.status.replace(/_/g, ' ')}
-                          </span>
-                          {f.linked_proposal_id && (
-                            <button
-                              type="button"
-                              onClick={() => jumpToProposal(f.linked_proposal_id!)}
-                              className="inline-flex items-center gap-1 rounded-full border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-600 transition hover:bg-blue-500/20 dark:text-blue-400"
-                              title="Jump to linked proposal"
-                            >
-                              <Link2 className="h-2.5 w-2.5" />
-                              {f.linked_proposal_id}
-                            </button>
-                          )}
-                        </div>
-
-                        <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
-                          {f.note || '(No note provided)'}
-                        </p>
-
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                          <span>
-                            Reported by{' '}
-                            <strong className="font-medium text-slate-700 dark:text-slate-200">{f.reported_by}</strong>
-                          </span>
-                          <span title={new Date(f.created_at).toLocaleString()}>{timeAgo(f.created_at)}</span>
-                          <span className="font-mono text-[10px] text-slate-400">{f.id}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {active ? (
-                      <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
-                        <input
-                          value={flagResolutionNotes[f.id] || ''}
-                          onChange={(e) =>
-                            setFlagResolutionNotes((prev) => ({
-                              ...prev,
-                              [f.id]: e.target.value,
-                            }))
-                          }
-                          placeholder="Optional resolution note..."
-                          className="input-field flex-1 min-w-[200px] py-1.5 text-xs"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleResolveFlag(f, 'dismissed')}
-                            className="btn-secondary text-xs"
-                          >
-                            <XCircle className="h-3.5 w-3.5 text-slate-400" />
-                            Dismiss
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleResolveFlag(f, 'resolved')}
-                            className="btn-primary text-xs"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            Resolve
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      (f.resolved_by || f.resolution_note || f.resolved_at) && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-200 pt-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                          {f.resolved_by && (
-                            <span>
-                              Closed by{' '}
-                              <strong className="text-slate-700 dark:text-slate-200">{f.resolved_by}</strong>
-                            </span>
-                          )}
-                          {f.resolved_at && <span>{timeAgo(f.resolved_at)}</span>}
-                          {f.resolution_note && <span className="italic">&ldquo;{f.resolution_note}&rdquo;</span>}
-                        </div>
-                      )
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
+            }
+          />
+        </Panel>
       )}
 
-      {/* SUB-TAB 3: Reconciler Policy */}
-      {subTab === 'policy' && (
+      {/* TAB 3: Reconciler Policy */}
+      {activeTab === 'policy' && (
         <form onSubmit={handleSavePolicy} className="space-y-4">
-          <div className="card p-5 space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4 dark:border-slate-800">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Background Reconciler Policy
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Control how Shepherd validates agent proposals, detects conflicts, and decides when high-confidence
-                  edits can auto-apply versus requiring human approval.
-                </p>
-              </div>
-              <button type="submit" disabled={savingPolicy} className="btn-primary text-xs">
+          <Panel
+            title="Background Reconciler Policy"
+            subtitle="Control how Shepherd validates agent proposals, detects conflicts, and auto-applies high-confidence edits"
+            action={
+              <button type="submit" disabled={savePolicyMutation.isPending} className="btn-primary text-xs">
                 <Save className="h-3.5 w-3.5" />
-                {savingPolicy ? 'Saving...' : 'Save Policy'}
+                {savePolicyMutation.isPending ? 'Saving...' : 'Save Policy'}
               </button>
-            </div>
-
+            }
+          >
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {/* Enabled Toggle */}
-              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex items-center justify-between rounded-lg border border-line bg-surface-subtle/60 p-3.5">
                 <div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Background Reconciler Enabled
-                  </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Periodically validate pending proposals and run auto-apply rules
+                  <div className="text-xs font-semibold text-ink">Background Reconciler Enabled</div>
+                  <div className="mt-0.5 text-[11px] text-ink-muted">
+                    Periodically validate pending proposals and evaluate auto-apply rules
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setPolicy((prev) => ({ ...prev, enabled: !prev.enabled }))}
+                  role="switch"
+                  aria-checked={policyDraft.enabled}
+                  onClick={() => updatePolicyDraft((prev) => ({ ...prev, enabled: !prev.enabled }))}
                   className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
-                    policy.enabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+                    policyDraft.enabled ? 'bg-accent' : 'bg-line-strong'
                   }`}
                 >
                   <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                      policy.enabled ? 'translate-x-6' : 'translate-x-1'
+                    className={`inline-block h-4 w-4 transform rounded-full bg-surface shadow transition ${
+                      policyDraft.enabled ? 'translate-x-6' : 'translate-x-1'
                     }`}
                   />
                 </button>
               </div>
 
               {/* Interval (sec) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-                <label className="mb-1 block text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <div className="rounded-lg border border-line bg-surface-subtle/60 p-3.5">
+                <label className="mb-1.5 block text-xs font-semibold text-ink">
                   Reconcile Interval (seconds)
                 </label>
                 <input
                   type="number"
                   min={5}
                   max={86400}
-                  value={policy.interval_sec}
-                  onChange={(e) => setPolicy((prev) => ({ ...prev, interval_sec: Number(e.target.value) }))}
-                  className="input-field font-mono text-xs"
+                  value={policyDraft.interval_sec}
+                  onChange={(e) =>
+                    updatePolicyDraft((prev) => ({ ...prev, interval_sec: Number(e.target.value) }))
+                  }
+                  className="input-field font-mono text-xs tabular-nums"
                 />
               </div>
 
               {/* Default Action */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-                <label className="mb-1 block text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Default Policy Action
-                </label>
+              <div className="rounded-lg border border-line bg-surface-subtle/60 p-3.5">
+                <label className="mb-1.5 block text-xs font-semibold text-ink">Default Policy Action</label>
                 <select
-                  value={policy.default_action}
-                  onChange={(e) => setPolicy((prev) => ({ ...prev, default_action: e.target.value }))}
+                  value={policyDraft.default_action}
+                  onChange={(e) => updatePolicyDraft((prev) => ({ ...prev, default_action: e.target.value }))}
                   className="input-field text-xs"
                 >
                   <option value="require_approval">require_approval — Hold for human review</option>
-                  <option value="auto_apply">auto_apply — Apply automatically when validated &amp; confident</option>
+                  <option value="auto_apply">
+                    auto_apply — Apply automatically when validated &amp; confident
+                  </option>
                 </select>
               </div>
 
               {/* Minimum Auto-Apply Confidence */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="space-y-2 rounded-lg border border-line bg-surface-subtle/60 p-3.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Minimum Auto-Apply Confidence
-                  </label>
-                  <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
-                    {Math.round(policy.min_auto_apply_confidence * 100)}% ({policy.min_auto_apply_confidence.toFixed(2)})
-                  </span>
+                  <label className="text-xs font-semibold text-ink">Minimum Auto-Apply Confidence</label>
+                  <StatusPill tone="accent">
+                    <span className="font-mono tabular-nums">
+                      {Math.round(policyDraft.min_auto_apply_confidence * 100)}% (
+                      {policyDraft.min_auto_apply_confidence.toFixed(2)})
+                    </span>
+                  </StatusPill>
                 </div>
                 <div className="flex items-center gap-3">
                   <input
@@ -1097,77 +1256,73 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
                     min={0}
                     max={1}
                     step={0.05}
-                    value={policy.min_auto_apply_confidence}
+                    value={policyDraft.min_auto_apply_confidence}
                     onChange={(e) =>
-                      setPolicy((prev) => ({ ...prev, min_auto_apply_confidence: parseFloat(e.target.value) }))
+                      updatePolicyDraft((prev) => ({
+                        ...prev,
+                        min_auto_apply_confidence: parseFloat(e.target.value),
+                      }))
                     }
-                    className="flex-1 accent-blue-600"
+                    className="flex-1 accent-accent"
                   />
                   <input
                     type="number"
                     min={0}
                     max={1}
                     step={0.01}
-                    value={policy.min_auto_apply_confidence}
+                    value={policyDraft.min_auto_apply_confidence}
                     onChange={(e) => {
                       const v = parseFloat(e.target.value)
-                      setPolicy((prev) => ({
+                      updatePolicyDraft((prev) => ({
                         ...prev,
                         min_auto_apply_confidence: Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0,
                       }))
                     }}
-                    className="input-field w-20 font-mono text-xs"
+                    className="input-field w-20 font-mono text-xs tabular-nums"
                   />
                 </div>
               </div>
             </div>
-          </div>
+          </Panel>
 
-          {/* Per-Kind Policy Overrides Table */}
-          <div className="card overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-              <div>
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Per-Kind Policy Overrides</h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Override the default action for specific proposal kinds (destructive operations default safely when set
-                  to Require Approval)
-                </p>
-              </div>
-            </div>
+          {/* Per-Kind Policy Overrides */}
+          <Panel
+            title="Per-Kind Policy Overrides"
+            subtitle="Override the default action for specific proposal kinds"
+            bodyClassName="p-0"
+          >
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-                  <tr>
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-line bg-surface-subtle/60 text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
                     <th className="px-4 py-2.5">Proposal Kind</th>
                     <th className="px-4 py-2.5">Description</th>
                     <th className="px-4 py-2.5">Effective</th>
                     <th className="px-4 py-2.5 text-right">Policy</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
+                <tbody className="divide-y divide-line">
                   {PROPOSAL_KINDS.map((item) => {
-                    const override = policy.kind_policies?.[item.kind] || 'inherit'
-                    const effective = override === 'inherit' ? policy.default_action : override
+                    const override = policyDraft.kind_policies?.[item.kind] || 'inherit'
+                    const effective = override === 'inherit' ? policyDraft.default_action : override
                     return (
-                      <tr key={item.kind} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <tr key={item.kind} className="transition-colors hover:bg-surface-hover">
                         <td className="px-4 py-2.5 whitespace-nowrap">
                           <span
-                            className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${proposalKindClass(item.kind)}`}
+                            className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                              item.destructive
+                                ? 'border-danger/25 bg-danger/10 text-danger'
+                                : 'border-accent/25 bg-accent-soft text-accent'
+                            }`}
                           >
                             {item.kind}
                           </span>
                         </td>
-                        <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300">{item.description}</td>
+                        <td className="px-4 py-2.5 text-ink-secondary">{item.description}</td>
                         <td className="px-4 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                              effective === 'auto_apply'
-                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                            }`}
-                          >
+                          <StatusPill tone={effective === 'auto_apply' ? 'ok' : 'warn'} dot>
                             {effective === 'auto_apply' ? 'Auto-Apply' : 'Require Approval'}
-                          </span>
+                          </StatusPill>
                         </td>
                         <td className="px-4 py-2.5 text-right whitespace-nowrap">
                           <select
@@ -1175,7 +1330,7 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
                             onChange={(e) => handleKindPolicyChange(item.kind, e.target.value)}
                             className="input-field w-auto py-1 text-xs"
                           >
-                            <option value="inherit">Inherit ({policy.default_action})</option>
+                            <option value="inherit">Inherit ({policyDraft.default_action})</option>
                             <option value="require_approval">require_approval</option>
                             <option value="auto_apply">auto_apply</option>
                           </select>
@@ -1186,127 +1341,643 @@ export function ProposalsView({ refreshTick, onQueueChanged }: ProposalsViewProp
                 </tbody>
               </table>
             </div>
-            <div className="flex justify-end border-t border-slate-200 px-4 py-3 dark:border-slate-800">
-              <button type="submit" disabled={savingPolicy} className="btn-primary text-xs">
+            <div className="flex justify-end border-t border-line bg-surface-subtle/40 px-4 py-3">
+              <button type="submit" disabled={savePolicyMutation.isPending} className="btn-primary text-xs">
                 <Save className="h-3.5 w-3.5" />
-                {savingPolicy ? 'Saving...' : 'Save Policy'}
+                {savePolicyMutation.isPending ? 'Saving...' : 'Save Policy'}
               </button>
             </div>
-          </div>
+          </Panel>
         </form>
       )}
 
-      {/* + Flag Data Modal */}
-      {flagModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-          <div className="card w-full max-w-md p-5">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <Flag className="h-4 w-4 text-amber-500" />
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Flag Data for Review</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Mark a record as outdated or possibly incorrect
-                  </p>
-                </div>
+      {/* Proposal Inspector Drawer */}
+      <InspectorDrawer
+        open={Boolean(selectedProposalId)}
+        onClose={() => setSelectedProposalId(null)}
+        widthClass="max-w-[560px]"
+        title={selectedProposal ? selectedProposal.summary || '(No summary)' : 'Loading proposal...'}
+        subtitle={
+          selectedProposal
+            ? `${selectedProposal.id} · ${selectedProposal.target_key}`
+            : selectedProposalId || undefined
+        }
+        badge={
+          selectedProposal ? (
+            <StatusPill tone={proposalStatusTone(selectedProposal.status)} dot>
+              {selectedProposal.status}
+            </StatusPill>
+          ) : undefined
+        }
+        footer={
+          selectedProposal && isProposalActive(selectedProposal.status) ? (
+            <div className="space-y-2.5">
+              <input
+                value={proposalReviewNote}
+                onChange={(e) => setProposalReviewNote(e.target.value)}
+                placeholder="Optional review note..."
+                className="input-field text-xs"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={actingProposalId === selectedProposal.id}
+                  onClick={() =>
+                    rejectMutation.mutate({
+                      id: selectedProposal.id,
+                      note: proposalReviewNote.trim() || undefined,
+                    })
+                  }
+                  className="btn-danger text-xs"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Reject
+                </button>
+                <button
+                  type="button"
+                  disabled={actingProposalId === selectedProposal.id}
+                  onClick={() =>
+                    approveMutation.mutate({
+                      id: selectedProposal.id,
+                      note: proposalReviewNote.trim() || undefined,
+                    })
+                  }
+                  className="btn-primary text-xs"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {approveMutation.isPending && approveMutation.variables?.id === selectedProposal.id
+                    ? 'Applying...'
+                    : 'Approve & Apply'}
+                </button>
               </div>
-              <button
-                onClick={() => setFlagModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {!selectedProposal ? (
+          <div className="flex items-center justify-center py-12 text-xs text-ink-muted">
+            {proposalDetailQ.isError
+              ? getErrorMessage(proposalDetailQ.error, 'Proposal not found')
+              : 'Loading proposal details...'}
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {/* Metadata Grid */}
+            <dl className="grid grid-cols-2 gap-3 rounded-lg border border-line bg-surface-subtle/50 p-3.5 text-xs">
+              <div>
+                <dt className="text-[11px] text-ink-muted">Kind</dt>
+                <dd className="mt-1">
+                  <span
+                    className={`inline-flex rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                      isDestructiveKind(selectedProposal.kind)
+                        ? 'border-danger/25 bg-danger/10 text-danger'
+                        : 'border-accent/25 bg-accent-soft text-accent'
+                    }`}
+                  >
+                    {selectedProposal.kind}
+                  </span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Confidence</dt>
+                <dd
+                  className={`mt-1 font-mono text-sm font-semibold tabular-nums ${confidenceToneClass(selectedProposal.confidence)}`}
+                >
+                  {Math.round((selectedProposal.confidence ?? 0) * 100)}%
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Proposed By</dt>
+                <dd className="mt-1 flex items-center gap-1.5 font-medium text-ink">
+                  <Bot className="h-3.5 w-3.5 text-ink-muted" />
+                  {selectedProposal.proposed_by}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Target Key</dt>
+                <dd className="mt-1 truncate font-mono text-[11px] text-ink">
+                  {selectedProposal.target_key}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Created</dt>
+                <dd
+                  className="mt-0.5 text-ink-secondary tabular-nums"
+                  title={new Date(selectedProposal.created_at).toLocaleString()}
+                >
+                  {timeAgo(selectedProposal.created_at)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Reconciled</dt>
+                <dd
+                  className="mt-0.5 text-ink-secondary tabular-nums"
+                  title={
+                    selectedProposal.reconciled_at
+                      ? new Date(selectedProposal.reconciled_at).toLocaleString()
+                      : undefined
+                  }
+                >
+                  {selectedProposal.reconciled_at ? timeAgo(selectedProposal.reconciled_at) : '—'}
+                </dd>
+              </div>
+              {selectedProposal.applied_revision_id ? (
+                <div>
+                  <dt className="text-[11px] text-ink-muted">Applied Revision</dt>
+                  <dd className="mt-1">
+                    <StatusPill tone="ok">Rev #{selectedProposal.applied_revision_id}</StatusPill>
+                  </dd>
+                </div>
+              ) : null}
+              {selectedProposal.flag_id && (
+                <div>
+                  <dt className="text-[11px] text-ink-muted">Linked Flag</dt>
+                  <dd className="mt-1">
+                    <button
+                      type="button"
+                      onClick={() => jumpToFlag(selectedProposal.flag_id as string)}
+                      className="inline-flex items-center gap-1 rounded-full border border-warn/30 bg-warn/10 px-2 py-0.5 font-mono text-[11px] font-medium text-warn transition hover:bg-warn/20 cursor-pointer"
+                    >
+                      <Flag className="h-3 w-3" />
+                      {selectedProposal.flag_id}
+                    </button>
+                  </dd>
+                </div>
+              )}
+            </dl>
+
+            {/* Rationale */}
+            <div className="space-y-1.5">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">Rationale</h3>
+              <p className="rounded-lg border border-line bg-canvas p-3 text-xs leading-relaxed text-ink">
+                {selectedProposal.rationale || 'No rationale provided.'}
+              </p>
             </div>
 
-            <form onSubmit={handleCreateFlag} className="mt-4 space-y-3.5">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                    Target Kind *
-                  </label>
-                  <select
-                    value={flagForm.target_kind}
-                    onChange={(e) => setFlagForm({ ...flagForm, target_kind: e.target.value })}
-                    className="input-field text-xs"
-                  >
-                    {FLAG_TARGET_KINDS.map((k) => (
-                      <option key={k.value} value={k.value}>
-                        {k.label} ({k.value})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                    Target ID *
-                  </label>
-                  <input
-                    required
-                    value={flagForm.target_id}
-                    onChange={(e) => setFlagForm({ ...flagForm, target_id: e.target.value })}
-                    placeholder="e.g. dev-nanami"
-                    className="input-field font-mono text-xs"
-                  />
+            {/* Diff Summary */}
+            {selectedProposal.diff_summary && (
+              <div className="space-y-1.5">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                  Diff Summary
+                </h3>
+                <div className="rounded-lg border border-accent/25 bg-accent-soft px-3 py-2.5 font-mono text-[11px] text-ink">
+                  {selectedProposal.diff_summary}
                 </div>
               </div>
+            )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                    Reason *
-                  </label>
-                  <select
-                    value={flagForm.reason}
-                    onChange={(e) => setFlagForm({ ...flagForm, reason: e.target.value })}
-                    className="input-field text-xs"
-                  >
-                    {FLAG_REASONS.map((r) => (
-                      <option key={r.value} value={r.value}>
-                        {r.label}
-                      </option>
-                    ))}
-                  </select>
+            {/* Validation Errors */}
+            {selectedProposal.validation_errors && selectedProposal.validation_errors.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-danger/35 bg-danger/10 p-3 text-xs text-danger">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  Validation Errors ({selectedProposal.validation_errors.length})
                 </div>
+                <ul className="list-disc space-y-0.5 pl-5 font-mono text-[11px]">
+                  {selectedProposal.validation_errors.map((ve, idx) => (
+                    <li key={idx}>{ve}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                    Field <span className="text-[10px] opacity-70">(optional)</span>
-                  </label>
-                  <input
-                    value={flagForm.field}
-                    onChange={(e) => setFlagForm({ ...flagForm, field: e.target.value })}
-                    placeholder="e.g. reservations, macs"
-                    className="input-field font-mono text-xs"
-                  />
+            {/* Cross-Proposal Conflicts */}
+            {selectedProposal.conflicts_with && selectedProposal.conflicts_with.length > 0 && (
+              <div className="space-y-2 rounded-lg border border-warn/35 bg-warn/10 p-3 text-xs text-warn">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  Conflicting Proposals ({selectedProposal.conflicts_with.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedProposal.conflicts_with.map((cid) => (
+                    <button
+                      key={cid}
+                      type="button"
+                      onClick={() => openProposal(cid)}
+                      className="rounded-md border border-warn/30 bg-surface px-2 py-0.5 font-mono text-[11px] text-warn transition hover:bg-surface-hover cursor-pointer"
+                    >
+                      {cid}
+                    </button>
+                  ))}
                 </div>
               </div>
+            )}
 
+            {/* JSON Payload */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                  <Code2 className="h-3.5 w-3.5" />
+                  JSON Payload
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => payloadClipboard.copy(formatPayloadJSON(selectedProposal.payload))}
+                  className="btn-secondary px-2 py-1 text-[11px]"
+                >
+                  <Copy className="h-3 w-3" />
+                  {payloadClipboard.copied ? 'Copied' : 'Copy JSON'}
+                </button>
+              </div>
+              <pre className="max-h-72 overflow-auto rounded-lg border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed text-ink">
+                {formatPayloadJSON(selectedProposal.payload)}
+              </pre>
+            </div>
+
+            {/* Review Resolution Metadata */}
+            {(selectedProposal.reviewed_by ||
+              selectedProposal.review_note ||
+              selectedProposal.resolved_at) && (
+              <div className="space-y-1 rounded-lg border border-line bg-surface-subtle/50 p-3 text-xs">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                  Review Decision
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-ink-secondary">
+                  {selectedProposal.reviewed_by && (
+                    <span>
+                      Reviewed by <strong className="text-ink">{selectedProposal.reviewed_by}</strong>
+                    </span>
+                  )}
+                  {selectedProposal.resolved_at && <span>{timeAgo(selectedProposal.resolved_at)}</span>}
+                </div>
+                {selectedProposal.review_note && (
+                  <p className="italic text-ink">&ldquo;{selectedProposal.review_note}&rdquo;</p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </InspectorDrawer>
+
+      {/* Data Flag Inspector Drawer */}
+      <InspectorDrawer
+        open={Boolean(selectedFlagId)}
+        onClose={() => setSelectedFlagId(null)}
+        widthClass="max-w-[480px]"
+        title={selectedFlag ? `${selectedFlag.target_kind} / ${selectedFlag.target_id}` : 'Data Flag'}
+        subtitle={selectedFlag?.id ?? selectedFlagId ?? undefined}
+        badge={
+          selectedFlag ? (
+            <StatusPill tone={flagStatusTone(selectedFlag.status)} dot>
+              {selectedFlag.status.replace(/_/g, ' ')}
+            </StatusPill>
+          ) : undefined
+        }
+        footer={
+          selectedFlag ? (
+            <div className="flex items-center justify-end gap-2">
+              <button type="button" onClick={() => setSelectedFlagId(null)} className="btn-secondary text-xs">
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={resolveFlagMutation.isPending}
+                onClick={() =>
+                  resolveFlagMutation.mutate({
+                    id: selectedFlag.id,
+                    status: flagResolutionStatus,
+                    note: flagResolutionNote.trim() || undefined,
+                  })
+                }
+                className="btn-primary text-xs"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {resolveFlagMutation.isPending ? 'Updating...' : 'Update Flag'}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {!selectedFlag ? (
+          <div className="py-12 text-center text-xs text-ink-muted">Flag not found in current list.</div>
+        ) : (
+          <div className="space-y-4">
+            <dl className="grid grid-cols-2 gap-3 rounded-lg border border-line bg-surface-subtle/50 p-3.5 text-xs">
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Note *</label>
+                <dt className="text-[11px] text-ink-muted">Target Kind</dt>
+                <dd className="mt-0.5 font-mono font-medium text-ink">{selectedFlag.target_kind}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Target ID</dt>
+                <dd className="mt-0.5 truncate font-mono font-medium text-ink">{selectedFlag.target_id}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Field</dt>
+                <dd className="mt-0.5 font-mono text-ink-secondary">{selectedFlag.field || '—'}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Reason</dt>
+                <dd className="mt-1">
+                  <StatusPill tone={flagReasonTone(selectedFlag.reason)}>
+                    {selectedFlag.reason.replace(/_/g, ' ')}
+                  </StatusPill>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Reported By</dt>
+                <dd className="mt-0.5 font-medium text-ink">{selectedFlag.reported_by}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-ink-muted">Reported</dt>
+                <dd
+                  className="mt-0.5 text-ink-secondary tabular-nums"
+                  title={new Date(selectedFlag.created_at).toLocaleString()}
+                >
+                  {timeAgo(selectedFlag.created_at)}
+                </dd>
+              </div>
+              {selectedFlag.linked_proposal_id && (
+                <div className="col-span-2">
+                  <dt className="text-[11px] text-ink-muted">Linked Proposal</dt>
+                  <dd className="mt-1">
+                    <button
+                      type="button"
+                      onClick={() => jumpToProposal(selectedFlag.linked_proposal_id as string)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-[11px] font-medium text-accent transition hover:opacity-85 cursor-pointer"
+                    >
+                      <Link2 className="h-3 w-3" />
+                      {selectedFlag.linked_proposal_id}
+                    </button>
+                  </dd>
+                </div>
+              )}
+            </dl>
+
+            <div className="space-y-1.5">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                Report Note
+              </h3>
+              <p className="rounded-lg border border-line bg-canvas p-3 text-xs leading-relaxed text-ink">
+                {selectedFlag.note || '(No note provided)'}
+              </p>
+            </div>
+
+            {(selectedFlag.resolved_by || selectedFlag.resolved_at) && (
+              <div className="rounded-lg border border-line bg-surface-subtle/50 p-3 text-xs text-ink-secondary">
+                Last updated by <strong className="text-ink">{selectedFlag.resolved_by || 'system'}</strong>
+                {selectedFlag.resolved_at && <> · {timeAgo(selectedFlag.resolved_at)}</>}
+              </div>
+            )}
+
+            {/* Resolution Form */}
+            <div className="space-y-3 border-t border-line pt-4">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                Resolution
+              </h3>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-ink-secondary">Status</label>
+                <select
+                  value={flagResolutionStatus}
+                  onChange={(e) => setFlagResolutionStatus(normalizeFlagResolutionStatus(e.target.value))}
+                  className="input-field text-xs"
+                >
+                  <option value="resolved">resolved</option>
+                  <option value="dismissed">dismissed</option>
+                  <option value="open">open</option>
+                  <option value="in_review">in_review</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-ink-secondary">Resolution Note</label>
                 <textarea
-                  required
                   rows={3}
-                  value={flagForm.note}
-                  onChange={(e) => setFlagForm({ ...flagForm, note: e.target.value })}
-                  placeholder="Describe what appears outdated or incorrect..."
+                  value={flagResolutionNote}
+                  onChange={(e) => setFlagResolutionNote(e.target.value)}
+                  placeholder="Optional resolution note..."
                   className="input-field text-xs"
                 />
               </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setFlagModalOpen(false)} className="btn-secondary text-xs">
-                  Cancel
-                </button>
-                <button type="submit" disabled={creatingFlag} className="btn-primary text-xs">
-                  <Flag className="h-3.5 w-3.5" />
-                  {creatingFlag ? 'Submitting...' : 'Submit Flag'}
-                </button>
-              </div>
-            </form>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </InspectorDrawer>
+
+      {/* New Proposal Modal */}
+      <ModalDialog
+        open={newProposalOpen}
+        onClose={() => {
+          setNewProposalOpen(false)
+          setProposalPayloadError(null)
+        }}
+        title="Submit New Proposal"
+        subtitle="Propose a validated configuration change into the review queue"
+        maxWidth="max-w-xl"
+      >
+        <form onSubmit={handleSubmitNewProposal} className="space-y-3.5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">Proposal Kind *</label>
+              <select
+                value={proposalForm.kind}
+                onChange={(e) => {
+                  const nextKind = e.target.value
+                  const match = PROPOSAL_KINDS.find((k) => k.kind === nextKind)
+                  setProposalForm((prev) => ({
+                    ...prev,
+                    kind: nextKind,
+                    payloadText: match ? match.samplePayload : prev.payloadText,
+                  }))
+                  setProposalPayloadError(null)
+                }}
+                className="input-field text-xs"
+              >
+                {PROPOSAL_KINDS.map((k) => (
+                  <option key={k.kind} value={k.kind}>
+                    {k.label} ({k.kind})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">
+                Target Key <span className="text-[10px] text-ink-muted">(optional)</span>
+              </label>
+              <input
+                value={proposalForm.target_key}
+                onChange={(e) => setProposalForm((prev) => ({ ...prev, target_key: e.target.value }))}
+                placeholder="e.g. device:dev-example"
+                className="input-field font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-ink-secondary">Summary</label>
+            <input
+              value={proposalForm.summary}
+              onChange={(e) => setProposalForm((prev) => ({ ...prev, summary: e.target.value }))}
+              placeholder="Short description of the proposed edit..."
+              className="input-field text-xs"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">
+                Confidence (0.0 – 1.0)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={1}
+                step={0.05}
+                value={proposalForm.confidence}
+                onChange={(e) =>
+                  setProposalForm((prev) => ({ ...prev, confidence: parseFloat(e.target.value) || 0 }))
+                }
+                className="input-field font-mono text-xs tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">
+                Linked Flag ID <span className="text-[10px] text-ink-muted">(optional)</span>
+              </label>
+              <input
+                value={proposalForm.flag_id}
+                onChange={(e) => setProposalForm((prev) => ({ ...prev, flag_id: e.target.value }))}
+                placeholder="e.g. flg-..."
+                className="input-field font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-ink-secondary">Rationale</label>
+            <textarea
+              rows={2}
+              value={proposalForm.rationale}
+              onChange={(e) => setProposalForm((prev) => ({ ...prev, rationale: e.target.value }))}
+              placeholder="Evidence or reasoning supporting this change..."
+              className="input-field text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-ink-secondary">JSON Payload *</label>
+            <textarea
+              required
+              rows={6}
+              spellCheck={false}
+              value={proposalForm.payloadText}
+              onChange={(e) => {
+                setProposalForm((prev) => ({ ...prev, payloadText: e.target.value }))
+                setProposalPayloadError(null)
+              }}
+              className="input-field font-mono text-xs leading-relaxed"
+            />
+            {proposalPayloadError && <p className="mt-1 text-[11px] text-danger">{proposalPayloadError}</p>}
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setNewProposalOpen(false)
+                setProposalPayloadError(null)
+              }}
+              className="btn-secondary text-xs"
+            >
+              Cancel
+            </button>
+            <button type="submit" disabled={submitProposalMutation.isPending} className="btn-primary text-xs">
+              <GitPullRequest className="h-3.5 w-3.5" />
+              {submitProposalMutation.isPending ? 'Submitting...' : 'Submit Proposal'}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Flag Data Modal */}
+      <ModalDialog
+        open={flagModalOpen}
+        onClose={() => setFlagModalOpen(false)}
+        title="Flag Data for Review"
+        subtitle="Mark a registry record as outdated, stale, or possibly incorrect"
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleCreateFlag} className="space-y-3.5">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">Target Kind *</label>
+              <select
+                value={flagForm.target_kind}
+                onChange={(e) => setFlagForm((prev) => ({ ...prev, target_kind: e.target.value }))}
+                className="input-field text-xs"
+              >
+                {FLAG_TARGET_KINDS.map((k) => (
+                  <option key={k.value} value={k.value}>
+                    {k.label} ({k.value})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">Target ID *</label>
+              <input
+                required
+                value={flagForm.target_id}
+                onChange={(e) => setFlagForm((prev) => ({ ...prev, target_id: e.target.value }))}
+                placeholder="e.g. dev-nanami"
+                className="input-field font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">Reason *</label>
+              <select
+                value={flagForm.reason}
+                onChange={(e) => setFlagForm((prev) => ({ ...prev, reason: e.target.value }))}
+                className="input-field text-xs"
+              >
+                {FLAG_REASONS.map((r) => (
+                  <option key={r.value} value={r.value}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-ink-secondary">
+                Field <span className="text-[10px] text-ink-muted">(optional)</span>
+              </label>
+              <input
+                value={flagForm.field}
+                onChange={(e) => setFlagForm((prev) => ({ ...prev, field: e.target.value }))}
+                placeholder="e.g. reservations, macs"
+                className="input-field font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-ink-secondary">Note *</label>
+            <textarea
+              required
+              rows={3}
+              value={flagForm.note}
+              onChange={(e) => setFlagForm((prev) => ({ ...prev, note: e.target.value }))}
+              placeholder="Describe what appears outdated or incorrect..."
+              className="input-field text-xs"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setFlagModalOpen(false)} className="btn-secondary text-xs">
+              Cancel
+            </button>
+            <button type="submit" disabled={createFlagMutation.isPending} className="btn-primary text-xs">
+              <Flag className="h-3.5 w-3.5" />
+              {createFlagMutation.isPending ? 'Submitting...' : 'Submit Flag'}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
     </div>
   )
 }

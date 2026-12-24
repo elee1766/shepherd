@@ -1,534 +1,635 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  Globe,
-  Router,
-  Network,
-  Wifi,
-  Server,
-  Laptop,
-  HelpCircle,
-  ZoomIn,
-  ZoomOut,
-  RotateCcw,
-  Maximize2,
-} from 'lucide-react'
-import { GraphEdge, GraphNode, TopologyGraph, formatBps } from '../api'
+import { useElementSize } from '@mantine/hooks'
+import { useAtomValue } from 'jotai'
+import { Activity, ArrowDownUp, ArrowLeftRight, Eye, EyeOff, Maximize2, ZoomIn, ZoomOut } from 'lucide-react'
+import { Application, Container, Graphics, Text, TextStyle } from 'pixi.js'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { formatBps, type GraphEdge, type GraphNode, type TopologyGraph } from '../api'
+import { themeAtom } from '../state/atoms'
 
-interface PositionedNode extends GraphNode {
+interface PositionedNode {
+  node: GraphNode
   x: number
   y: number
   depth: number
-  compact: boolean
 }
 
-const NODE_WIDTH = 176
-const NODE_HEIGHT_NORMAL = 64
-const NODE_HEIGHT_COMPACT = 56
+interface PositionedEdge {
+  edge: GraphEdge
+  from: PositionedNode
+  to: PositionedNode
+}
 
-function formatSpeed(mbps?: number): string {
-  if (!mbps || mbps <= 0) return ''
-  if (mbps >= 1000) {
-    const g = mbps / 1000
-    return Number.isInteger(g) ? `${g} Gbps` : `${g.toFixed(1)} Gbps`
+const NODE_W = 168
+const NODE_H = 54
+
+const KIND_ACCENT: Record<string, number> = {
+  internet: 0x0ea5e9,
+  router: 0x006fff,
+  network: 0x6366f1,
+  switch: 0x10b981,
+  ap: 0x8b5cf6,
+  client: 0x64748b,
+  discovered: 0xf59e0b,
+}
+
+const EDGE_COLOR: Record<string, number> = {
+  wan: 0x0ea5e9,
+  uplink: 0x2e85ff,
+  ethernet: 0x10b981,
+  wifi: 0x8b5cf6,
+  inferred: 0x64748b,
+}
+
+function layoutTopology(
+  graph: TopologyGraph,
+  orientation: 'horizontal' | 'vertical',
+  showOffline: boolean,
+): {
+  nodes: PositionedNode[]
+  edges: PositionedEdge[]
+  bounds: { minX: number; minY: number; maxX: number; maxY: number }
+} {
+  const allNodes = graph.nodes ?? []
+  const allEdges = graph.edges ?? []
+
+  const visibleNodes = allNodes.filter((n) => {
+    if (showOffline) return true
+    if (n.kind === 'client' || n.kind === 'discovered') return n.online
+    return true
+  })
+  const visibleIds = new Set(visibleNodes.map((n) => n.id))
+  const visibleEdges = allEdges.filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target))
+
+  const childrenMap = new Map<string, string[]>()
+  const hasParent = new Set<string>()
+  for (const e of visibleEdges) {
+    const arr = childrenMap.get(e.source) ?? []
+    arr.push(e.target)
+    childrenMap.set(e.source, arr)
+    hasParent.add(e.target)
   }
-  return `${mbps} Mbps`
+
+  const roots = visibleNodes.filter((n) => !hasParent.has(n.id)).map((n) => n.id)
+  if (roots.length === 0 && visibleNodes.length > 0) {
+    roots.push(visibleNodes[0].id)
+  }
+
+  const nodeMap = new Map<string, GraphNode>()
+  for (const n of visibleNodes) nodeMap.set(n.id, n)
+
+  // Deterministic subtree leaf-width layout
+  const visited = new Set<string>()
+  const subtreeSpan = new Map<string, number>()
+
+  const measure = (id: string): number => {
+    if (visited.has(id)) return 1
+    visited.add(id)
+    const kids = (childrenMap.get(id) ?? []).filter((k) => !visited.has(k))
+    if (kids.length === 0) {
+      subtreeSpan.set(id, 1)
+      return 1
+    }
+    let total = 0
+    for (const k of kids) total += measure(k)
+    const span = Math.max(1, total)
+    subtreeSpan.set(id, span)
+    return span
+  }
+  for (const r of roots) measure(r)
+
+  const placed = new Map<string, PositionedNode>()
+  const layerGap = orientation === 'horizontal' ? 248 : 112
+  const siblingGap = orientation === 'horizontal' ? 76 : 196
+
+  const assign = (id: string, depth: number, cursor: number): number => {
+    if (placed.has(id)) return cursor
+    const node = nodeMap.get(id)
+    if (!node) return cursor
+
+    const kids = (childrenMap.get(id) ?? []).filter((k) => !placed.has(k))
+    const span = subtreeSpan.get(id) ?? 1
+
+    const centerSlot = cursor + (span - 1) / 2
+    const x = orientation === 'horizontal' ? depth * layerGap : centerSlot * siblingGap
+    const y = orientation === 'horizontal' ? centerSlot * siblingGap : depth * layerGap
+    placed.set(id, { node, x, y, depth })
+
+    let childCursor = cursor
+    for (const k of kids) {
+      childCursor = assign(k, depth + 1, childCursor)
+    }
+    return cursor + span
+  }
+
+  let rootCursor = 0
+  for (const r of roots) {
+    rootCursor = assign(r, 0, rootCursor) + 0.5
+  }
+  // Place any remaining disconnected nodes neatly
+  for (const n of visibleNodes) {
+    if (!placed.has(n.id)) {
+      rootCursor = assign(n.id, 0, rootCursor) + 0.3
+    }
+  }
+
+  const positionedNodes = Array.from(placed.values())
+  const positionedEdges: PositionedEdge[] = []
+  for (const edge of visibleEdges) {
+    const from = placed.get(edge.source)
+    const to = placed.get(edge.target)
+    if (from && to) positionedEdges.push({ edge, from, to })
+  }
+
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const p of positionedNodes) {
+    minX = Math.min(minX, p.x - NODE_W / 2)
+    minY = Math.min(minY, p.y - NODE_H / 2)
+    maxX = Math.max(maxX, p.x + NODE_W / 2)
+    maxY = Math.max(maxY, p.y + NODE_H / 2)
+  }
+  if (!Number.isFinite(minX)) {
+    minX = -200
+    minY = -120
+    maxX = 200
+    maxY = 120
+  }
+  return { nodes: positionedNodes, edges: positionedEdges, bounds: { minX, minY, maxX, maxY } }
+}
+
+function cubicPoint(
+  t: number,
+  x0: number,
+  y0: number,
+  cx1: number,
+  cy1: number,
+  cx2: number,
+  cy2: number,
+  x1: number,
+  y1: number,
+): [number, number] {
+  const mt = 1 - t
+  const mt2 = mt * mt
+  const t2 = t * t
+  const x = mt2 * mt * x0 + 3 * mt2 * t * cx1 + 3 * mt * t2 * cx2 + t2 * t * x1
+  const y = mt2 * mt * y0 + 3 * mt2 * t * cy1 + 3 * mt * t2 * cy2 + t2 * t * y1
+  return [x, y]
 }
 
 export function TopologyCanvas({
   graph,
-  search,
   selectedId,
-  onSelect,
+  onSelectNode,
+  height = 580,
 }: {
   graph: TopologyGraph
-  search: string
   selectedId: string | null
-  onSelect: (node: GraphNode) => void
+  onSelectNode: (node: GraphNode | null) => void
+  height?: number
 }) {
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const hasAutoFittedRef = useRef(false)
+  const theme = useAtomValue(themeAtom)
+  const { ref: sizeRef, width } = useElementSize<HTMLDivElement>()
+  const mountRef = useRef<HTMLDivElement | null>(null)
+  const worldRef = useRef<Container | null>(null)
+  const viewTransformRef = useRef({ x: 80, y: 80, scale: 1 })
+  const [orientation, setOrientation] = useState<'horizontal' | 'vertical'>('horizontal')
+  const [showOffline, setShowOffline] = useState(true)
+  const [animateFlow, setAnimateFlow] = useState(true)
+  const [zoomPct, setZoomPct] = useState(100)
+  const [rendererKind, setRendererKind] = useState<string>('')
 
-  const [zoom, setZoom] = useState(1)
-  const [pan, setPan] = useState({ x: 40, y: 40 })
-  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null)
-  const dragging = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null)
+  const layout = useMemo(
+    () => layoutTopology(graph, orientation, showOffline),
+    [graph, orientation, showOffline],
+  )
 
-  const layout = useMemo(() => {
-    const nodes = graph.nodes || []
-    const edges = graph.edges || []
-    if (nodes.length === 0) {
-      return {
-        nodes: [] as PositionedNode[],
-        byId: new Map<string, PositionedNode>(),
-        edges,
-        bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 },
-      }
+  const applyTransform = useCallback(() => {
+    const world = worldRef.current
+    if (!world) return
+    const t = viewTransformRef.current
+    world.position.set(t.x, t.y)
+    world.scale.set(t.scale)
+    setZoomPct(Math.round(t.scale * 100))
+  }, [])
+
+  const fitView = useCallback(() => {
+    const w = Math.max(300, width)
+    const h = height
+    const { minX, minY, maxX, maxY } = layout.bounds
+    const bw = Math.max(120, maxX - minX + 96)
+    const bh = Math.max(120, maxY - minY + 96)
+    const scale = Math.min(1.15, Math.max(0.35, Math.min(w / bw, h / bh)))
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    viewTransformRef.current = {
+      x: w / 2 - cx * scale,
+      y: h / 2 - cy * scale,
+      scale,
     }
+    applyTransform()
+  }, [layout.bounds, width, height, applyTransform])
 
-    // BFS layering from internet/router roots
-    const adj = new Map<string, string[]>()
-    const inDeg = new Map<string, number>()
-    for (const n of nodes) {
-      adj.set(n.id, [])
-      inDeg.set(n.id, 0)
-    }
-    for (const e of edges) {
-      if (adj.has(e.source) && inDeg.has(e.target)) {
-        adj.get(e.source)!.push(e.target)
-        inDeg.set(e.target, (inDeg.get(e.target) || 0) + 1)
-      }
-    }
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const w = Math.max(300, width)
+      const h = height
+      const t = viewTransformRef.current
+      const nextScale = Math.min(2.2, Math.max(0.28, t.scale * factor))
+      const cx = w / 2
+      const cy = h / 2
+      t.x = cx - ((cx - t.x) / t.scale) * nextScale
+      t.y = cy - ((cy - t.y) / t.scale) * nextScale
+      t.scale = nextScale
+      applyTransform()
+    },
+    [width, height, applyTransform],
+  )
 
-    const depth = new Map<string, number>()
-    const queue: string[] = []
-    for (const n of nodes) {
-      if ((inDeg.get(n.id) || 0) === 0 || n.kind === 'internet') {
-        depth.set(n.id, 0)
-        queue.push(n.id)
-      }
-    }
-    while (queue.length > 0) {
-      const cur = queue.shift()!
-      const d = depth.get(cur) || 0
-      for (const nxt of adj.get(cur) || []) {
-        if (!depth.has(nxt) || depth.get(nxt)! < d + 1) {
-          depth.set(nxt, Math.min(d + 1, 6))
-          queue.push(nxt)
-        }
-      }
-    }
-    for (const n of nodes) {
-      if (!depth.has(n.id)) depth.set(n.id, 3)
-    }
-
-    const byDepth = new Map<number, GraphNode[]>()
-    for (const n of nodes) {
-      const d = depth.get(n.id) || 0
-      const list = byDepth.get(d) || []
-      list.push(n)
-      byDepth.set(d, list)
-    }
-
-    const positioned: PositionedNode[] = []
-    const byId = new Map<string, PositionedNode>()
-    const colGap = 248
-
-    const sortedDepths = Array.from(byDepth.keys()).sort((a, b) => a - b)
-
-    // Compute per-column row gap (tighten when a column has > 8 nodes)
-    const colRowGap = (count: number) => {
-      if (count > 16) return 68
-      if (count > 8) return 76
-      return 94
-    }
-
-    const colHeights = sortedDepths.map((d) => {
-      const len = byDepth.get(d)!.length
-      return len * colRowGap(len)
-    })
-    const totalH = Math.max(240, ...colHeights)
-
-    let minX = Infinity
-    let minY = Infinity
-    let maxX = -Infinity
-    let maxY = -Infinity
-
-    sortedDepths.forEach((d, colIdx) => {
-      const list = byDepth.get(d)!.sort((a, b) => a.name.localeCompare(b.name))
-      const gap = colRowGap(list.length)
-      const isCompact = list.length > 8
-      const cardH = isCompact ? NODE_HEIGHT_COMPACT : NODE_HEIGHT_NORMAL
-      const colH = (list.length - 1) * gap + cardH
-      const startY = (totalH - colH) / 2 + 40
-
-      list.forEach((n, idx) => {
-        const x = colIdx * colGap + 40
-        const y = startY + idx * gap
-        const pn: PositionedNode = {
-          ...n,
-          depth: d,
-          x,
-          y,
-          compact: isCompact,
-        }
-        positioned.push(pn)
-        byId.set(n.id, pn)
-
-        if (x < minX) minX = x
-        if (y < minY) minY = y
-        if (x + NODE_WIDTH > maxX) maxX = x + NODE_WIDTH
-        if (y + cardH > maxY) maxY = y + cardH
-      })
-    })
-
-    const bounds = {
-      minX: Number.isFinite(minX) ? minX : 0,
-      minY: Number.isFinite(minY) ? minY : 0,
-      maxX: Number.isFinite(maxX) ? maxX : 0,
-      maxY: Number.isFinite(maxY) ? maxY : 0,
-      width: Number.isFinite(maxX - minX) ? Math.max(1, maxX - minX) : 0,
-      height: Number.isFinite(maxY - minY) ? Math.max(1, maxY - minY) : 0,
-    }
-
-    return { nodes: positioned, byId, edges, bounds }
-  }, [graph])
-
-  const fitToView = useCallback(() => {
-    if (layout.nodes.length === 0) {
-      setZoom(1)
-      setPan({ x: 40, y: 40 })
-      return
-    }
-    const el = containerRef.current
-    const viewW = el?.clientWidth || 960
-    const viewH = el?.clientHeight || 560
-    const padX = 56
-    const padY = 56
-    const availW = Math.max(200, viewW - padX * 2)
-    const availH = Math.max(200, viewH - padY * 2)
-
-    const scaleX = availW / Math.max(1, layout.bounds.width)
-    const scaleY = availH / Math.max(1, layout.bounds.height)
-    const nextZoom = Math.max(0.28, Math.min(1.25, Math.min(scaleX, scaleY)))
-
-    const contentCenterX = layout.bounds.minX + layout.bounds.width / 2
-    const contentCenterY = layout.bounds.minY + layout.bounds.height / 2
-
-    setZoom(nextZoom)
-    setPan({
-      x: viewW / 2 - contentCenterX * nextZoom,
-      y: viewH / 2 - contentCenterY * nextZoom,
-    })
-  }, [layout.nodes.length, layout.bounds])
-
-  // Auto-fit on initial populated graph load when node count > 6
   useEffect(() => {
-    if (layout.nodes.length > 6 && !hasAutoFittedRef.current) {
-      hasAutoFittedRef.current = true
-      fitToView()
-    }
-  }, [layout.nodes.length, fitToView])
+    const mount = mountRef.current
+    if (!mount || width < 40) return
 
-  const hoveredEdgeMeta = useMemo(() => {
-    if (!hoveredEdgeId) return null
-    const edge = layout.edges.find((e) => e.id === hoveredEdgeId)
-    if (!edge) return null
-    const src = layout.byId.get(edge.source)
-    const dst = layout.byId.get(edge.target)
-    if (!src || !dst) return null
-    const srcH = src.compact ? NODE_HEIGHT_COMPACT : NODE_HEIGHT_NORMAL
-    const dstH = dst.compact ? NODE_HEIGHT_COMPACT : NODE_HEIGHT_NORMAL
-    const x1 = src.x + NODE_WIDTH
-    const y1 = src.y + srcH / 2
-    const x2 = dst.x
-    const y2 = dst.y + dstH / 2
-    const midX = (x1 + x2) / 2
-    const midY = (y1 + y2) / 2
-    return {
-      edge,
-      src,
-      dst,
-      screenX: midX * zoom + pan.x,
-      screenY: midY * zoom + pan.y,
-    }
-  }, [hoveredEdgeId, layout.edges, layout.byId, zoom, pan])
+    let destroyed = false
+    const app = new Application()
+    const isDark = theme === 'dark'
 
-  const term = search.trim().toLowerCase()
+    const init = async () => {
+      try {
+        await app.init({
+          width: Math.floor(width),
+          height,
+          backgroundColor: isDark ? 0x131518 : 0xf5f6f8,
+          antialias: true,
+          autoDensity: true,
+          resolution: Math.min(2, window.devicePixelRatio || 1),
+          preference: 'webgl',
+        })
+      } catch {
+        // Fallback cleanly to Canvas 2D renderer if WebGL is disabled (e.g., headless software envs)
+        await app.init({
+          width: Math.floor(width),
+          height,
+          backgroundColor: isDark ? 0x131518 : 0xf5f6f8,
+          antialias: true,
+          autoDensity: true,
+          resolution: Math.min(2, window.devicePixelRatio || 1),
+          preference: 'canvas',
+        })
+      }
 
-  const onPointerDown = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('[data-node-card]') || (e.target as HTMLElement).closest('[data-canvas-ui]')) {
-      return
+      if (destroyed) {
+        app.destroy(true)
+        return
+      }
+
+      setRendererKind(app.renderer.name)
+      mount.innerHTML = ''
+      mount.appendChild(app.canvas)
+      app.canvas.style.display = 'block'
+      app.canvas.style.cursor = 'grab'
+
+      const world = new Container()
+      worldRef.current = world
+      app.stage.addChild(world)
+
+      // Subtle UniFi dot grid background (drawn in world space)
+      const gridG = new Graphics()
+      const dotColor = isDark ? 0x262b33 : 0xd9dee7
+      const { minX, minY, maxX, maxY } = layout.bounds
+      const pad = 600
+      const step = 32
+      for (let gx = Math.floor((minX - pad) / step) * step; gx <= maxX + pad; gx += step) {
+        for (let gy = Math.floor((minY - pad) / step) * step; gy <= maxY + pad; gy += step) {
+          gridG.circle(gx, gy, 1).fill({ color: dotColor, alpha: 0.7 })
+        }
+      }
+      world.addChild(gridG)
+
+      const edgeLayer = new Graphics()
+      const particleLayer = new Graphics()
+      const labelLayer = new Container()
+      const nodeLayer = new Container()
+      world.addChild(edgeLayer, particleLayer, labelLayer, nodeLayer)
+
+      interface AnimatedEdge {
+        x0: number
+        y0: number
+        cx1: number
+        cy1: number
+        cx2: number
+        cy2: number
+        x1: number
+        y1: number
+        color: number
+        speed: number
+        phase: number
+      }
+      const animEdges: AnimatedEdge[] = []
+
+      const labelStyle = new TextStyle({
+        fontFamily: 'Inter, system-ui, sans-serif',
+        fontSize: 10,
+        fontWeight: '500',
+        fill: isDark ? 0x8f98a6 : 0x5c6470,
+      })
+
+      for (let i = 0; i < layout.edges.length; i++) {
+        const { edge, from, to } = layout.edges[i]
+        const x0 = orientation === 'horizontal' ? from.x + NODE_W / 2 : from.x
+        const y0 = orientation === 'horizontal' ? from.y : from.y + NODE_H / 2
+        const x1 = orientation === 'horizontal' ? to.x - NODE_W / 2 : to.x
+        const y1 = orientation === 'horizontal' ? to.y : to.y - NODE_H / 2
+
+        const cx1 = orientation === 'horizontal' ? x0 + (x1 - x0) * 0.5 : x0
+        const cy1 = orientation === 'horizontal' ? y0 : y0 + (y1 - y0) * 0.5
+        const cx2 = orientation === 'horizontal' ? x0 + (x1 - x0) * 0.5 : x1
+        const cy2 = orientation === 'horizontal' ? y1 : y0 + (y1 - y0) * 0.5
+
+        const color = EDGE_COLOR[edge.kind] ?? (isDark ? 0x4b5563 : 0x94a3b8)
+        const isHighlighted = selectedId === edge.source || selectedId === edge.target
+        edgeLayer
+          .moveTo(x0, y0)
+          .bezierCurveTo(cx1, cy1, cx2, cy2, x1, y1)
+          .stroke({
+            color,
+            width: isHighlighted ? 2.4 : 1.5,
+            alpha: to.node.online ? (isHighlighted ? 0.95 : 0.65) : 0.25,
+          })
+
+        const caption = [edge.port, edge.speed_mbps ? `${edge.speed_mbps}M` : '', edge.ssid]
+          .filter(Boolean)
+          .join(' · ')
+        if (caption) {
+          const [mx, my] = cubicPoint(0.5, x0, y0, cx1, cy1, cx2, cy2, x1, y1)
+          const txt = new Text({ text: caption, style: labelStyle })
+          txt.anchor.set(0.5, 0.5)
+          txt.position.set(mx, my - 9)
+          labelLayer.addChild(txt)
+        }
+
+        if (animateFlow && to.node.online) {
+          const totalBps = (to.node.rx_bps ?? 0) + (to.node.tx_bps ?? 0)
+          const speed = totalBps > 0 ? Math.min(0.65, 0.16 + Math.log10(totalBps + 10) * 0.06) : 0.14
+          animEdges.push({ x0, y0, cx1, cy1, cx2, cy2, x1, y1, color, speed, phase: (i * 0.31) % 1 })
+        }
+      }
+
+      const titleStyle = new TextStyle({
+        fontFamily: 'Inter, system-ui, sans-serif',
+        fontSize: 12,
+        fontWeight: '600',
+        fill: isDark ? 0xf1f3f6 : 0x1b1f24,
+      })
+      const subStyle = new TextStyle({
+        fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+        fontSize: 10,
+        fill: isDark ? 0x8f98a6 : 0x5c6470,
+      })
+
+      for (const p of layout.nodes) {
+        const { node, x, y } = p
+        const card = new Container()
+        card.position.set(x - NODE_W / 2, y - NODE_H / 2)
+        card.eventMode = 'static'
+        card.cursor = 'pointer'
+
+        const accent = KIND_ACCENT[node.kind] ?? 0x64748b
+        const isSelected = selectedId === node.id
+        const bg = new Graphics()
+
+        const drawCard = (hover: boolean) => {
+          bg.clear()
+          if (isSelected) {
+            bg.roundRect(-3, -3, NODE_W + 6, NODE_H + 6, 11).stroke({ color: 0x2e85ff, width: 2, alpha: 0.9 })
+          }
+          bg.roundRect(0, 0, NODE_W, NODE_H, 8)
+            .fill({ color: isDark ? (hover ? 0x23272e : 0x1b1e23) : hover ? 0xf8fafc : 0xffffff })
+            .stroke({
+              color: isSelected ? 0x2e85ff : isDark ? 0x2e343d : 0xdce1e9,
+              width: 1,
+            })
+          // UniFi kind indicator strip on left edge
+          bg.roundRect(0, 8, 3.5, NODE_H - 16, 2).fill({ color: accent, alpha: node.online ? 1 : 0.4 })
+          // Online status dot
+          bg.circle(NODE_W - 13, 14, 3.5).fill({ color: node.online ? 0x22c55e : 0x6b7280 })
+        }
+
+        drawCard(false)
+        card.addChild(bg)
+
+        const rawLabel = node.name || node.id
+        const shortLabel = rawLabel.length > 18 ? `${rawLabel.slice(0, 17)}…` : rawLabel
+        const title = new Text({ text: shortLabel, style: titleStyle })
+        title.position.set(12, 9)
+        card.addChild(title)
+
+        const totalBps = (node.rx_bps ?? 0) + (node.tx_bps ?? 0)
+        const subText = node.ip || (totalBps > 0 ? formatBps(totalBps) : node.kind.toUpperCase())
+        const sub = new Text({ text: subText.slice(0, 22), style: subStyle })
+        sub.position.set(12, 29)
+        card.addChild(sub)
+
+        card.on('pointerover', () => drawCard(true))
+        card.on('pointerout', () => drawCard(false))
+        card.on('pointertap', (e) => {
+          e.stopPropagation()
+          onSelectNode(node)
+        })
+
+        nodeLayer.addChild(card)
+      }
+
+      // Fit initially
+      fitView()
+
+      // Animate live traffic pulses along active links
+      let elapsed = 0
+      if (animateFlow && animEdges.length > 0) {
+        app.ticker.add((ticker) => {
+          elapsed += ticker.deltaMS / 1000
+          particleLayer.clear()
+          for (const ae of animEdges) {
+            const t = (elapsed * ae.speed + ae.phase) % 1
+            const [px, py] = cubicPoint(t, ae.x0, ae.y0, ae.cx1, ae.cy1, ae.cx2, ae.cy2, ae.x1, ae.y1)
+            particleLayer.circle(px, py, 2.8).fill({ color: ae.color, alpha: 0.92 })
+          }
+        })
+      }
+
+      // Pointer drag pan + wheel zoom directly on the canvas
+      let dragging = false
+      let lastX = 0
+      let lastY = 0
+
+      const onDown = (e: PointerEvent) => {
+        if (e.button !== 0) return
+        dragging = true
+        lastX = e.clientX
+        lastY = e.clientY
+        app.canvas.style.cursor = 'grabbing'
+      }
+      const onMove = (e: PointerEvent) => {
+        if (!dragging) return
+        const dx = e.clientX - lastX
+        const dy = e.clientY - lastY
+        lastX = e.clientX
+        lastY = e.clientY
+        viewTransformRef.current.x += dx
+        viewTransformRef.current.y += dy
+        applyTransform()
+      }
+      const onUp = () => {
+        dragging = false
+        app.canvas.style.cursor = 'grab'
+      }
+      const onWheel = (e: WheelEvent) => {
+        e.preventDefault()
+        const rect = app.canvas.getBoundingClientRect()
+        const mx = e.clientX - rect.left
+        const my = e.clientY - rect.top
+        const t = viewTransformRef.current
+        const factor = e.deltaY < 0 ? 1.1 : 0.9
+        const nextScale = Math.min(2.2, Math.max(0.28, t.scale * factor))
+        t.x = mx - ((mx - t.x) / t.scale) * nextScale
+        t.y = my - ((my - t.y) / t.scale) * nextScale
+        t.scale = nextScale
+        applyTransform()
+      }
+
+      app.canvas.addEventListener('pointerdown', onDown)
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      app.canvas.addEventListener('wheel', onWheel, { passive: false })
+
+      return () => {
+        app.canvas.removeEventListener('pointerdown', onDown)
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        app.canvas.removeEventListener('wheel', onWheel)
+      }
     }
-    dragging.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y }
-  }
-  const onPointerMove = (e: React.PointerEvent) => {
-    if (!dragging.current) return
-    setPan({
-      x: dragging.current.origX + (e.clientX - dragging.current.startX),
-      y: dragging.current.origY + (e.clientY - dragging.current.startY),
+
+    let cleanupEvents: (() => void) | undefined
+    void init().then((fn) => {
+      cleanupEvents = fn
     })
-  }
-  const onPointerUp = () => {
-    dragging.current = null
-  }
 
-  const svgWidth = Math.max(2400, Math.ceil(layout.bounds.maxX + 400))
-  const svgHeight = Math.max(1600, Math.ceil(layout.bounds.maxY + 400))
+    return () => {
+      destroyed = true
+      cleanupEvents?.()
+      worldRef.current = null
+      try {
+        app.destroy(true)
+      } catch {
+        // ignore if destroyed before init completed
+      }
+    }
+  }, [
+    layout,
+    selectedId,
+    theme,
+    width,
+    height,
+    orientation,
+    animateFlow,
+    onSelectNode,
+    fitView,
+    applyTransform,
+  ])
 
   return (
     <div
-      ref={containerRef}
-      className="relative h-[560px] w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/90 select-none cursor-grab active:cursor-grabbing"
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerLeave={() => {
-        onPointerUp()
-        setHoveredEdgeId(null)
-      }}
-      onWheel={(e) => {
-        e.preventDefault()
-        setZoom((z) => Math.max(0.25, Math.min(2, z + (e.deltaY < 0 ? 0.1 : -0.1))))
-      }}
+      ref={sizeRef}
+      className="relative overflow-hidden rounded-lg border border-line bg-canvas"
+      style={{ height }}
     >
-      {/* Controls */}
-      <div
-        data-canvas-ui
-        className="absolute right-3 top-3 z-20 flex items-center gap-1 rounded-lg border border-slate-300 bg-white/90 p-1 shadow-sm backdrop-blur dark:border-slate-700 dark:bg-slate-900/90"
-      >
+      <div ref={mountRef} className="h-full w-full" />
+
+      {/* Floating UniFi Map Controls */}
+      <div className="pointer-events-auto absolute bottom-3 left-3 flex items-center gap-1 rounded-lg border border-line bg-surface/95 p-1 shadow-md backdrop-blur">
         <button
-          className="rounded p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-          onClick={() => setZoom((z) => Math.max(0.25, z - 0.15))}
-          title="Zoom out"
-        >
-          <ZoomOut className="h-4 w-4" />
-        </button>
-        <span className="min-w-[40px] text-center font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400">
-          {Math.round(zoom * 100)}%
-        </span>
-        <button
-          className="rounded p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-          onClick={() => setZoom((z) => Math.min(2, z + 0.15))}
+          type="button"
+          onClick={() => zoomBy(1.18)}
+          className="rounded-md p-1.5 text-ink-secondary transition hover:bg-surface-hover hover:text-ink cursor-pointer"
           title="Zoom in"
         >
-          <ZoomIn className="h-4 w-4" />
+          <ZoomIn className="h-3.5 w-3.5" />
         </button>
-        <div className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+        <span className="min-w-10 text-center font-mono text-[11px] text-ink-muted tabular-nums">
+          {zoomPct}%
+        </span>
         <button
-          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-          onClick={fitToView}
-          title="Fit all nodes to view"
+          type="button"
+          onClick={() => zoomBy(0.84)}
+          className="rounded-md p-1.5 text-ink-secondary transition hover:bg-surface-hover hover:text-ink cursor-pointer"
+          title="Zoom out"
+        >
+          <ZoomOut className="h-3.5 w-3.5" />
+        </button>
+        <div className="mx-0.5 h-4 w-px bg-line" />
+        <button
+          type="button"
+          onClick={fitView}
+          className="rounded-md p-1.5 text-ink-secondary transition hover:bg-surface-hover hover:text-ink cursor-pointer"
+          title="Fit graph"
         >
           <Maximize2 className="h-3.5 w-3.5" />
-          Fit View
         </button>
         <button
-          className="rounded p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-          onClick={() => {
-            setZoom(1)
-            setPan({ x: 40, y: 40 })
-          }}
-          title="Reset to 100%"
+          type="button"
+          onClick={() => setOrientation((o) => (o === 'horizontal' ? 'vertical' : 'horizontal'))}
+          className="rounded-md p-1.5 text-ink-secondary transition hover:bg-surface-hover hover:text-ink cursor-pointer"
+          title={orientation === 'horizontal' ? 'Switch to vertical tree' : 'Switch to horizontal tree'}
         >
-          <RotateCcw className="h-4 w-4" />
+          {orientation === 'horizontal' ? (
+            <ArrowDownUp className="h-3.5 w-3.5" />
+          ) : (
+            <ArrowLeftRight className="h-3.5 w-3.5" />
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowOffline((v) => !v)}
+          className={`rounded-md p-1.5 transition cursor-pointer ${
+            showOffline
+              ? 'text-accent bg-accent-soft'
+              : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+          }`}
+          title={showOffline ? 'Hide offline clients' : 'Show offline clients'}
+        >
+          {showOffline ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+        </button>
+        <button
+          type="button"
+          onClick={() => setAnimateFlow((v) => !v)}
+          className={`rounded-md p-1.5 transition cursor-pointer ${
+            animateFlow
+              ? 'text-accent bg-accent-soft'
+              : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+          }`}
+          title={animateFlow ? 'Pause traffic flow animation' : 'Animate traffic flow'}
+        >
+          <Activity className="h-3.5 w-3.5" />
         </button>
       </div>
 
-      {/* In-Canvas Legend Pill */}
-      <div
-        data-canvas-ui
-        className="pointer-events-none absolute bottom-3 left-3 z-20 flex flex-wrap items-center gap-3 rounded-lg border border-slate-200/90 bg-white/85 px-3 py-1.5 text-[11px] text-slate-600 shadow-sm backdrop-blur dark:border-slate-800 dark:bg-slate-900/85 dark:text-slate-300"
-      >
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-4 rounded bg-emerald-500" />
-          WAN
+      {/* Legend & PixiJS renderer badge */}
+      <div className="pointer-events-none absolute top-3 right-3 flex items-center gap-3 rounded-lg border border-line bg-surface/90 px-2.5 py-1.5 text-[10px] text-ink-muted backdrop-blur">
+        <span className="inline-flex items-center gap-1">
+          <span className="h-2 w-2 rounded-full bg-[#0ea5e9]" /> WAN
         </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-4 rounded bg-blue-500" />
-          Wired
+        <span className="inline-flex items-center gap-1">
+          <span className="h-2 w-2 rounded-full bg-[#10b981]" /> Wired
         </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-0.5 w-4 border-t-2 border-dashed border-purple-500" />
-          Wi-Fi
+        <span className="inline-flex items-center gap-1">
+          <span className="h-2 w-2 rounded-full bg-[#8b5cf6]" /> Wi-Fi
         </span>
-      </div>
-
-      {/* Hover Edge Tooltip */}
-      {hoveredEdgeMeta && (
-        <div
-          data-canvas-ui
-          style={{
-            left: Math.max(12, Math.min((containerRef.current?.clientWidth || 900) - 240, hoveredEdgeMeta.screenX - 110)),
-            top: Math.max(12, hoveredEdgeMeta.screenY - 88),
-          }}
-          className="pointer-events-none absolute z-30 w-56 rounded-lg border border-slate-300 bg-white/95 p-2.5 text-[11px] shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {hoveredEdgeMeta.src.name} → {hoveredEdgeMeta.dst.name}
-            </span>
-            <span
-              className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                hoveredEdgeMeta.edge.kind === 'wifi'
-                  ? 'bg-purple-500/15 text-purple-400'
-                  : hoveredEdgeMeta.edge.kind === 'wan'
-                    ? 'bg-emerald-500/15 text-emerald-500'
-                    : 'bg-blue-500/15 text-blue-400'
-              }`}
-            >
-              {hoveredEdgeMeta.edge.kind || 'wired'}
-            </span>
-          </div>
-          <div className="mt-1 space-y-0.5 text-slate-500 dark:text-slate-400">
-            {hoveredEdgeMeta.edge.port && (
-              <div>
-                Port: <span className="font-mono text-slate-800 dark:text-slate-200">{hoveredEdgeMeta.edge.port}</span>
-                {hoveredEdgeMeta.edge.remote_port ? ` ↔ ${hoveredEdgeMeta.edge.remote_port}` : ''}
-              </div>
-            )}
-            {hoveredEdgeMeta.edge.speed_mbps ? (
-              <div>
-                Link Speed:{' '}
-                <span className="font-mono text-slate-800 dark:text-slate-200">
-                  {formatSpeed(hoveredEdgeMeta.edge.speed_mbps)}
-                </span>
-              </div>
-            ) : null}
-            {hoveredEdgeMeta.edge.ssid && (
-              <div>
-                SSID: <span className="font-mono text-slate-800 dark:text-slate-200">{hoveredEdgeMeta.edge.ssid}</span>
-                {hoveredEdgeMeta.edge.band ? ` (${hoveredEdgeMeta.edge.band})` : ''}
-              </div>
-            )}
-            {typeof hoveredEdgeMeta.edge.rssi === 'number' && hoveredEdgeMeta.edge.rssi !== 0 && (
-              <div>
-                Signal: <span className="font-mono text-slate-800 dark:text-slate-200">{hoveredEdgeMeta.edge.rssi} dBm</span>
-              </div>
-            )}
-            {((hoveredEdgeMeta.edge.rx_bps || 0) > 0 || (hoveredEdgeMeta.edge.tx_bps || 0) > 0) && (
-              <div className="font-mono">
-                <span className="text-emerald-500">↓ {formatBps(hoveredEdgeMeta.edge.rx_bps)}</span>{' '}
-                <span className="text-indigo-400">↑ {formatBps(hoveredEdgeMeta.edge.tx_bps)}</span>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Pan/Zoom Layer */}
-      <div
-        className="absolute inset-0 origin-top-left"
-        style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-      >
-        <svg className="pointer-events-none absolute left-0 top-0 overflow-visible" width={svgWidth} height={svgHeight}>
-          {layout.edges.map((e: GraphEdge) => {
-            const src = layout.byId.get(e.source)
-            const dst = layout.byId.get(e.target)
-            if (!src || !dst) return null
-            const srcH = src.compact ? NODE_HEIGHT_COMPACT : NODE_HEIGHT_NORMAL
-            const dstH = dst.compact ? NODE_HEIGHT_COMPACT : NODE_HEIGHT_NORMAL
-            const x1 = src.x + NODE_WIDTH
-            const y1 = src.y + srcH / 2
-            const x2 = dst.x
-            const y2 = dst.y + dstH / 2
-            const midX = (x1 + x2) / 2
-            const bps = (e.rx_bps || 0) + (e.tx_bps || 0)
-            const baseStrokeW = bps > 100e6 ? 4 : bps > 10e6 ? 3 : bps > 1e6 ? 2.2 : 1.5
-            const isHovered = hoveredEdgeId === e.id
-            const isWifi = e.kind === 'wifi'
-            const pathD = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`
-            const label = e.ssid
-              ? `${e.ssid}${e.rssi ? ` (${e.rssi} dBm)` : ''}`
-              : e.port || (e.speed_mbps ? formatSpeed(e.speed_mbps) : '')
-
-            return (
-              <g key={e.id}>
-                <path
-                  d={pathD}
-                  fill="none"
-                  stroke={isWifi ? '#a855f7' : e.kind === 'wan' ? '#22c55e' : '#3b82f6'}
-                  strokeOpacity={isHovered ? 1 : dst.online ? 0.65 : 0.25}
-                  strokeWidth={isHovered ? baseStrokeW + 1.5 : baseStrokeW}
-                  strokeDasharray={isWifi ? '5 4' : undefined}
-                />
-                {/* Invisible wider hit target for hover tooltips */}
-                <path
-                  d={pathD}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth={14}
-                  className="pointer-events-auto cursor-pointer"
-                  onMouseEnter={() => setHoveredEdgeId(e.id)}
-                  onMouseLeave={() => setHoveredEdgeId((cur) => (cur === e.id ? null : cur))}
-                />
-                {label && (
-                  <text
-                    x={midX}
-                    y={(y1 + y2) / 2 - 5}
-                    textAnchor="middle"
-                    className={`text-[10px] ${
-                      isHovered
-                        ? 'fill-slate-900 font-semibold dark:fill-white'
-                        : 'fill-slate-500 dark:fill-slate-400'
-                    }`}
-                  >
-                    {label}
-                  </text>
-                )}
-              </g>
-            )
-          })}
-        </svg>
-
-        {layout.nodes.map((n) => {
-          const matches =
-            !term ||
-            n.name.toLowerCase().includes(term) ||
-            (n.ip || '').toLowerCase().includes(term) ||
-            (n.mac || '').toLowerCase().includes(term) ||
-            (n.vendor || '').toLowerCase().includes(term)
-          const selected = n.id === selectedId
-          const totalBps = (n.rx_bps || 0) + (n.tx_bps || 0)
-
-          return (
-            <button
-              key={n.id}
-              data-node-card
-              onClick={() => onSelect(n)}
-              style={{ left: n.x, top: n.y, width: NODE_WIDTH }}
-              className={`absolute flex items-center gap-2.5 rounded-xl border text-left transition ${
-                n.compact ? 'p-2' : 'p-2.5'
-              } ${
-                selected
-                  ? 'border-blue-500 bg-blue-500/15 ring-2 ring-blue-500/40'
-                  : 'border-slate-300 bg-white/95 hover:border-blue-400 dark:border-slate-700/90 dark:bg-slate-900/95'
-              } ${matches ? 'opacity-100' : 'opacity-25'}`}
-            >
-              <div
-                className={`relative flex shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 ${
-                  n.compact ? 'h-8 w-8' : 'h-9 w-9'
-                }`}
-              >
-                <NodeIcon kind={n.kind} />
-                <span
-                  className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-slate-900 ${
-                    n.online ? 'bg-emerald-500' : 'bg-slate-400'
-                  }`}
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">{n.name}</div>
-                <div className="truncate text-[10px] text-slate-500 dark:text-slate-400">
-                  {n.ip || n.vendor || n.kind}
-                </div>
-                {totalBps > 0 && (
-                  <div className="text-[10px] font-medium text-blue-500">{formatBps(totalBps)}</div>
-                )}
-              </div>
-            </button>
-          )
-        })}
+        {rendererKind && (
+          <span className="border-l border-line pl-2 font-mono uppercase">{rendererKind}</span>
+        )}
       </div>
     </div>
   )
-}
-
-function NodeIcon({ kind }: { kind: string }) {
-  switch (kind) {
-    case 'internet':
-      return <Globe className="h-4 w-4 text-emerald-500" />
-    case 'router':
-      return <Router className="h-4 w-4 text-blue-500" />
-    case 'network':
-    case 'switch':
-      return <Network className="h-4 w-4 text-cyan-500" />
-    case 'ap':
-      return <Wifi className="h-4 w-4 text-purple-500" />
-    case 'device':
-      return <Server className="h-4 w-4 text-indigo-400" />
-    case 'unknown':
-      return <HelpCircle className="h-4 w-4 text-amber-500" />
-    default:
-      return <Laptop className="h-4 w-4" />
-  }
 }

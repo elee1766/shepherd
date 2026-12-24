@@ -16,6 +16,7 @@ coverage.txt
 
 # Web build & deps
 web/node_modules/
+web/.yarn/
 web/dist/*
 !web/dist/.gitkeep
 

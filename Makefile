@@ -10,11 +10,11 @@ all: web-build build build-import
 
 openapi:
 	go run ./cmd/shepherd openapi -o openapi.json
-	npx --prefix web openapi-typescript openapi.json -o web/src/schema.d.ts
+	cd web && corepack yarn openapi-typescript ../openapi.json -o src/schema.d.ts
 
 web-build:
 	@if [ -f web/package.json ]; then \
-		npm --prefix web run build && touch web/dist/.gitkeep; \
+		(cd web && corepack yarn build) && touch web/dist/.gitkeep; \
 	fi
 
 build:

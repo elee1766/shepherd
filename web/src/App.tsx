@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useHotkeys } from '@mantine/hooks'
+import { useAtom, useAtomValue } from 'jotai'
 import {
   Bell,
   GitFork,
@@ -9,151 +10,213 @@ import {
   Menu,
   Moon,
   Radio,
-  Router,
+  Router as RouterIcon,
+  Search,
   Settings,
   Shield,
   Sun,
-  User,
   X,
 } from 'lucide-react'
-import { AuthStatus, WSEvent, api, getErrorMessage, useShepherdWS } from './api'
-import { OverviewView } from './views/OverviewView'
-import { TopologyView } from './views/TopologyView'
-import { ClientsView } from './views/ClientsView'
-import { DNSView } from './views/DNSView'
-import { NetworksView } from './views/NetworksView'
-import { AlertsView } from './views/AlertsView'
-import { ProposalsView } from './views/ProposalsView'
-import { SystemView } from './views/SystemView'
+import React, { Suspense, useEffect, useMemo, useState } from 'react'
+import { Link, Route, Switch } from 'wouter'
+import { api, getErrorMessage } from './api'
+import { CommandPalette, type CommandItem } from './components/ui/UniFiPrimitives'
+import { commandPaletteOpenAtom, themeAtom, wsConnectedAtom } from './state/atoms'
+import {
+  qk,
+  queryClient,
+  useAuthStatus,
+  useDevices,
+  useOverview,
+  useReviewQueueCount,
+  useShepherdLiveSync,
+  useUnackedAlertsCount,
+} from './state/queries'
+import { lazyRoute, navigateTo, pathnameAtom } from './state/router'
 
-type NavId = 'overview' | 'topology' | 'clients' | 'dns' | 'networks' | 'alerts' | 'proposals' | 'system'
+const OverviewRoute = lazyRoute(() =>
+  import('./views/OverviewView').then((m) => ({ default: m.OverviewView })),
+)
+const TopologyRoute = lazyRoute(() =>
+  import('./views/TopologyView').then((m) => ({ default: m.TopologyView })),
+)
+const ClientsRoute = lazyRoute(() => import('./views/ClientsView').then((m) => ({ default: m.ClientsView })))
+const DNSRoute = lazyRoute(() => import('./views/DNSView').then((m) => ({ default: m.DNSView })))
+const NetworksRoute = lazyRoute(() =>
+  import('./views/NetworksView').then((m) => ({ default: m.NetworksView })),
+)
+const AlertsRoute = lazyRoute(() => import('./views/AlertsView').then((m) => ({ default: m.AlertsView })))
+const ProposalsRoute = lazyRoute(() =>
+  import('./views/ProposalsView').then((m) => ({ default: m.ProposalsView })),
+)
+const SystemRoute = lazyRoute(() => import('./views/SystemView').then((m) => ({ default: m.SystemView })))
 
-const NAV_ITEMS: { id: NavId; label: string; subtitle: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: 'overview', label: 'Overview', subtitle: 'WAN telemetry, throughput & live network health', icon: LayoutDashboard },
-  { id: 'topology', label: 'Topology Map', subtitle: 'Interactive L2/L3 infrastructure & client graph', icon: GitFork },
-  { id: 'clients', label: 'Clients & Devices', subtitle: 'Known inventory, unknown discovery & per-device policy', icon: Laptop },
-  { id: 'dns', label: 'DNS', subtitle: 'Query log, adblocking, custom records & encrypted upstreams', icon: Shield },
-  { id: 'networks', label: 'Networks & DHCP', subtitle: 'Interfaces, IPv4 pools, active leases & IPv6 RA', icon: Router },
-  { id: 'alerts', label: 'Alerts & Activity', subtitle: 'Live alert feed, rules & configuration audit log', icon: Bell },
-  { id: 'proposals', label: 'Review Queue', subtitle: 'Agent proposals, data quality flags & reconciler policy', icon: GitPullRequest },
-  { id: 'system', label: 'System & Settings', subtitle: 'Declarative YAML, revisions, access control & host health', icon: Settings },
+interface NavEntry {
+  id: string
+  path: string
+  label: string
+  subtitle: string
+  icon: React.ComponentType<{ className?: string }>
+  preload: () => void
+  prefetch?: () => void
+  pinnedBottom?: boolean
+}
+
+const NAV_ITEMS: NavEntry[] = [
+  {
+    id: 'overview',
+    path: '/',
+    label: 'Dashboard',
+    subtitle: 'WAN telemetry, ISP uptime, live throughput & network health',
+    icon: LayoutDashboard,
+    preload: OverviewRoute.preload,
+    prefetch: () =>
+      void queryClient.prefetchQuery({ queryKey: qk.overview, queryFn: () => api.monitor.overview() }),
+  },
+  {
+    id: 'topology',
+    path: '/topology',
+    label: 'Topology',
+    subtitle: 'GPU-accelerated L2/L3 infrastructure & client graph',
+    icon: GitFork,
+    preload: TopologyRoute.preload,
+    prefetch: () =>
+      void queryClient.prefetchQuery({ queryKey: qk.topologyGraph, queryFn: () => api.topology.graph() }),
+  },
+  {
+    id: 'clients',
+    path: '/clients',
+    label: 'Clients',
+    subtitle: 'Known inventory, discovered devices, flows & per-device policy',
+    icon: Laptop,
+    preload: ClientsRoute.preload,
+    prefetch: () =>
+      void queryClient.prefetchQuery({ queryKey: qk.devices, queryFn: () => api.devices.list() }),
+  },
+  {
+    id: 'dns',
+    path: '/dns',
+    label: 'DNS & Filtering',
+    subtitle: 'Live query stream, adblock lists, local records & encrypted upstreams',
+    icon: Shield,
+    preload: DNSRoute.preload,
+    prefetch: () => void queryClient.prefetchQuery({ queryKey: qk.dnsStats, queryFn: () => api.dns.stats() }),
+  },
+  {
+    id: 'networks',
+    path: '/networks',
+    label: 'Networks',
+    subtitle: 'Subnets, DHCPv4 pools, active leases & IPv6 Router Advertisements',
+    icon: RouterIcon,
+    preload: NetworksRoute.preload,
+    prefetch: () =>
+      void queryClient.prefetchQuery({ queryKey: qk.networks, queryFn: () => api.networks.list() }),
+  },
+  {
+    id: 'alerts',
+    path: '/alerts',
+    label: 'Activity & Alerts',
+    subtitle: 'Alert feed, notification thresholds & configuration audit log',
+    icon: Bell,
+    preload: AlertsRoute.preload,
+    prefetch: () =>
+      void queryClient.prefetchQuery({ queryKey: qk.alerts(), queryFn: () => api.alerts.list() }),
+  },
+  {
+    id: 'proposals',
+    path: '/review',
+    label: 'Review Queue',
+    subtitle: 'Agent proposals, data quality flags & background reconciler policy',
+    icon: GitPullRequest,
+    preload: ProposalsRoute.preload,
+    prefetch: () =>
+      void queryClient.prefetchQuery({ queryKey: qk.proposals(), queryFn: () => api.proposals.list() }),
+  },
+  {
+    id: 'system',
+    path: '/system',
+    label: 'Settings',
+    subtitle: 'Declarative YAML, revisions, users, API tokens & host maintenance',
+    icon: Settings,
+    preload: SystemRoute.preload,
+    pinnedBottom: true,
+  },
 ]
 
-export default function App() {
-  const [auth, setAuth] = useState<AuthStatus | null>(null)
-  const [authLoading, setAuthLoading] = useState(true)
-  const [authError, setAuthError] = useState<string | null>(null)
+function isPathActive(currentPath: string, itemPath: string): boolean {
+  if (itemPath === '/') return currentPath === '/'
+  return currentPath === itemPath || currentPath.startsWith(`${itemPath}/`)
+}
 
+function ViewFallback() {
+  return (
+    <div className="flex h-64 items-center justify-center">
+      <div className="flex items-center gap-2 text-xs text-ink-muted">
+        <span className="h-2 w-2 animate-pulse rounded-full bg-accent" />
+        Loading view...
+      </div>
+    </div>
+  )
+}
+
+export default function App() {
+  const [theme, setTheme] = useAtom(themeAtom)
+  const [paletteOpen, setPaletteOpen] = useAtom(commandPaletteOpenAtom)
+  const pathname = useAtomValue(pathnameAtom)
+  const wsConnected = useAtomValue(wsConnectedAtom)
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
+  const [authError, setAuthError] = useState<string | null>(null)
   const [submittingAuth, setSubmittingAuth] = useState(false)
-
-  const [activeNav, setActiveNav] = useState<NavId>('overview')
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
-  const [unackedCount, setUnackedCount] = useState(0)
-  const [reviewQueueCount, setReviewQueueCount] = useState(0)
-  const [refreshTick, setRefreshTick] = useState(0)
-  const [lastEvent, setLastEvent] = useState<WSEvent | null>(null)
-
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    const saved = window.localStorage.getItem('shepherd_theme')
-    if (saved === 'light') return false
-    return true
-  })
 
   useEffect(() => {
     const root = document.documentElement
-    if (darkMode) {
+    if (theme === 'dark') {
       root.classList.add('dark')
-      document.body.classList.remove('bg-slate-50', 'text-slate-900')
-      document.body.classList.add('bg-slate-950', 'text-slate-100')
     } else {
       root.classList.remove('dark')
-      document.body.classList.remove('bg-slate-950', 'text-slate-100')
-      document.body.classList.add('bg-slate-50', 'text-slate-900')
     }
-    window.localStorage.setItem('shepherd_theme', darkMode ? 'dark' : 'light')
-  }, [darkMode])
+  }, [theme])
 
-  const checkAuth = useCallback(async () => {
-    try {
-      const status = await api.auth.status()
-      setAuth(status)
-      setAuthError(null)
-    } catch (e: unknown) {
-      setAuthError(getErrorMessage(e, 'Unable to reach Shepherd API'))
-    } finally {
-      setAuthLoading(false)
-    }
-  }, [])
+  const authQuery = useAuthStatus()
+  const auth = authQuery.data
+  const authenticated = Boolean(auth?.authenticated)
 
-  useEffect(() => {
-    checkAuth()
-  }, [checkAuth])
+  useShepherdLiveSync(authenticated)
 
-  const fetchUnackedCount = useCallback(async () => {
-    if (!auth?.authenticated) return
-    try {
-      const list = await api.alerts.list({ unacked: true, limit: 200 })
-      setUnackedCount(Array.isArray(list) ? list.length : 0)
-    } catch {
-      // ignore transient errors
-    }
-  }, [auth?.authenticated])
+  const unackedQuery = useUnackedAlertsCount(authenticated)
+  const unackedCount = unackedQuery.data ?? 0
+  const reviewQueueCount = useReviewQueueCount(authenticated)
+  const overviewQuery = useOverview(authenticated)
+  const devicesQuery = useDevices(authenticated)
 
-  const fetchReviewQueueCount = useCallback(async () => {
-    if (!auth?.authenticated) return
-    try {
-      const [propRes, flagRes] = await Promise.allSettled([
-        api.proposals.list({ status: 'active' }),
-        api.flags.list({ status: 'active' }),
-      ])
-      const propCount = propRes.status === 'fulfilled' && Array.isArray(propRes.value) ? propRes.value.length : 0
-      const flagCount = flagRes.status === 'fulfilled' && Array.isArray(flagRes.value) ? flagRes.value.length : 0
-      setReviewQueueCount(propCount + flagCount)
-    } catch {
-      // ignore transient errors
-    }
-  }, [auth?.authenticated])
+  useHotkeys(authenticated ? [['mod+K', () => setPaletteOpen((o) => !o)]] : [])
 
-  useEffect(() => {
-    fetchUnackedCount()
-    fetchReviewQueueCount()
-  }, [fetchUnackedCount, fetchReviewQueueCount])
-
-  // Debounced refresh signal from live WebSocket events
-  const throttleTimer = useRef<number | null>(null)
-  const handleWSEvent = useCallback(
-    (ev: WSEvent) => {
-      setLastEvent(ev)
-      if (ev.type === 'alert.triggered' || ev.type === 'alert.resolved') {
-        fetchUnackedCount()
+  const commandItems = useMemo<CommandItem[]>(() => {
+    const navCmds: CommandItem[] = NAV_ITEMS.map((item) => {
+      const Icon = item.icon
+      return {
+        id: `nav-${item.id}`,
+        group: 'View',
+        label: item.label,
+        hint: item.path,
+        icon: <Icon className="h-3.5 w-3.5" />,
+        onSelect: () => navigateTo(item.path),
       }
-      if (ev.type.startsWith('proposal.') || ev.type.startsWith('flag.')) {
-        fetchReviewQueueCount()
-      }
-      // Stream dns.query directly via lastEvent without triggering full table refetches
-      if (ev.type === 'dns.query') {
-        return
-      }
-      if (throttleTimer.current === null) {
-        throttleTimer.current = window.setTimeout(() => {
-          throttleTimer.current = null
-          setRefreshTick((t) => t + 1)
-        }, 800)
-      }
-    },
-    [fetchUnackedCount, fetchReviewQueueCount],
-  )
-
-  useEffect(() => {
-    return () => {
-      if (throttleTimer.current !== null) window.clearTimeout(throttleTimer.current)
-    }
-  }, [])
-
-  const wsConnected = useShepherdWS(Boolean(auth?.authenticated), handleWSEvent)
+    })
+    const deviceCmds: CommandItem[] = (devicesQuery.data ?? []).map((dev) => ({
+      id: `dev-${dev.id}`,
+      group: 'Client',
+      label: dev.display_name || dev.hostname,
+      hint: dev.reservations[0]?.ipv4 || dev.macs[0] || dev.hostname,
+      icon: <Laptop className="h-3.5 w-3.5" />,
+      onSelect: () => navigateTo(`/clients/${encodeURIComponent(dev.id)}`),
+    }))
+    return [...navCmds, ...deviceCmds]
+  }, [devicesQuery.data])
 
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -168,9 +231,9 @@ export default function App() {
       await api.auth.setup({ username: username.trim(), password })
       setPassword('')
       setConfirmPassword('')
-      await checkAuth()
-    } catch (e: unknown) {
-      setAuthError(getErrorMessage(e, 'Setup failed'))
+      await queryClient.invalidateQueries({ queryKey: qk.authStatus })
+    } catch (err: unknown) {
+      setAuthError(getErrorMessage(err, 'Setup failed'))
     } finally {
       setSubmittingAuth(false)
     }
@@ -184,9 +247,9 @@ export default function App() {
     try {
       await api.auth.login({ username: username.trim(), password })
       setPassword('')
-      await checkAuth()
-    } catch (e: unknown) {
-      setAuthError(getErrorMessage(e, 'Invalid credentials'))
+      await queryClient.invalidateQueries({ queryKey: qk.authStatus })
+    } catch (err: unknown) {
+      setAuthError(getErrorMessage(err, 'Invalid credentials'))
     } finally {
       setSubmittingAuth(false)
     }
@@ -196,71 +259,71 @@ export default function App() {
     try {
       await api.auth.logout()
     } finally {
-      setAuth({ needs_setup: false, authenticated: false })
-      setUnackedCount(0)
-      setReviewQueueCount(0)
+      queryClient.clear()
+      queryClient.setQueryData(qk.authStatus, { needs_setup: false, authenticated: false })
     }
   }
 
-  // Loading Splash
-  if (authLoading) {
+  if (authQuery.isLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 dark:bg-slate-950">
+      <div className="flex min-h-screen items-center justify-center bg-canvas">
         <div className="flex flex-col items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-600/20 text-blue-500 ring-1 ring-blue-500/30">
-            <Shield className="h-6 w-6 animate-pulse" />
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent-soft text-accent ring-1 ring-accent/25">
+            <Shield className="h-5 w-5 animate-pulse" />
           </div>
-          <span className="text-sm font-medium text-slate-500 dark:text-slate-400">Connecting to Shepherd...</span>
+          <span className="text-xs font-medium text-ink-muted">Connecting to Shepherd...</span>
         </div>
       </div>
     )
   }
 
-  // First-Run Setup or Sign In
-  if (!auth?.authenticated) {
+  if (!authenticated) {
     const isSetup = Boolean(auth?.needs_setup)
+    const displayErr =
+      authError || (authQuery.isError ? getErrorMessage(authQuery.error, 'API unreachable') : null)
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4 dark:bg-slate-950">
-        <div className="card w-full max-w-md p-7">
+      <div className="flex min-h-screen items-center justify-center bg-canvas p-4">
+        <div className="card w-full max-w-sm p-6 shadow-xl">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-blue-600 text-white shadow-lg shadow-blue-600/30">
-                <Shield className="h-6 w-6" />
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent text-white">
+                <Shield className="h-5 w-5" />
               </div>
               <div>
-                <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">Shepherd</h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Network Control Plane</p>
+                <h1 className="text-sm font-semibold tracking-tight text-ink">Shepherd</h1>
+                <p className="text-[11px] text-ink-muted">Network Control Plane</p>
               </div>
             </div>
             <button
-              onClick={() => setDarkMode((d) => !d)}
-              className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              className="rounded-md p-1.5 text-ink-muted transition hover:bg-surface-subtle hover:text-ink cursor-pointer"
               title="Toggle theme"
             >
-              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
 
-          <div className="mt-6">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {isSetup ? 'First-Run Admin Setup' : 'Sign in to Control Plane'}
+          <div className="mt-5">
+            <h2 className="text-[15px] font-semibold text-ink">
+              {isSetup ? 'Initial Administrator Setup' : 'Sign In'}
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs text-ink-muted">
               {isSetup
-                ? 'Create the initial administrator account to secure your Shepherd instance.'
-                : 'Authenticate with your Shepherd administrator or read-only account.'}
+                ? 'Create the local admin account for your Shepherd appliance.'
+                : 'Authenticate to manage DHCP, DNS, topology, and telemetry.'}
             </p>
           </div>
 
-          {authError && (
-            <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
-              {authError}
+          {displayErr && (
+            <div className="mt-4 rounded-lg border border-danger/30 bg-red-500/10 px-3 py-2 text-xs text-danger">
+              {displayErr}
             </div>
           )}
 
-          <form onSubmit={isSetup ? handleSetup : handleLogin} className="mt-5 space-y-3.5">
+          <form onSubmit={isSetup ? handleSetup : handleLogin} className="mt-5 space-y-3">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Username</label>
+              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">Username</label>
               <input
                 required
                 autoFocus
@@ -273,7 +336,7 @@ export default function App() {
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">Password</label>
+              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">Password</label>
               <input
                 required
                 type="password"
@@ -287,7 +350,7 @@ export default function App() {
 
             {isSetup && (
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
                   Confirm Password
                 </label>
                 <input
@@ -302,10 +365,10 @@ export default function App() {
               </div>
             )}
 
-            <button type="submit" disabled={submittingAuth} className="btn-primary mt-2 w-full py-2.5">
+            <button type="submit" disabled={submittingAuth} className="btn-primary mt-2 w-full py-2">
               {submittingAuth
                 ? isSetup
-                  ? 'Creating Admin...'
+                  ? 'Initializing...'
                   : 'Signing In...'
                 : isSetup
                   ? 'Initialize Shepherd'
@@ -317,222 +380,289 @@ export default function App() {
     )
   }
 
-  const currentNavMeta = NAV_ITEMS.find((n) => n.id === activeNav) || NAV_ITEMS[0]
+  const currentNav = NAV_ITEMS.find((n) => isPathActive(pathname, n.path)) ?? NAV_ITEMS[0]
+  const topNav = NAV_ITEMS.filter((i) => !i.pinnedBottom)
+  const bottomNav = NAV_ITEMS.filter((i) => i.pinnedBottom)
+  const wanUp = overviewQuery.data?.wan?.up
+  const wanLatency = overviewQuery.data?.wan?.latency_ms
 
-  const navigateTo = (tab: string) => {
-    if (NAV_ITEMS.some((i) => i.id === tab)) {
-      setActiveNav(tab as NavId)
-      setMobileMenuOpen(false)
-    }
+  const badgeFor = (id: string) => {
+    if (id === 'alerts' && unackedCount > 0) return { count: unackedCount, color: 'bg-danger' }
+    if (id === 'proposals' && reviewQueueCount > 0) return { count: reviewQueueCount, color: 'bg-warn' }
+    return null
   }
 
-  const SidebarContent = (
-    <div className="flex h-full flex-col">
-      <div className="flex h-16 items-center justify-between border-b border-slate-200 px-4 dark:border-slate-800/80">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-600 text-white shadow-md shadow-blue-600/25">
-            <Shield className="h-5 w-5" />
-          </div>
-          <div>
-            <div className="text-sm font-bold tracking-tight text-slate-900 dark:text-white">Shepherd</div>
-            <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Control Plane
-            </div>
-          </div>
-        </div>
-        <button
-          onClick={() => setMobileMenuOpen(false)}
-          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 lg:hidden dark:hover:bg-slate-800"
+  return (
+    <div className="min-h-screen bg-canvas text-ink">
+      {/* Desktop UniFi Narrow Icon Rail (56px) */}
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-14 flex-col items-center border-r border-line bg-rail py-2.5 lg:flex">
+        <Link
+          href="/"
+          className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-accent text-white shadow-sm transition hover:bg-accent-hover"
+          title="Shepherd Control Plane"
         >
-          <X className="h-5 w-5" />
-        </button>
-      </div>
+          <Shield className="h-[18px] w-[18px]" />
+        </Link>
 
-      <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon
-          const active = activeNav === item.id
-          return (
-            <button
-              key={item.id}
-              onClick={() => navigateTo(item.id)}
-              className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                active
-                  ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/25'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                <Icon className="h-4 w-4 shrink-0" />
-                {item.label}
-              </span>
-              {item.id === 'alerts' && unackedCount > 0 && (
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                    active ? 'bg-white/20 text-white' : 'bg-rose-500 text-white'
-                  }`}
-                >
-                  {unackedCount > 99 ? '99+' : unackedCount}
+        <nav className="flex flex-1 flex-col items-center gap-1">
+          {topNav.map((item) => {
+            const Icon = item.icon
+            const active = isPathActive(pathname, item.path)
+            const badge = badgeFor(item.id)
+            return (
+              <Link
+                key={item.id}
+                href={item.path}
+                onMouseEnter={() => {
+                  item.preload()
+                  item.prefetch?.()
+                }}
+                onFocus={item.preload}
+                title={item.label}
+                aria-label={item.label}
+                className={`group relative flex h-10 w-10 items-center justify-center rounded-lg transition ${
+                  active
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+                }`}
+              >
+                {active && (
+                  <span className="absolute -left-[8px] top-2 bottom-2 w-[3px] rounded-r-full bg-accent" />
+                )}
+                <Icon className="h-[18px] w-[18px]" />
+                {badge && (
+                  <span
+                    className={`absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white tabular-nums ${badge.color}`}
+                  >
+                    {badge.count > 99 ? '99+' : badge.count}
+                  </span>
+                )}
+                {/* UniFi hover label */}
+                <span className="pointer-events-none absolute left-12 z-50 hidden whitespace-nowrap rounded-md border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink shadow-lg group-hover:block">
+                  {item.label}
                 </span>
-              )}
-              {item.id === 'proposals' && reviewQueueCount > 0 && (
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                    active ? 'bg-white/20 text-white' : 'bg-amber-500 text-white'
-                  }`}
-                >
-                  {reviewQueueCount > 99 ? '99+' : reviewQueueCount}
+              </Link>
+            )
+          })}
+        </nav>
+
+        <div className="flex flex-col items-center gap-1 border-t border-line pt-2">
+          {bottomNav.map((item) => {
+            const Icon = item.icon
+            const active = isPathActive(pathname, item.path)
+            return (
+              <Link
+                key={item.id}
+                href={item.path}
+                onMouseEnter={item.preload}
+                title={item.label}
+                aria-label={item.label}
+                className={`group relative flex h-10 w-10 items-center justify-center rounded-lg transition ${
+                  active
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+                }`}
+              >
+                {active && (
+                  <span className="absolute -left-[8px] top-2 bottom-2 w-[3px] rounded-r-full bg-accent" />
+                )}
+                <Icon className="h-[18px] w-[18px]" />
+                <span className="pointer-events-none absolute left-12 z-50 hidden whitespace-nowrap rounded-md border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink shadow-lg group-hover:block">
+                  {item.label}
                 </span>
-              )}
-            </button>
-          )
-        })}
-      </nav>
-
-      {/* Bottom Live Status & User Card */}
-      <div className="border-t border-slate-200 p-3 dark:border-slate-800/80 space-y-2.5">
-        <div className="flex items-center justify-between rounded-lg bg-slate-100 px-3 py-2 text-xs dark:bg-slate-900">
-          <span className="inline-flex items-center gap-2 font-medium text-slate-600 dark:text-slate-300">
-            <Radio className={`h-3.5 w-3.5 ${wsConnected ? 'text-emerald-500' : 'text-amber-500'}`} />
-            Telemetry Stream
-          </span>
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold">
-            <span
-              className={`h-2 w-2 rounded-full ${wsConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`}
-            />
-            <span className={wsConnected ? 'text-emerald-500' : 'text-amber-500'}>
-              {wsConnected ? 'Live' : 'Reconnecting'}
-            </span>
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-              <User className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {auth.principal?.subject || 'admin'}
-              </div>
-              <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {auth.principal?.role || 'admin'}
-              </div>
-            </div>
-          </div>
+              </Link>
+            )
+          })}
           <button
+            type="button"
             onClick={handleLogout}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-slate-800"
-            title="Sign Out"
+            title={`Sign out (${auth?.principal?.subject || 'admin'})`}
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-ink-muted transition hover:bg-surface-hover hover:text-danger cursor-pointer"
           >
             <LogOut className="h-4 w-4" />
           </button>
         </div>
-      </div>
-    </div>
-  )
-
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* Desktop Sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 border-r border-slate-200 bg-white lg:block dark:border-slate-800/80 dark:bg-slate-950">
-        {SidebarContent}
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Navigation Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="relative z-10 w-64 border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950">
-            {SidebarContent}
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-black/50 backdrop-blur-[1px]"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative z-10 flex w-64 flex-col border-r border-line bg-rail">
+            <div className="flex h-13 items-center justify-between border-b border-line px-4">
+              <div className="flex items-center gap-2">
+                <div className="flex h-7 w-7 items-center justify-center rounded-md bg-accent text-white">
+                  <Shield className="h-4 w-4" />
+                </div>
+                <span className="text-sm font-semibold text-ink">Shepherd</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-md p-1 text-ink-muted hover:bg-surface-hover"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon
+                const active = isPathActive(pathname, item.path)
+                const badge = badgeFor(item.id)
+                return (
+                  <Link
+                    key={item.id}
+                    href={item.path}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className={`flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition ${
+                      active
+                        ? 'bg-accent-soft text-accent'
+                        : 'text-ink-secondary hover:bg-surface-hover hover:text-ink'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className="h-4 w-4" />
+                      {item.label}
+                    </span>
+                    {badge && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold text-white ${badge.color}`}
+                      >
+                        {badge.count}
+                      </span>
+                    )}
+                  </Link>
+                )
+              })}
+            </nav>
+            <div className="border-t border-line p-3 flex items-center justify-between text-xs">
+              <span className="truncate font-medium text-ink-secondary">
+                {auth?.principal?.subject || 'admin'} ({auth?.principal?.role || 'admin'})
+              </span>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="rounded-md p-1.5 text-ink-muted hover:text-danger"
+                title="Sign Out"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            </div>
           </aside>
         </div>
       )}
 
-      {/* Main Column */}
-      <div className="flex min-h-screen flex-col lg:pl-64">
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white/85 px-4 backdrop-blur lg:px-6 dark:border-slate-800/80 dark:bg-slate-950/85">
+      {/* Main Content Shell */}
+      <div className="flex min-h-screen flex-col lg:pl-14">
+        <header className="sticky top-0 z-20 flex h-13 items-center justify-between gap-3 border-b border-line bg-surface/90 px-4 backdrop-blur lg:px-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
+              type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 lg:hidden dark:text-slate-400 dark:hover:bg-slate-800"
               aria-label="Open menu"
+              className="rounded-md p-1.5 text-ink-muted hover:bg-surface-hover lg:hidden"
             >
-              <Menu className="h-5 w-5" />
+              <Menu className="h-4 w-4" />
             </button>
-            <div className="min-w-0">
-              <h1 className="truncate text-base font-bold tracking-tight text-slate-900 dark:text-white">
-                {currentNavMeta.label}
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="hidden text-xs font-medium text-ink-muted sm:inline">Shepherd</span>
+              <span className="hidden text-ink-muted/50 sm:inline">/</span>
+              <h1 className="truncate text-[14px] font-semibold tracking-tight text-ink">
+                {currentNav.label}
               </h1>
-              <p className="hidden truncate text-xs text-slate-500 sm:block dark:text-slate-400">
-                {currentNavMeta.subtitle}
-              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Live WS Pill */}
+            {/* UniFi Spotlight Search */}
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="hidden items-center gap-2 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-xs text-ink-muted transition hover:border-line-strong hover:text-ink md:inline-flex cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>Search devices & views...</span>
+              <kbd className="rounded border border-line bg-surface px-1 py-0.2 font-mono text-[10px]">
+                ⌘K
+              </kbd>
+            </button>
+
+            {/* WAN Status Indicator */}
+            {overviewQuery.data && (
+              <div className="hidden items-center gap-1.5 rounded-full border border-line bg-canvas px-2.5 py-1 text-[11px] tabular-nums xl:inline-flex">
+                <span className={`h-1.5 w-1.5 rounded-full ${wanUp ? 'bg-ok' : 'bg-danger'}`} />
+                <span className="font-medium text-ink-secondary">{wanUp ? 'WAN Up' : 'WAN Down'}</span>
+                {typeof wanLatency === 'number' && wanLatency > 0 && (
+                  <span className="font-mono text-ink-muted">{wanLatency.toFixed(1)} ms</span>
+                )}
+              </div>
+            )}
+
+            {/* Live WebSocket Pill */}
             <div
-              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+              className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:inline-flex ${
                 wsConnected
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
-                  : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+                  ? 'border-emerald-500/25 bg-emerald-500/10 text-ok'
+                  : 'border-amber-500/25 bg-amber-500/10 text-warn'
               }`}
             >
-              <span className={`h-1.5 w-1.5 rounded-full ${wsConnected ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-              {wsConnected ? 'WS Live' : 'Offline'}
+              <Radio className="h-3 w-3" />
+              <span>{wsConnected ? 'Live' : 'Syncing'}</span>
             </div>
 
-            {/* Alerts Shortcut */}
-            <button
-              onClick={() => navigateTo('alerts')}
-              className="relative rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-              title="Alerts & Activity"
+            <Link
+              href="/alerts"
+              className="relative rounded-md p-1.5 text-ink-muted transition hover:bg-surface-hover hover:text-ink"
+              title="Activity & Alerts"
             >
               <Bell className="h-4 w-4" />
               {unackedCount > 0 && (
-                <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                <span className="absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-danger px-1 text-[9px] font-bold text-white">
                   {unackedCount > 9 ? '9+' : unackedCount}
                 </span>
               )}
-            </button>
+            </Link>
 
-            {/* Dark/Light Theme Toggle */}
             <button
-              onClick={() => setDarkMode((d) => !d)}
-              className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-              title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              className="rounded-md p-1.5 text-ink-muted transition hover:bg-surface-hover hover:text-ink cursor-pointer"
+              title={theme === 'dark' ? 'Switch to UniFi Light' : 'Switch to UniFi Dark'}
             >
-              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
         </header>
 
         <main className="flex-1 p-4 lg:p-6">
-          <div className="mx-auto max-w-7xl">
-            {activeNav === 'overview' && (
-              <OverviewView
-                refreshTick={refreshTick}
-                onNavigate={navigateTo}
-                onAlertsChanged={fetchUnackedCount}
-              />
-            )}
-            {activeNav === 'topology' && <TopologyView refreshTick={refreshTick} />}
-            {activeNav === 'clients' && (
-              <ClientsView refreshTick={refreshTick} onFlagsChanged={fetchReviewQueueCount} />
-            )}
-            {activeNav === 'dns' && <DNSView refreshTick={refreshTick} lastEvent={lastEvent} />}
-            {activeNav === 'networks' && <NetworksView refreshTick={refreshTick} />}
-            {activeNav === 'alerts' && (
-              <AlertsView refreshTick={refreshTick} onAlertsChanged={fetchUnackedCount} />
-            )}
-            {activeNav === 'proposals' && (
-              <ProposalsView refreshTick={refreshTick} onQueueChanged={fetchReviewQueueCount} />
-            )}
-            {activeNav === 'system' && <SystemView refreshTick={refreshTick} />}
+          <div className="mx-auto max-w-[1440px]">
+            <Suspense fallback={<ViewFallback />}>
+              <Switch>
+                <Route path="/" component={OverviewRoute.Component} />
+                <Route path="/topology" component={TopologyRoute.Component} />
+                <Route path="/clients" component={ClientsRoute.Component} />
+                <Route path="/clients/:id" component={ClientsRoute.Component} />
+                <Route path="/dns" component={DNSRoute.Component} />
+                <Route path="/dns/:tab" component={DNSRoute.Component} />
+                <Route path="/networks" component={NetworksRoute.Component} />
+                <Route path="/networks/:tab" component={NetworksRoute.Component} />
+                <Route path="/alerts" component={AlertsRoute.Component} />
+                <Route path="/alerts/:tab" component={AlertsRoute.Component} />
+                <Route path="/review" component={ProposalsRoute.Component} />
+                <Route path="/review/:tab" component={ProposalsRoute.Component} />
+                <Route path="/system" component={SystemRoute.Component} />
+                <Route path="/system/:tab" component={SystemRoute.Component} />
+                <Route>{() => <OverviewRoute.Component />}</Route>
+              </Switch>
+            </Suspense>
           </div>
         </main>
       </div>
+
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} items={commandItems} />
     </div>
   )
 }

@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import { useClipboard } from '@mantine/hooks'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
   BookOpen,
+  Check,
   CheckCircle2,
   Columns2,
   Copy,
   Database,
   Download,
   ExternalLink,
+  Eye,
   FileCode2,
   GitCompareArrows,
   History,
@@ -24,27 +27,34 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import React, { useMemo, useState } from 'react'
+import { useParams } from 'wouter'
 import {
-  APITokenRecord,
-  ConfigRevision,
-  HostHealthSnapshot,
-  RevisionDetailResponse,
-  RevisionDiffResponse,
-  StateDiff,
-  UpgradeStatus,
-  UserRecord,
-  ValidationErrorItem,
   api,
   formatBps,
   formatBytes,
   getErrorMessage,
   timeAgo,
+  type APITokenRecord,
+  type ConfigRevision,
+  type CreateTokenRequest,
+  type CreateUserRequest,
+  type InterfaceStats,
+  type StateDiff,
+  type UserRecord,
+  type ValidationErrorItem,
 } from '../api'
 import { ProgressBar } from '../components/Charts'
+import { DataTable, type UniFiColumnDef } from '../components/ui/DataTable'
+import { InspectorDrawer, Panel, SegmentedTabs, StatusPill } from '../components/ui/UniFiPrimitives'
+import { qk, queryClient } from '../state/queries'
+import { navigateTo } from '../state/router'
 
-interface SystemViewProps {
-  refreshTick: number
-}
+type SystemTab = 'yaml' | 'revisions' | 'access' | 'host'
+type DrawerMode = 'view' | 'diff'
+type DiffAgainst = 'prev' | 'current'
+type DiffViewMode = 'side-by-side' | 'unified'
+type PillTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger'
 
 interface DiffLine {
   type: 'same' | 'add' | 'remove'
@@ -150,14 +160,22 @@ function toSideBySide(lines: DiffLine[]): SideBySideRow[] {
   return rows
 }
 
-type SystemTab = 'yaml' | 'revisions' | 'auth' | 'host'
+function isScalarOrEmpty(v: unknown): boolean {
+  if (v === null || v === undefined || typeof v !== 'object') return true
+  if (Array.isArray(v)) return v.length === 0
+  return Object.keys(v as Record<string, unknown>).length === 0
+}
 
 function toYAML(val: unknown, indent = 0): string {
   const pad = '  '.repeat(indent)
   if (val === null || val === undefined) return 'null'
   if (typeof val === 'boolean' || typeof val === 'number') return String(val)
   if (typeof val === 'string') {
-    if (val === '' || /[:#\n\r\t{}[\],&*?|>!'"%@`]|^\s|\s$/.test(val) || /^(true|false|null|yes|no|\d+(\.\d+)?)$/i.test(val)) {
+    if (
+      val === '' ||
+      /[:#\n\r\t{}[\],&*?|>!'"%@`]|^\s|\s$/.test(val) ||
+      /^(true|false|null|yes|no|\d+(\.\d+)?)$/i.test(val)
+    ) {
       return JSON.stringify(val)
     }
     return val
@@ -170,10 +188,15 @@ function toYAML(val: unknown, indent = 0): string {
           const entries = Object.entries(item as Record<string, unknown>)
           if (entries.length === 0) return `${pad}- {}`
           const [firstK, firstV] = entries[0]
-          const firstLine = `${pad}- ${firstK}: ${isScalarOrEmpty(firstV) ? toYAML(firstV, indent + 2) : '\n' + toYAML(firstV, indent + 2)}`
+          const firstLine = `${pad}- ${firstK}: ${
+            isScalarOrEmpty(firstV) ? toYAML(firstV, indent + 2) : `\n${toYAML(firstV, indent + 2)}`
+          }`
           const rest = entries
             .slice(1)
-            .map(([k, v]) => `${pad}  ${k}: ${isScalarOrEmpty(v) ? toYAML(v, indent + 2) : '\n' + toYAML(v, indent + 2)}`)
+            .map(
+              ([k, v]) =>
+                `${pad}  ${k}: ${isScalarOrEmpty(v) ? toYAML(v, indent + 2) : `\n${toYAML(v, indent + 2)}`}`,
+            )
           return [firstLine, ...rest].join('\n')
         }
         return `${pad}- ${toYAML(item, indent + 1)}`
@@ -190,149 +213,162 @@ function toYAML(val: unknown, indent = 0): string {
     .join('\n')
 }
 
-function isScalarOrEmpty(v: unknown): boolean {
-  if (v === null || v === undefined || typeof v !== 'object') return true
-  if (Array.isArray(v)) return v.length === 0
-  return Object.keys(v as Record<string, unknown>).length === 0
+function tokenScopeTone(scope: string): PillTone {
+  switch (scope) {
+    case 'admin':
+      return 'danger'
+    case 'propose':
+      return 'warn'
+    case 'metrics':
+      return 'accent'
+    default:
+      return 'neutral'
+  }
 }
 
-export function SystemView({ refreshTick }: SystemViewProps) {
-  const [subTab, setSubTab] = useState<SystemTab>('yaml')
-  const [error, setError] = useState<string | null>(null)
+const EMPTY_REVISIONS: ConfigRevision[] = []
+const EMPTY_USERS: UserRecord[] = []
+const EMPTY_TOKENS: APITokenRecord[] = []
+const EMPTY_INTERFACES: InterfaceStats[] = []
+
+export function SystemView() {
+  const params = useParams<{ tab?: string }>()
+  const activeTab: SystemTab =
+    params.tab === 'revisions' || params.tab === 'access' || params.tab === 'host' ? params.tab : 'yaml'
+
+  const setTab = (next: SystemTab) => {
+    navigateTo(`/system/${next}`, { replace: true })
+  }
+
+  // Shared feedback
+  const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
-
-  // YAML tab state
-  const [yamlText, setYamlText] = useState('')
-  const [yamlSummary, setYamlSummary] = useState('')
-  const [yamlLoading, setYamlLoading] = useState(false)
-  const [planDiff, setPlanDiff] = useState<StateDiff | null>(null)
-  const [valErrors, setValErrors] = useState<ValidationErrorItem[]>([])
-
-  // Revisions tab state
-  const [revisions, setRevisions] = useState<ConfigRevision[]>([])
-  const [inspectRev, setInspectRev] = useState<RevisionDetailResponse | null>(null)
-  const [confirmRollbackId, setConfirmRollbackId] = useState<number | null>(null)
-  const [diffModalOpen, setDiffModalOpen] = useState(false)
-  const [diffRevId, setDiffRevId] = useState<number | null>(null)
-  const [diffAgainst, setDiffAgainst] = useState<'prev' | 'current'>('prev')
-  const [diffViewMode, setDiffViewMode] = useState<'side-by-side' | 'unified'>('side-by-side')
-  const [diffData, setDiffData] = useState<RevisionDiffResponse | null>(null)
-  const [diffLoading, setDiffLoading] = useState(false)
-  const [diffError, setDiffError] = useState<string | null>(null)
-
-  // Users & Tokens tab state
-  const [users, setUsers] = useState<UserRecord[]>([])
-  const [tokens, setTokens] = useState<APITokenRecord[]>([])
-  const [newUser, setNewUser] = useState({ username: '', password: '', role: 'readonly' })
-  const [newToken, setNewToken] = useState({ name: '', scope: 'readonly', expires_in_days: 90 })
-  const [createdRawToken, setCreatedRawToken] = useState<string | null>(null)
-
-  // Host, DB Maintenance & Upgrades tab state
-  const [host, setHost] = useState<HostHealthSnapshot | null>(null)
-  const [telemetryDbBytes, setTelemetryDbBytes] = useState<number | null>(null)
-  const [upgrade, setUpgrade] = useState<UpgradeStatus | null>(null)
-  const [upgradeBinaryPath, setUpgradeBinaryPath] = useState('')
-  const [upgrading, setUpgrading] = useState(false)
-  const [downloadingBackup, setDownloadingBackup] = useState(false)
-  const [compactingDb, setCompactingDb] = useState(false)
-  const [lastCompactInfo, setLastCompactInfo] = useState<{ reclaimed: number; after: number } | null>(null)
 
   const showToast = (msg: string) => {
     setToast(msg)
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000)
   }
 
-  const loadYAML = useCallback(async () => {
-    setYamlLoading(true)
-    try {
-      const txt = await api.state.getYAML()
-      setYamlText(txt)
-      setPlanDiff(null)
-      setValErrors([])
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to load declarative YAML'))
-    } finally {
-      setYamlLoading(false)
-    }
-  }, [])
+  // YAML editor state (null = clean, synced with server query)
+  const [yamlDraft, setYamlDraft] = useState<string | null>(null)
+  const [yamlSummary, setYamlSummary] = useState('')
+  const [planDiff, setPlanDiff] = useState<StateDiff | null>(null)
+  const [valErrors, setValErrors] = useState<ValidationErrorItem[]>([])
 
-  const loadRevisions = useCallback(async () => {
-    try {
-      const list = await api.revisions.list({ limit: 50 })
-      setRevisions(Array.isArray(list) ? list : [])
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to load revisions'))
-    }
-  }, [])
+  // Revisions inspector state
+  const [selectedRevId, setSelectedRevId] = useState<number | null>(null)
+  const [drawerMode, setDrawerMode] = useState<DrawerMode>('view')
+  const [diffAgainst, setDiffAgainst] = useState<DiffAgainst>('prev')
+  const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>('side-by-side')
+  const [confirmRollbackId, setConfirmRollbackId] = useState<number | null>(null)
 
-  const loadAuth = useCallback(async () => {
-    try {
-      const [u, t] = await Promise.all([api.auth.listUsers(), api.auth.listTokens()])
-      setUsers(Array.isArray(u) ? u : [])
-      setTokens(Array.isArray(t) ? t : [])
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to load users and API tokens'))
-    }
-  }, [])
+  // Users & Tokens form state
+  const [newUser, setNewUser] = useState({ username: '', password: '', role: 'readonly' })
+  const [newToken, setNewToken] = useState({ name: '', scope: 'readonly', expires_in_days: 90 })
+  const [createdRawToken, setCreatedRawToken] = useState<string | null>(null)
 
-  const loadHostAndUpgrade = useCallback(async () => {
-    try {
-      const [hRes, uRes, ovRes] = await Promise.allSettled([
-        api.monitor.host(),
-        api.system.upgradeStatus(),
-        api.monitor.overview(),
-      ])
-      if (hRes.status === 'fulfilled') {
-        setHost(hRes.value && 'cpu_pct' in hRes.value ? hRes.value : null)
-      }
-      if (uRes.status === 'fulfilled') setUpgrade(uRes.value || null)
-      if (ovRes.status === 'fulfilled' && ovRes.value && 'db_size_bytes' in ovRes.value) {
-        setTelemetryDbBytes(ovRes.value.db_size_bytes)
-      } else {
-        setTelemetryDbBytes(null)
-      }
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to load host/upgrade info'))
-    }
-  }, [])
+  // Host & Maintenance state
+  const [upgradeBinaryPath, setUpgradeBinaryPath] = useState('')
+  const [lastCompactInfo, setLastCompactInfo] = useState<{ reclaimed: number; after: number } | null>(null)
 
-  useEffect(() => {
-    if (subTab === 'yaml' && !yamlText) loadYAML()
-    if (subTab === 'revisions') loadRevisions()
-    if (subTab === 'auth') loadAuth()
-    if (subTab === 'host') loadHostAndUpgrade()
-  }, [subTab, yamlText, loadYAML, loadRevisions, loadAuth, loadHostAndUpgrade, refreshTick])
+  const tokenClipboard = useClipboard({ timeout: 2000 })
+  const snapshotClipboard = useClipboard({ timeout: 2000 })
 
-  // YAML Plan / Apply helpers preserving 422 validation errors
-  const handlePlan = async () => {
-    setYamlLoading(true)
-    setError(null)
-    setPlanDiff(null)
-    setValErrors([])
-    try {
-      const outcome = await api.state.planYAML(yamlText)
+  // Queries
+  const yamlQ = useQuery({
+    queryKey: qk.stateYAML,
+    queryFn: () => api.state.getYAML(),
+    enabled: activeTab === 'yaml',
+  })
+
+  const yamlValue = yamlDraft ?? yamlQ.data ?? ''
+
+  const revisionsQ = useQuery({
+    queryKey: qk.revisions(50),
+    queryFn: () => api.revisions.list({ limit: 50 }),
+  })
+
+  const revDetailQ = useQuery({
+    queryKey: ['revisions', selectedRevId, 'detail'],
+    queryFn: () => api.revisions.get(selectedRevId as number),
+    enabled: selectedRevId !== null && drawerMode === 'view',
+  })
+
+  const revDiffQ = useQuery({
+    queryKey: ['revisions', selectedRevId, 'diff', diffAgainst],
+    queryFn: () =>
+      api.revisions.diff(selectedRevId as number, diffAgainst === 'prev' ? { against: 'prev' } : undefined),
+    enabled: selectedRevId !== null && drawerMode === 'diff',
+  })
+
+  const usersQ = useQuery({
+    queryKey: qk.users,
+    queryFn: () => api.auth.listUsers(),
+    enabled: activeTab === 'access',
+  })
+
+  const tokensQ = useQuery({
+    queryKey: qk.tokens,
+    queryFn: () => api.auth.listTokens(),
+    enabled: activeTab === 'access',
+  })
+
+  const hostQ = useQuery({
+    queryKey: qk.host,
+    queryFn: () => api.monitor.host(),
+    enabled: activeTab === 'host',
+    refetchInterval: 10_000,
+  })
+
+  const upgradeQ = useQuery({
+    queryKey: qk.upgrade,
+    queryFn: () => api.system.upgradeStatus(),
+    enabled: activeTab === 'host',
+    refetchInterval: 10_000,
+  })
+
+  const overviewQ = useQuery({
+    queryKey: qk.overview,
+    queryFn: () => api.monitor.overview(),
+    enabled: activeTab === 'host',
+  })
+
+  const revisions = revisionsQ.data ?? EMPTY_REVISIONS
+  const latestRevisionId = revisions.length > 0 ? revisions[0].id : null
+  const users = usersQ.data ?? EMPTY_USERS
+  const tokens = tokensQ.data ?? EMPTY_TOKENS
+  const host = hostQ.data ?? null
+  const hostInterfaces = host?.interfaces ?? EMPTY_INTERFACES
+  const upgrade = upgradeQ.data ?? null
+  const telemetryDbBytes = lastCompactInfo?.after ?? overviewQ.data?.db_size_bytes ?? null
+
+  // Mutations
+  const planYAMLMutation = useMutation({
+    mutationFn: (text: string) => api.state.planYAML(text),
+    onSuccess: (outcome) => {
+      setErrorBanner(null)
       if (!outcome.valid) {
+        setPlanDiff(null)
         setValErrors(outcome.errors)
         return
       }
+      setValErrors([])
       setPlanDiff(outcome.diff)
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Plan failed'))
-    } finally {
-      setYamlLoading(false)
-    }
-  }
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Plan failed'))
+    },
+  })
 
-  const handleApplyYAML = async () => {
-    setYamlLoading(true)
-    setError(null)
-    setValErrors([])
-    try {
-      const outcome = await api.state.applyYAML(yamlText, yamlSummary.trim() || undefined)
+  const applyYAMLMutation = useMutation({
+    mutationFn: ({ text, summary }: { text: string; summary?: string }) => api.state.applyYAML(text, summary),
+    onSuccess: async (outcome) => {
+      setErrorBanner(null)
       if (!outcome.ok) {
         setValErrors(outcome.errors)
         return
       }
+      setValErrors([])
       const body = outcome.result
       setPlanDiff(body.diff || null)
       setYamlSummary('')
@@ -341,66 +377,99 @@ export function SystemView({ refreshTick }: SystemViewProps) {
           ? `Applied revision #${body.revision_id} (${body.diff?.summary || 'updated'})`
           : 'State already up to date (no changes)',
       )
-      await loadRevisions()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Apply failed'))
-    } finally {
-      setYamlLoading(false)
-    }
-  }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: qk.stateYAML }),
+        queryClient.invalidateQueries({ queryKey: ['revisions'] }),
+        queryClient.invalidateQueries({ queryKey: qk.devices }),
+        queryClient.invalidateQueries({ queryKey: qk.networks }),
+        queryClient.invalidateQueries({ queryKey: qk.groups }),
+        queryClient.invalidateQueries({ queryKey: ['dns'] }),
+        queryClient.invalidateQueries({ queryKey: ['topology'] }),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ])
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Apply failed'))
+    },
+  })
 
-  const downloadYAML = () => {
-    const blob = new Blob([yamlText], { type: 'application/yaml;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `shepherd-state-${new Date().toISOString().slice(0, 10)}.yaml`
-    a.click()
-    URL.revokeObjectURL(url)
-  }
+  const rollbackMutation = useMutation({
+    mutationFn: (id: number) => api.revisions.rollback(id),
+    onSuccess: async (res, id) => {
+      setErrorBanner(null)
+      setConfirmRollbackId(null)
+      setYamlDraft(null)
+      showToast(`Rolled back to revision #${id} (${res.diff?.summary || 'restored'})`)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['revisions'] }),
+        queryClient.invalidateQueries({ queryKey: qk.stateYAML }),
+        queryClient.invalidateQueries({ queryKey: qk.devices }),
+        queryClient.invalidateQueries({ queryKey: qk.networks }),
+        queryClient.invalidateQueries({ queryKey: qk.groups }),
+        queryClient.invalidateQueries({ queryKey: ['dns'] }),
+        queryClient.invalidateQueries({ queryKey: ['topology'] }),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ])
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Rollback failed'))
+    },
+  })
 
-  const handleInspectRevision = async (id: number) => {
-    try {
-      const data = await api.revisions.get(id)
-      setInspectRev(data)
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to inspect revision'))
-    }
-  }
+  const createUserMutation = useMutation({
+    mutationFn: (body: CreateUserRequest) => api.auth.createUser(body),
+    onSuccess: async () => {
+      setErrorBanner(null)
+      setNewUser({ username: '', password: '', role: 'readonly' })
+      showToast('User created')
+      await queryClient.invalidateQueries({ queryKey: qk.users })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to create user'))
+    },
+  })
 
-  const fetchRevisionDiff = async (id: number, against: 'prev' | 'current') => {
-    setDiffLoading(true)
-    setDiffError(null)
-    try {
-      const data = await api.revisions.diff(id, against === 'prev' ? { against: 'prev' } : undefined)
-      setDiffData(data || null)
-    } catch (e: unknown) {
-      setDiffData(null)
-      setDiffError(getErrorMessage(e, 'Failed to load revision diff'))
-    } finally {
-      setDiffLoading(false)
-    }
-  }
+  const deleteUserMutation = useMutation({
+    mutationFn: (id: string) => api.auth.deleteUser(id),
+    onSuccess: async () => {
+      setErrorBanner(null)
+      showToast('User deleted')
+      await queryClient.invalidateQueries({ queryKey: qk.users })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to delete user'))
+    },
+  })
 
-  const handleOpenDiff = (id: number) => {
-    setDiffRevId(id)
-    setDiffAgainst('prev')
-    setDiffModalOpen(true)
-    fetchRevisionDiff(id, 'prev')
-  }
+  const createTokenMutation = useMutation({
+    mutationFn: (body: CreateTokenRequest) => api.auth.createToken(body),
+    onSuccess: async (res) => {
+      setErrorBanner(null)
+      setCreatedRawToken(res.token)
+      setNewToken({ name: '', scope: 'readonly', expires_in_days: 90 })
+      await queryClient.invalidateQueries({ queryKey: qk.tokens })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to create API token'))
+    },
+  })
 
-  const handleSwitchDiffAgainst = (nextAgainst: 'prev' | 'current') => {
-    setDiffAgainst(nextAgainst)
-    if (diffRevId !== null) {
-      fetchRevisionDiff(diffRevId, nextAgainst)
-    }
-  }
+  const deleteTokenMutation = useMutation({
+    mutationFn: (id: string) => api.auth.deleteToken(id),
+    onSuccess: async () => {
+      setErrorBanner(null)
+      showToast('API token revoked')
+      await queryClient.invalidateQueries({ queryKey: qk.tokens })
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to revoke token'))
+    },
+  })
 
-  const handleDownloadBackup = async () => {
-    setDownloadingBackup(true)
-    setError(null)
-    try {
-      const { blob, filename } = await api.system.downloadBackup()
+  const backupMutation = useMutation({
+    mutationFn: () => api.system.downloadBackup(),
+    onSuccess: ({ blob, filename }) => {
+      setErrorBanner(null)
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
@@ -410,199 +479,533 @@ export function SystemView({ refreshTick }: SystemViewProps) {
       a.remove()
       URL.revokeObjectURL(url)
       showToast(`Downloaded config backup (${filename}, ${formatBytes(blob.size)})`)
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to download config backup'))
-    } finally {
-      setDownloadingBackup(false)
-    }
-  }
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to download config backup'))
+    },
+  })
 
-  const handleCompactDB = async () => {
-    setCompactingDb(true)
-    setError(null)
-    try {
-      const res = await api.system.compact()
+  const compactMutation = useMutation({
+    mutationFn: () => api.system.compact(),
+    onSuccess: async (res) => {
+      setErrorBanner(null)
       setLastCompactInfo({ reclaimed: res.reclaimed_bytes, after: res.after_bytes })
-      setTelemetryDbBytes(res.after_bytes)
       showToast(
         res.reclaimed_bytes > 0
           ? `Compacted telemetry DB — reclaimed ${formatBytes(res.reclaimed_bytes)}`
           : 'Telemetry DB compacted (already optimal, 0 B reclaimed)',
       )
-      await loadHostAndUpgrade()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to compact telemetry DB'))
-    } finally {
-      setCompactingDb(false)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: qk.overview }),
+        queryClient.invalidateQueries({ queryKey: qk.host }),
+      ])
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Failed to compact telemetry DB'))
+    },
+  })
+
+  const upgradeMutation = useMutation({
+    mutationFn: (binaryPath?: string) =>
+      api.system.triggerUpgrade(binaryPath ? { binary_path: binaryPath } : undefined),
+    onSuccess: async () => {
+      setErrorBanner(null)
+      showToast('Zero-downtime upgrade initiated')
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: qk.upgrade }),
+        queryClient.invalidateQueries({ queryKey: qk.host }),
+      ])
+    },
+    onError: (err: unknown) => {
+      setErrorBanner(getErrorMessage(err, 'Upgrade trigger failed'))
+    },
+  })
+
+  // Handlers
+  const handleReloadYAML = async () => {
+    setPlanDiff(null)
+    setValErrors([])
+    setYamlDraft(null)
+    await yamlQ.refetch()
+  }
+
+  const handleDownloadYAML = () => {
+    const blob = new Blob([yamlValue], { type: 'application/yaml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `shepherd-state-${new Date().toISOString().slice(0, 10)}.yaml`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const openRevisionDrawer = (id: number, mode: DrawerMode) => {
+    setSelectedRevId(id)
+    setDrawerMode(mode)
+    setConfirmRollbackId(null)
+    if (mode === 'diff') {
+      setDiffAgainst('prev')
     }
   }
 
-  const handleRollback = async (id: number) => {
-    try {
-      const res = await api.revisions.rollback(id)
-      setConfirmRollbackId(null)
-      showToast(`Rolled back to revision #${id} (${res.diff?.summary || 'restored'})`)
-      await loadRevisions()
-      await loadYAML()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Rollback failed'))
-    }
-  }
-
-  const createUser = async (e: React.FormEvent) => {
+  const handleCreateUser = (e: React.FormEvent) => {
     e.preventDefault()
     if (!newUser.username.trim() || !newUser.password) return
-    try {
-      await api.auth.createUser(newUser)
-      setNewUser({ username: '', password: '', role: 'readonly' })
-      showToast('User created')
-      await loadAuth()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to create user'))
-    }
+    createUserMutation.mutate({
+      username: newUser.username.trim(),
+      password: newUser.password,
+      role: newUser.role,
+    })
   }
 
-  const deleteUser = async (id: string) => {
-    try {
-      await api.auth.deleteUser(id)
-      await loadAuth()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to delete user'))
-    }
-  }
-
-  const createToken = async (e: React.FormEvent) => {
+  const handleCreateToken = (e: React.FormEvent) => {
     e.preventDefault()
     if (!newToken.name.trim()) return
-    try {
-      const res = await api.auth.createToken({
-        name: newToken.name.trim(),
-        scope: newToken.scope,
-        expires_in_days: Number(newToken.expires_in_days) || 0,
-      })
-      setCreatedRawToken(res.token)
-      setNewToken({ name: '', scope: 'readonly', expires_in_days: 90 })
-      await loadAuth()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to create API token'))
-    }
+    createTokenMutation.mutate({
+      name: newToken.name.trim(),
+      scope: newToken.scope,
+      expires_in_days: Number(newToken.expires_in_days) || 0,
+    })
   }
 
-  const deleteToken = async (id: string) => {
-    try {
-      await api.auth.deleteToken(id)
-      await loadAuth()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Failed to revoke token'))
-    }
-  }
+  // Columns: Config Revisions
+  const revisionColumns = useMemo<UniFiColumnDef<ConfigRevision>[]>(
+    () => [
+      {
+        accessorKey: 'id',
+        header: 'Rev',
+        cell: ({ row }) => {
+          const r = row.original
+          const isCurrent = r.id === latestRevisionId
+          return (
+            <div className="flex items-center gap-1.5 whitespace-nowrap">
+              <span className="font-mono font-semibold text-accent tabular-nums">#{r.id}</span>
+              {isCurrent && <StatusPill tone="ok">Current</StatusPill>}
+            </div>
+          )
+        },
+      },
+      {
+        accessorKey: 'actor',
+        header: 'Actor',
+        cell: ({ row }) => <span className="font-medium text-ink">{row.original.actor}</span>,
+      },
+      {
+        accessorKey: 'summary',
+        header: 'Summary',
+        cell: ({ row }) => <span className="text-ink">{row.original.summary || '—'}</span>,
+      },
+      {
+        accessorKey: 'diff_summary',
+        header: 'Diff Summary',
+        cell: ({ row }) => (
+          <span className="font-mono text-[11px] text-ink-secondary">{row.original.diff_summary || '—'}</span>
+        ),
+      },
+      {
+        accessorKey: 'created_at',
+        header: 'Created',
+        cell: ({ row }) => (
+          <span
+            className="whitespace-nowrap text-xs text-ink-muted tabular-nums"
+            title={new Date(row.original.created_at).toLocaleString()}
+          >
+            {timeAgo(row.original.created_at)}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: '',
+        enableSorting: false,
+        enableGlobalFilter: false,
+        cell: ({ row }) => {
+          const r = row.original
+          const isCurrent = r.id === latestRevisionId
+          const confirming = confirmRollbackId === r.id
+          return (
+            <div
+              className="flex items-center justify-end gap-1.5 whitespace-nowrap"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => openRevisionDrawer(r.id, 'view')}
+                className="btn-secondary px-2 py-1 text-[11px]"
+              >
+                <Eye className="h-3 w-3" />
+                View
+              </button>
+              <button
+                type="button"
+                onClick={() => openRevisionDrawer(r.id, 'diff')}
+                className="btn-secondary px-2 py-1 text-[11px]"
+              >
+                <GitCompareArrows className="h-3 w-3 text-accent" />
+                Diff
+              </button>
+              {!isCurrent &&
+                (confirming ? (
+                  <button
+                    type="button"
+                    disabled={rollbackMutation.isPending}
+                    onClick={() => rollbackMutation.mutate(r.id)}
+                    className="btn-danger px-2 py-1 text-[11px]"
+                  >
+                    Confirm Rollback
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRollbackId(r.id)}
+                    className="btn-secondary px-2 py-1 text-[11px] text-warn"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Rollback
+                  </button>
+                ))}
+            </div>
+          )
+        },
+      },
+    ],
+    [latestRevisionId, confirmRollbackId, rollbackMutation],
+  )
 
-  const triggerUpgrade = async () => {
-    setUpgrading(true)
-    setError(null)
-    try {
-      await api.system.triggerUpgrade({ binary_path: upgradeBinaryPath.trim() || undefined })
-      showToast('Zero-downtime upgrade initiated')
-      await loadHostAndUpgrade()
-    } catch (e: unknown) {
-      setError(getErrorMessage(e, 'Upgrade trigger failed'))
-    } finally {
-      setUpgrading(false)
-    }
-  }
+  // Columns: Local Users
+  const userColumns = useMemo<UniFiColumnDef<UserRecord>[]>(
+    () => [
+      {
+        accessorKey: 'username',
+        header: 'Username',
+        cell: ({ row }) => <span className="font-semibold text-ink">{row.original.username}</span>,
+      },
+      {
+        accessorKey: 'role',
+        header: 'Role',
+        cell: ({ row }) => (
+          <StatusPill tone={row.original.role === 'admin' ? 'accent' : 'neutral'}>
+            {row.original.role}
+          </StatusPill>
+        ),
+      },
+      {
+        accessorKey: 'created_at',
+        header: 'Created',
+        cell: ({ row }) => (
+          <span
+            className="text-xs text-ink-muted tabular-nums"
+            title={new Date(row.original.created_at).toLocaleString()}
+          >
+            {timeAgo(row.original.created_at)}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: '',
+        enableSorting: false,
+        enableGlobalFilter: false,
+        cell: ({ row }) => (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={deleteUserMutation.isPending}
+              onClick={() => deleteUserMutation.mutate(row.original.id)}
+              title="Delete user"
+              className="btn-secondary px-2 py-1 text-danger hover:border-danger/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ),
+      },
+    ],
+    [deleteUserMutation],
+  )
 
+  // Columns: API Tokens
+  const tokenColumns = useMemo<UniFiColumnDef<APITokenRecord>[]>(
+    () => [
+      {
+        accessorKey: 'name',
+        header: 'Name',
+        cell: ({ row }) => <span className="font-semibold text-ink">{row.original.name}</span>,
+      },
+      {
+        accessorKey: 'prefix',
+        header: 'Prefix',
+        cell: ({ row }) => (
+          <code className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
+            {row.original.prefix}...
+          </code>
+        ),
+      },
+      {
+        accessorKey: 'scope',
+        header: 'Scope',
+        cell: ({ row }) => (
+          <StatusPill tone={tokenScopeTone(row.original.scope)}>{row.original.scope}</StatusPill>
+        ),
+      },
+      {
+        accessorKey: 'created_by',
+        header: 'Created By',
+        cell: ({ row }) => <span className="text-xs text-ink-secondary">{row.original.created_by}</span>,
+      },
+      {
+        id: 'last_used_at',
+        accessorFn: (row) => row.last_used_at ?? '',
+        header: 'Last Used',
+        cell: ({ row }) => (
+          <span className="text-xs text-ink-muted tabular-nums">
+            {row.original.last_used_at ? timeAgo(row.original.last_used_at) : 'never'}
+          </span>
+        ),
+      },
+      {
+        id: 'expires_at',
+        accessorFn: (row) => row.expires_at ?? '',
+        header: 'Expires',
+        cell: ({ row }) => (
+          <span className="text-xs text-ink-muted tabular-nums">
+            {row.original.expires_at ? new Date(row.original.expires_at).toLocaleDateString() : 'Never'}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: '',
+        enableSorting: false,
+        enableGlobalFilter: false,
+        cell: ({ row }) => (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={deleteTokenMutation.isPending}
+              onClick={() => deleteTokenMutation.mutate(row.original.id)}
+              title="Revoke token"
+              className="btn-secondary px-2 py-1 text-[11px] text-danger hover:border-danger/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Revoke
+            </button>
+          </div>
+        ),
+      },
+    ],
+    [deleteTokenMutation],
+  )
+
+  // Columns: Host NICs
+  const nicColumns = useMemo<UniFiColumnDef<InterfaceStats>[]>(
+    () => [
+      {
+        accessorKey: 'name',
+        header: 'Interface',
+        cell: ({ row }) => <span className="font-mono font-semibold text-ink">{row.original.name}</span>,
+      },
+      {
+        accessorKey: 'oper_state',
+        header: 'State',
+        cell: ({ row }) => {
+          const isUp = row.original.oper_state.toLowerCase() === 'up'
+          return (
+            <StatusPill tone={isUp ? 'ok' : 'neutral'} dot>
+              {row.original.oper_state || 'unknown'}
+            </StatusPill>
+          )
+        },
+      },
+      {
+        accessorKey: 'speed_mbps',
+        header: 'Link Speed',
+        cell: ({ row }) => (
+          <span className="font-mono text-xs text-ink-secondary tabular-nums">
+            {row.original.speed_mbps > 0 ? `${row.original.speed_mbps} Mbps` : '—'}
+          </span>
+        ),
+      },
+      {
+        id: 'packets',
+        accessorFn: (row) => row.rx_packets + row.tx_packets,
+        header: 'Packets (Rx / Tx)',
+        cell: ({ row }) => (
+          <span className="font-mono text-xs text-ink-muted tabular-nums">
+            {row.original.rx_packets.toLocaleString()} / {row.original.tx_packets.toLocaleString()}
+          </span>
+        ),
+      },
+      {
+        id: 'rate',
+        accessorFn: (row) => row.rx_bps + row.tx_bps,
+        header: 'Rate (Rx / Tx)',
+        cell: ({ row }) => (
+          <span className="font-mono text-xs tabular-nums">
+            <span className="text-ok">↓ {formatBps(row.original.rx_bps)}</span>
+            <span className="mx-1.5 text-ink-muted">/</span>
+            <span className="text-accent">↑ {formatBps(row.original.tx_bps)}</span>
+          </span>
+        ),
+      },
+      {
+        id: 'bytes',
+        accessorFn: (row) => row.rx_bytes + row.tx_bytes,
+        header: 'Total Bytes (Rx / Tx)',
+        cell: ({ row }) => (
+          <span className="font-mono text-xs text-ink-secondary tabular-nums">
+            {formatBytes(row.original.rx_bytes)} / {formatBytes(row.original.tx_bytes)}
+          </span>
+        ),
+      },
+    ],
+    [],
+  )
+
+  const selectedRevMeta = useMemo(
+    () => (selectedRevId !== null ? (revisions.find((r) => r.id === selectedRevId) ?? null) : null),
+    [selectedRevId, revisions],
+  )
+
+  const computedDiff = useMemo(() => {
+    if (!revDiffQ.data) return null
+    const lines = computeLineDiff(revDiffQ.data.from_yaml, revDiffQ.data.to_yaml)
+    return {
+      lines,
+      sideRows: toSideBySide(lines),
+    }
+  }, [revDiffQ.data])
+
+  const snapshotYAML = useMemo(
+    () => (revDetailQ.data ? toYAML(revDetailQ.data.state) : ''),
+    [revDetailQ.data],
+  )
+
+  const yamlBusy = yamlQ.isFetching || planYAMLMutation.isPending || applyYAMLMutation.isPending
   const cpuPct = host?.cpu_pct ?? 0
   const memPct = host?.mem_pct ?? 0
   const diskPct = host?.disk_pct ?? 0
 
+  const tabQueryError =
+    (activeTab === 'yaml' && yamlQ.error) ||
+    (activeTab === 'revisions' && revisionsQ.error) ||
+    (activeTab === 'access' && (usersQ.error || tokensQ.error)) ||
+    (activeTab === 'host' && (hostQ.error || upgradeQ.error)) ||
+    null
+
+  const displayError =
+    errorBanner || (tabQueryError ? getErrorMessage(tabQueryError, 'Failed to load system data') : null)
+
   return (
-    <div className="space-y-4">
-      {error && (
-        <div className="flex items-center justify-between rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
-          <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-xs underline">
-            Dismiss
-          </button>
-        </div>
-      )}
-      {toast && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-400">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          {toast}
-        </div>
-      )}
-
-      {/* Sub-tabs */}
-      <div className="card p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
-          {(
-            [
-              ['yaml', 'Declarative YAML', FileCode2],
-              ['revisions', 'Revisions & Rollback', History],
-              ['auth', 'Users & API Tokens', Users],
-              ['host', 'Host & Upgrades', Server],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              onClick={() => setSubTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                subTab === id
-                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                  : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
+    <div className="space-y-5">
+      {/* Feedback Banners */}
+      {displayError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger/10 px-4 py-2.5 text-xs text-danger">
+          <span>{displayError}</span>
+          {errorBanner && (
+            <button type="button" onClick={() => setErrorBanner(null)} className="underline cursor-pointer">
+              Dismiss
             </button>
-          ))}
+          )}
         </div>
+      )}
 
-        <a
-          href="/docs"
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:border-blue-500/40 hover:text-blue-500 dark:border-slate-800 dark:text-slate-400 dark:hover:border-blue-500/40 dark:hover:text-blue-400"
-          title="Open interactive OpenAPI 3.1 API documentation"
-        >
-          <BookOpen className="h-3.5 w-3.5" />
-          API Docs
-          <ExternalLink className="h-3 w-3 opacity-70" />
-        </a>
-      </div>
+      {toast && (
+        <div className="flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-4 py-2.5 text-xs font-medium text-ok">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{toast}</span>
+        </div>
+      )}
+
+      {/* Segmented Tabs with unobtrusive API Docs link in rightSlot */}
+      <SegmentedTabs<SystemTab>
+        value={activeTab}
+        onChange={setTab}
+        tabs={[
+          {
+            id: 'yaml',
+            label: 'Declarative YAML',
+            icon: <FileCode2 className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'revisions',
+            label: 'Revisions',
+            count: revisions.length,
+            icon: <History className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'access',
+            label: 'Users & Tokens',
+            icon: <Users className="h-3.5 w-3.5" />,
+          },
+          {
+            id: 'host',
+            label: 'Host & Maintenance',
+            icon: <Server className="h-3.5 w-3.5" />,
+          },
+        ]}
+        rightSlot={
+          <a
+            href="/docs"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition hover:border-line-strong hover:text-accent"
+            title="Open interactive OpenAPI 3.1 API documentation"
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            <span>API Docs</span>
+            <ExternalLink className="h-3 w-3 opacity-65" />
+          </a>
+        }
+      />
 
       {/* TAB 1: Declarative YAML */}
-      {subTab === 'yaml' && (
-        <div className="space-y-4">
-          <div className="card p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Declarative Desired State (YAML)
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Edit the complete control-plane state, preview diffs with Plan, and apply atomically
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button onClick={loadYAML} disabled={yamlLoading} className="btn-secondary text-xs">
-                  <RefreshCw className={`h-3.5 w-3.5 ${yamlLoading ? 'animate-spin' : ''}`} />
-                  Reload
-                </button>
-                <button onClick={downloadYAML} className="btn-secondary text-xs">
-                  <Download className="h-3.5 w-3.5" />
-                  Download YAML
-                </button>
-                <button onClick={handlePlan} disabled={yamlLoading} className="btn-secondary text-xs">
-                  Plan / Diff
-                </button>
-                <button onClick={() => handleApplyYAML()} disabled={yamlLoading} className="btn-primary text-xs">
-                  <Upload className="h-3.5 w-3.5" />
-                  Apply State
-                </button>
-              </div>
+      {activeTab === 'yaml' && (
+        <Panel
+          title="Declarative Desired State (YAML)"
+          subtitle="Edit the full control-plane configuration, preview structured diffs with Plan, and apply atomically"
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleReloadYAML}
+                disabled={yamlBusy}
+                className="btn-secondary text-xs"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${yamlQ.isFetching ? 'animate-spin' : ''}`} />
+                Reload
+              </button>
+              <button type="button" onClick={handleDownloadYAML} className="btn-secondary text-xs">
+                <Download className="h-3.5 w-3.5" />
+                Download YAML
+              </button>
+              <button
+                type="button"
+                onClick={() => planYAMLMutation.mutate(yamlValue)}
+                disabled={yamlBusy}
+                className="btn-secondary text-xs"
+              >
+                <GitCompareArrows className="h-3.5 w-3.5" />
+                {planYAMLMutation.isPending ? 'Planning...' : 'Plan / Diff'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  applyYAMLMutation.mutate({
+                    text: yamlValue,
+                    summary: yamlSummary.trim() || undefined,
+                  })
+                }
+                disabled={yamlBusy}
+                className="btn-primary text-xs"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {applyYAMLMutation.isPending ? 'Applying...' : 'Apply State'}
+              </button>
             </div>
-
+          }
+        >
+          <div className="space-y-3">
             <input
               value={yamlSummary}
               onChange={(e) => setYamlSummary(e.target.value)}
@@ -612,15 +1015,15 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
             {/* Validation Errors */}
             {valErrors.length > 0 && (
-              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs text-rose-300 space-y-1.5">
-                <div className="flex items-center gap-1.5 font-semibold text-rose-400">
-                  <AlertTriangle className="h-4 w-4" />
+              <div className="space-y-1.5 rounded-lg border border-danger/35 bg-danger/10 p-3.5 text-xs text-danger">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
                   Validation Failed ({valErrors.length} error{valErrors.length === 1 ? '' : 's'})
                 </div>
-                <ul className="list-disc pl-5 space-y-0.5 font-mono">
-                  {valErrors.map((ve, i) => (
-                    <li key={i}>
-                      <strong>{ve.path}</strong>: {ve.message}
+                <ul className="list-disc space-y-0.5 pl-5 font-mono text-[11px]">
+                  {valErrors.map((ve, idx) => (
+                    <li key={idx}>
+                      <strong>{ve.path || 'root'}</strong>: {ve.message}
                     </li>
                   ))}
                 </ul>
@@ -629,33 +1032,31 @@ export function SystemView({ refreshTick }: SystemViewProps) {
 
             {/* Structured Plan Diff */}
             {planDiff && (
-              <div className="rounded-xl border border-blue-500/30 bg-blue-500/5 p-3.5 text-xs space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+              <div className="space-y-2 rounded-lg border border-accent/25 bg-accent-soft p-3.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-ink">
                     Plan Result: {planDiff.changed ? planDiff.summary : 'No changes detected'}
                   </span>
-                  <button onClick={() => setPlanDiff(null)} className="text-slate-400 hover:text-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setPlanDiff(null)}
+                    className="rounded p-0.5 text-ink-muted transition hover:bg-surface hover:text-ink cursor-pointer"
+                  >
                     <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
                 {(planDiff.changes || []).length > 0 && (
-                  <div className="space-y-1 font-mono">
+                  <div className="space-y-1 font-mono text-[11px]">
                     {planDiff.changes.map((c, idx) => (
-                      <div key={idx} className="flex items-center gap-2">
-                        <span
-                          className={`inline-flex w-14 justify-center rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                            c.action === 'add'
-                              ? 'bg-emerald-500/20 text-emerald-400'
-                              : c.action === 'remove'
-                                ? 'bg-rose-500/20 text-rose-400'
-                                : 'bg-amber-500/20 text-amber-400'
-                          }`}
+                      <div key={idx} className="flex flex-wrap items-center gap-2">
+                        <StatusPill
+                          tone={c.action === 'add' ? 'ok' : c.action === 'remove' ? 'danger' : 'warn'}
                         >
                           {c.action}
-                        </span>
-                        <span className="text-slate-400">{c.kind}</span>
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">{c.id}</span>
-                        {c.detail && <span className="text-slate-500">— {c.detail}</span>}
+                        </StatusPill>
+                        <span className="text-ink-muted">{c.kind}</span>
+                        <span className="font-semibold text-ink">{c.id}</span>
+                        {c.detail && <span className="text-ink-secondary">— {c.detail}</span>}
                       </div>
                     ))}
                   </div>
@@ -664,806 +1065,756 @@ export function SystemView({ refreshTick }: SystemViewProps) {
             )}
 
             <textarea
-              rows={22}
-              value={yamlText}
-              onChange={(e) => setYamlText(e.target.value)}
+              rows={24}
+              value={yamlValue}
+              onChange={(e) => setYamlDraft(e.target.value)}
               spellCheck={false}
+              placeholder={yamlQ.isLoading ? 'Loading declarative YAML...' : ''}
               className="input-field font-mono text-xs leading-relaxed"
             />
           </div>
-        </div>
+        </Panel>
       )}
 
-      {/* TAB 2: Revisions & Rollback */}
-      {subTab === 'revisions' && (
-        <div className="card overflow-hidden">
-          <div className="flex items-center justify-between border-b border-slate-200 p-4 dark:border-slate-800">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Configuration Revisions</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Every mutation creates an immutable snapshot with instant rollback
-              </p>
-            </div>
-            <button onClick={loadRevisions} className="btn-secondary text-xs">
-              <RefreshCw className="h-3.5 w-3.5" />
+      {/* TAB 2: Revisions */}
+      {activeTab === 'revisions' && (
+        <Panel
+          title="Configuration Revisions"
+          subtitle="Every mutation stores an immutable snapshot with structured diffs and 1-click rollback"
+          action={
+            <button
+              type="button"
+              onClick={() => void revisionsQ.refetch()}
+              disabled={revisionsQ.isFetching}
+              className="btn-secondary text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${revisionsQ.isFetching ? 'animate-spin' : ''}`} />
               Refresh
             </button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-                <tr>
-                  <th className="px-4 py-2.5">Rev</th>
-                  <th className="px-4 py-2.5">Timestamp</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">Summary</th>
-                  <th className="px-4 py-2.5">Diff</th>
-                  <th className="px-4 py-2.5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
-                {revisions.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                      No configuration revisions yet.
-                    </td>
-                  </tr>
-                ) : (
-                  revisions.map((r, idx) => (
-                    <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-4 py-2.5 font-mono font-bold text-blue-400">
-                        #{r.id}
-                        {idx === 0 && (
-                          <span className="ml-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-500">
-                            Current
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap text-slate-500 dark:text-slate-400">
-                        {new Date(r.created_at).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100">{r.actor}</td>
-                      <td className="px-4 py-2.5 text-slate-700 dark:text-slate-200">{r.summary || '—'}</td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {r.diff_summary || '—'}
-                      </td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button onClick={() => handleOpenDiff(r.id)} className="btn-secondary px-2 py-1 text-xs">
-                            <GitCompareArrows className="h-3 w-3 text-blue-400" /> Diff
-                          </button>
-                          <button onClick={() => handleInspectRevision(r.id)} className="btn-secondary px-2 py-1 text-xs">
-                            Inspect
-                          </button>
-                          {idx > 0 &&
-                            (confirmRollbackId === r.id ? (
-                              <button onClick={() => handleRollback(r.id)} className="btn-danger px-2 py-1 text-xs">
-                                Confirm Rollback
-                              </button>
-                            ) : (
-                              <button
-                                onClick={() => setConfirmRollbackId(r.id)}
-                                className="btn-secondary px-2 py-1 text-xs text-amber-400"
-                              >
-                                <RotateCcw className="h-3 w-3" /> Rollback
-                              </button>
-                            ))}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {/* Side-by-Side / Unified Revision Diff Modal */}
-          {diffModalOpen && diffRevId !== null && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-              <div className="card flex max-h-[90vh] w-full max-w-6xl flex-col p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
-                  <div>
-                    <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      <GitCompareArrows className="h-4 w-4 text-blue-500" />
-                      Revision #{diffRevId} Diff
-                      {diffData ? (
-                        <span className="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">
-                          (#{diffData.from_revision} → #{diffData.to_revision})
-                        </span>
-                      ) : null}
-                    </h4>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Structured resource changes and line-by-line YAML comparison
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {/* Compare Target Toggle */}
-                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-xs dark:bg-slate-950">
-                      <button
-                        onClick={() => handleSwitchDiffAgainst('prev')}
-                        className={`rounded-md px-2.5 py-1 font-medium transition ${
-                          diffAgainst === 'prev'
-                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                            : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                        }`}
-                      >
-                        vs Previous
-                      </button>
-                      <button
-                        onClick={() => handleSwitchDiffAgainst('current')}
-                        className={`rounded-md px-2.5 py-1 font-medium transition ${
-                          diffAgainst === 'current'
-                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                            : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                        }`}
-                      >
-                        vs Current Active
-                      </button>
-                    </div>
-
-                    {/* Side-by-Side / Unified Toggle */}
-                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-xs dark:bg-slate-950">
-                      <button
-                        onClick={() => setDiffViewMode('side-by-side')}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                          diffViewMode === 'side-by-side'
-                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                            : 'text-slate-500 dark:text-slate-400'
-                        }`}
-                      >
-                        <Columns2 className="h-3 w-3" /> Split
-                      </button>
-                      <button
-                        onClick={() => setDiffViewMode('unified')}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                          diffViewMode === 'unified'
-                            ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
-                            : 'text-slate-500 dark:text-slate-400'
-                        }`}
-                      >
-                        <Rows3 className="h-3 w-3" /> Unified
-                      </button>
-                    </div>
-
-                    <button
-                      onClick={() => setDiffModalOpen(false)}
-                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="mt-3 flex-1 overflow-y-auto space-y-3">
-                  {diffLoading ? (
-                    <div className="flex items-center justify-center py-12 text-xs text-slate-400">
-                      <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
-                      Computing revision diff...
-                    </div>
-                  ) : diffError ? (
-                    <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-400">
-                      {diffError}
-                    </div>
-                  ) : diffData ? (
-                    (() => {
-                      const structured = diffData.diff
-                      const changes = structured.changes || []
-                      const addCount = changes.filter((c) => c.action === 'add').length
-                      const updCount = changes.filter((c) => c.action === 'update').length
-                      const remCount = changes.filter((c) => c.action === 'remove').length
-
-                      const computedLines = computeLineDiff(diffData.from_yaml, diffData.to_yaml)
-                      const sideRows = toSideBySide(computedLines)
-
-                      return (
-                        <>
-                          {/* Structured Change Badges */}
-                          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-950/60 space-y-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span className="font-semibold text-slate-800 dark:text-slate-100">
-                                {structured.summary || (changes.length > 0 ? `${changes.length} structured change(s)` : 'No structural differences')}
-                              </span>
-                              <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-500">
-                                  +{addCount} added
-                                </span>
-                                <span className="rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-500">
-                                  ~{updCount} updated
-                                </span>
-                                <span className="rounded bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-400">
-                                  -{remCount} removed
-                                </span>
-                              </div>
-                            </div>
-
-                            {changes.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5">
-                                {changes.map((c, idx) => (
-                                  <span
-                                    key={idx}
-                                    title={c.detail || `${c.action} ${c.kind} ${c.id}`}
-                                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] ${
-                                      c.action === 'add'
-                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
-                                        : c.action === 'remove'
-                                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-400'
-                                          : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
-                                    }`}
-                                  >
-                                    <span className="font-bold">
-                                      {c.action === 'add' ? '+' : c.action === 'remove' ? '-' : '~'}
-                                    </span>
-                                    <span className="opacity-75">{c.kind}</span>
-                                    <span className="font-semibold">{c.id}</span>
-                                    {c.detail ? <span className="opacity-75">({c.detail})</span> : null}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-
-                          {/* YAML Diff View */}
-                          {diffViewMode === 'side-by-side' ? (
-                            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
-                              <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-100 text-[11px] font-semibold text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
-                                <div className="border-r border-slate-200 px-3 py-1.5 dark:border-slate-800">
-                                  {diffAgainst === 'prev'
-                                    ? `Previous (Revision #${diffData.from_revision})`
-                                    : `Current Active (Revision #${diffData.from_revision})`}
-                                </div>
-                                <div className="px-3 py-1.5">Target (Revision #{diffData.to_revision})</div>
-                              </div>
-                              <div className="max-h-[460px] overflow-auto bg-slate-950 font-mono text-[11px] leading-5 text-slate-200">
-                                {sideRows.map((row, idx) => (
-                                  <div key={idx} className="grid grid-cols-2 border-b border-slate-900/60">
-                                    <div
-                                      className={`flex border-r border-slate-800/80 ${
-                                        row.left?.type === 'remove'
-                                          ? 'bg-rose-500/15 text-rose-200'
-                                          : row.left?.type === 'empty'
-                                            ? 'bg-slate-900/40'
-                                            : ''
-                                      }`}
-                                    >
-                                      <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
-                                        {row.left?.num ?? ''}
-                                      </span>
-                                      <span className="w-4 shrink-0 select-none text-center font-bold text-rose-400">
-                                        {row.left?.type === 'remove' ? '-' : ''}
-                                      </span>
-                                      <span className="whitespace-pre pr-2">{row.left?.text ?? ''}</span>
-                                    </div>
-                                    <div
-                                      className={`flex ${
-                                        row.right?.type === 'add'
-                                          ? 'bg-emerald-500/15 text-emerald-200'
-                                          : row.right?.type === 'empty'
-                                            ? 'bg-slate-900/40'
-                                            : ''
-                                      }`}
-                                    >
-                                      <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
-                                        {row.right?.num ?? ''}
-                                      </span>
-                                      <span className="w-4 shrink-0 select-none text-center font-bold text-emerald-400">
-                                        {row.right?.type === 'add' ? '+' : ''}
-                                      </span>
-                                      <span className="whitespace-pre pr-2">{row.right?.text ?? ''}</span>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="max-h-[480px] overflow-auto rounded-xl border border-slate-200 bg-slate-950 font-mono text-[11px] leading-5 text-slate-200 dark:border-slate-800">
-                              {computedLines.map((line, idx) => (
-                                <div
-                                  key={idx}
-                                  className={`flex ${
-                                    line.type === 'add'
-                                      ? 'bg-emerald-500/15 text-emerald-200'
-                                      : line.type === 'remove'
-                                        ? 'bg-rose-500/15 text-rose-200'
-                                        : ''
-                                  }`}
-                                >
-                                  <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
-                                    {line.oldNum ?? ''}
-                                  </span>
-                                  <span className="w-10 shrink-0 select-none px-2 text-right text-slate-500">
-                                    {line.newNum ?? ''}
-                                  </span>
-                                  <span
-                                    className={`w-5 shrink-0 select-none text-center font-bold ${
-                                      line.type === 'add'
-                                        ? 'text-emerald-400'
-                                        : line.type === 'remove'
-                                          ? 'text-rose-400'
-                                          : 'text-slate-600'
-                                    }`}
-                                  >
-                                    {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
-                                  </span>
-                                  <span className="whitespace-pre pr-3">{line.text}</span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </>
-                      )
-                    })()
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Inspect Revision Modal */}
-          {inspectRev && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-              <div className="card w-full max-w-3xl max-h-[85vh] flex flex-col p-5">
-                <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
-                  <div>
-                    <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Revision #{inspectRev.revision.id} — {inspectRev.revision.summary}
-                    </h4>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {inspectRev.revision.actor} · {new Date(inspectRev.revision.created_at).toLocaleString()}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => setInspectRev(null)}
-                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-                <pre className="mt-3 flex-1 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-200">
-                  {toYAML(inspectRev.state)}
-                </pre>
-              </div>
-            </div>
-          )}
-        </div>
+          }
+        >
+          <DataTable
+            data={revisions}
+            columns={revisionColumns}
+            searchPlaceholder="Search revisions by actor, summary, or diff..."
+            emptyText={
+              revisionsQ.isLoading ? 'Loading configuration revisions...' : 'No configuration revisions yet.'
+            }
+            onRowClick={(r) => openRevisionDrawer(r.id, 'view')}
+            getRowActive={(r) => r.id === selectedRevId}
+          />
+        </Panel>
       )}
 
       {/* TAB 3: Users & API Tokens */}
-      {subTab === 'auth' && (
+      {activeTab === 'access' && (
         <div className="space-y-4">
           {createdRawToken && (
-            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-emerald-400">
-                  API Token Created — Copy it now, it will not be shown again!
+            <div className="space-y-2.5 rounded-lg border border-ok/35 bg-ok/10 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-ok">
+                  API Token Created — Copy it now, it will not be shown again.
                 </span>
-                <button onClick={() => setCreatedRawToken(null)} className="text-slate-400 hover:text-white">
-                  <X className="h-4 w-4" />
+                <button
+                  type="button"
+                  onClick={() => setCreatedRawToken(null)}
+                  aria-label="Dismiss created token banner"
+                  className="rounded p-1 text-ink-muted transition hover:bg-surface hover:text-ink cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 overflow-x-auto rounded-lg bg-slate-950 px-3 py-2 font-mono text-xs text-emerald-300">
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="flex-1 overflow-x-auto rounded-lg border border-line bg-canvas px-3 py-2 font-mono text-xs text-ink">
                   {createdRawToken}
                 </code>
                 <button
+                  type="button"
                   onClick={() => {
-                    navigator.clipboard?.writeText(createdRawToken)
+                    tokenClipboard.copy(createdRawToken)
                     showToast('Token copied to clipboard')
                   }}
-                  className="btn-primary text-xs shrink-0"
+                  className="btn-primary shrink-0 text-xs"
                 >
-                  <Copy className="h-3.5 w-3.5" /> Copy
+                  {tokenClipboard.copied ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {tokenClipboard.copied ? 'Copied' : 'Copy Token'}
                 </button>
               </div>
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* Users */}
-            <div className="card p-4 space-y-4">
-              <div className="flex items-center gap-2">
-                <Users className="h-4 w-4 text-blue-500" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Web UI Users</h3>
-              </div>
-
-              <form onSubmit={createUser} className="grid grid-cols-12 gap-2">
+          {/* Local Users */}
+          <Panel
+            title="Local Users"
+            subtitle="Manage Web UI accounts and administrative roles"
+            action={<Users className="h-4 w-4 text-ink-muted" />}
+          >
+            <div className="space-y-4">
+              <form onSubmit={handleCreateUser} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                 <input
                   required
                   value={newUser.username}
-                  onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                  onChange={(e) => setNewUser((prev) => ({ ...prev, username: e.target.value }))}
                   placeholder="Username"
-                  className="input-field col-span-4 text-xs"
+                  className="input-field text-xs sm:col-span-4"
                 />
                 <input
                   required
                   type="password"
                   value={newUser.password}
-                  onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                  onChange={(e) => setNewUser((prev) => ({ ...prev, password: e.target.value }))}
                   placeholder="Password"
-                  className="input-field col-span-4 text-xs"
+                  className="input-field text-xs sm:col-span-4"
                 />
                 <select
                   value={newUser.role}
-                  onChange={(e) => setNewUser({ ...newUser, role: e.target.value })}
-                  className="input-field col-span-2 text-xs"
+                  onChange={(e) => setNewUser((prev) => ({ ...prev, role: e.target.value }))}
+                  className="input-field text-xs sm:col-span-2"
                 >
-                  <option value="readonly">RO</option>
+                  <option value="readonly">Read-only</option>
                   <option value="admin">Admin</option>
                 </select>
-                <button type="submit" className="btn-primary col-span-2 text-xs">
+                <button
+                  type="submit"
+                  disabled={createUserMutation.isPending}
+                  className="btn-primary text-xs sm:col-span-2"
+                >
                   <Plus className="h-3.5 w-3.5" />
+                  Add User
                 </button>
               </form>
 
-              <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                {users.map((u) => (
-                  <div key={u.id} className="flex items-center justify-between py-2.5 text-xs">
-                    <div>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">{u.username}</span>
-                      <span
-                        className={`ml-2 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                          u.role === 'admin' ? 'bg-blue-500/15 text-blue-400' : 'bg-slate-500/15 text-slate-400'
-                        }`}
-                      >
-                        {u.role}
-                      </span>
-                      <div className="text-[11px] text-slate-400">Created {timeAgo(u.created_at)}</div>
-                    </div>
-                    <button onClick={() => deleteUser(u.id)} className="btn-secondary p-1.5 text-rose-400">
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
+              <DataTable
+                data={users}
+                columns={userColumns}
+                showSearch={users.length > 6}
+                searchPlaceholder="Search users..."
+                emptyText={usersQ.isLoading ? 'Loading users...' : 'No local users found.'}
+              />
             </div>
+          </Panel>
 
-            {/* Scoped API Tokens */}
-            <div className="card p-4 space-y-4">
-              <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-purple-500" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Scoped API Tokens</h3>
-              </div>
-
-              <form onSubmit={createToken} className="grid grid-cols-12 gap-2">
+          {/* Scoped API Tokens */}
+          <Panel
+            title="Scoped API Tokens"
+            subtitle="Issue bearer tokens for automation, monitoring, and curator agents"
+            action={<KeyRound className="h-4 w-4 text-ink-muted" />}
+          >
+            <div className="space-y-4">
+              <form onSubmit={handleCreateToken} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                 <input
                   required
                   value={newToken.name}
-                  onChange={(e) => setNewToken({ ...newToken, name: e.target.value })}
-                  placeholder="Token name"
-                  className="input-field col-span-4 text-xs"
+                  onChange={(e) => setNewToken((prev) => ({ ...prev, name: e.target.value }))}
+                  placeholder="Token name (e.g. prometheus-scraper)"
+                  className="input-field text-xs sm:col-span-4"
                 />
                 <select
                   value={newToken.scope}
-                  onChange={(e) => setNewToken({ ...newToken, scope: e.target.value })}
-                  className="input-field col-span-4 text-xs"
+                  onChange={(e) => setNewToken((prev) => ({ ...prev, scope: e.target.value }))}
+                  className="input-field text-xs sm:col-span-4"
                 >
-                  <option value="readonly">readonly (Read-only)</option>
-                  <option value="metrics">metrics (Prometheus / telemetry)</option>
-                  <option value="propose">propose (Agent: read + submit proposals &amp; flags)</option>
-                  <option value="admin">admin (Full control plane)</option>
+                  <option value="readonly">readonly — Read-only access</option>
+                  <option value="metrics">metrics — Prometheus / telemetry</option>
+                  <option value="propose">propose — Read + submit proposals &amp; flags</option>
+                  <option value="admin">admin — Full control plane</option>
                 </select>
                 <input
                   type="number"
                   min={0}
                   value={newToken.expires_in_days}
-                  onChange={(e) => setNewToken({ ...newToken, expires_in_days: Number(e.target.value) })}
-                  placeholder="Days"
+                  onChange={(e) =>
+                    setNewToken((prev) => ({ ...prev, expires_in_days: Number(e.target.value) }))
+                  }
+                  placeholder="Days (0 = never)"
                   title="Expires in days (0 = never)"
-                  className="input-field col-span-2 font-mono text-xs"
+                  className="input-field font-mono text-xs tabular-nums sm:col-span-2"
                 />
-                <button type="submit" className="btn-primary col-span-2 text-xs">
+                <button
+                  type="submit"
+                  disabled={createTokenMutation.isPending}
+                  className="btn-primary text-xs sm:col-span-2"
+                >
                   <Plus className="h-3.5 w-3.5" />
+                  Create Token
                 </button>
               </form>
 
-              <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                {tokens.length === 0 ? (
-                  <p className="py-5 text-center text-xs text-slate-400">No API tokens created yet.</p>
-                ) : (
-                  tokens.map((t) => {
-                    const scopeBadgeClass =
-                      t.scope === 'admin'
-                        ? 'bg-rose-500/15 text-rose-500 dark:text-rose-400'
-                        : t.scope === 'propose'
-                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                          : t.scope === 'metrics'
-                            ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
-                            : 'bg-purple-500/15 text-purple-500 dark:text-purple-400'
-                    return (
-                      <div key={t.id} className="flex items-center justify-between py-2.5 text-xs">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-slate-900 dark:text-slate-100">{t.name}</span>
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-300">
-                              {t.prefix}...
-                            </span>
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${scopeBadgeClass}`}
-                            >
-                              {t.scope}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-400">
-                            By {t.created_by} · Last used: {t.last_used_at ? timeAgo(t.last_used_at) : 'never'}
-                            {t.expires_at ? ` · Exp ${new Date(t.expires_at).toLocaleDateString()}` : ''}
-                          </div>
-                        </div>
-                        <button onClick={() => deleteToken(t.id)} className="btn-secondary p-1.5 text-rose-400">
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    )
-                  })
-                )}
-              </div>
+              <DataTable
+                data={tokens}
+                columns={tokenColumns}
+                showSearch={tokens.length > 6}
+                searchPlaceholder="Search tokens by name, scope, or creator..."
+                emptyText={tokensQ.isLoading ? 'Loading API tokens...' : 'No API tokens created yet.'}
+              />
             </div>
-          </div>
+          </Panel>
         </div>
       )}
 
-      {/* TAB 4: Host & Zero-Downtime Upgrades */}
-      {subTab === 'host' && (
+      {/* TAB 4: Host & Maintenance */}
+      {activeTab === 'host' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* Host Telemetry */}
-            <div className="card p-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Server className="h-4 w-4 text-blue-500" />
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Host Telemetry</h3>
-                </div>
-                <button onClick={loadHostAndUpgrade} className="btn-secondary px-2 py-1 text-xs">
-                  <RefreshCw className="h-3 w-3" />
-                </button>
+          {/* Host Resource ProgressBar Cards */}
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="card space-y-2.5 p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-ink-secondary">CPU Utilization</span>
+                <span className="font-mono font-semibold text-ink tabular-nums">{cpuPct.toFixed(1)}%</span>
               </div>
-
-              <div className="space-y-3 text-xs">
-                <div>
-                  <div className="mb-1 flex justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">CPU Usage</span>
-                    <span className="font-mono font-semibold">{cpuPct.toFixed(1)}%</span>
-                  </div>
-                  <ProgressBar percent={cpuPct} colorClass="bg-blue-500" />
-                </div>
-                <div>
-                  <div className="mb-1 flex justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">Memory Usage</span>
-                    <span className="font-mono font-semibold">
-                      {memPct.toFixed(1)}%
-                      {host?.mem_total_bytes ? ` (${formatBytes(host.mem_used_bytes)} / ${formatBytes(host.mem_total_bytes)})` : ''}
-                    </span>
-                  </div>
-                  <ProgressBar percent={memPct} colorClass="bg-indigo-500" />
-                </div>
-                <div>
-                  <div className="mb-1 flex justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">Disk Usage</span>
-                    <span className="font-mono font-semibold">
-                      {diskPct.toFixed(1)}%
-                      {host?.disk_total_bytes ? ` (${formatBytes(host.disk_used_bytes)} / ${formatBytes(host.disk_total_bytes)})` : ''}
-                    </span>
-                  </div>
-                  <ProgressBar percent={diskPct} colorClass="bg-emerald-500" />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 border-t border-slate-200 pt-3 text-xs dark:border-slate-800">
-                <div>
-                  <span className="text-slate-500 dark:text-slate-400">Load Avg: </span>
-                  <span className="font-mono">
-                    {(host?.load1 ?? 0).toFixed(2)} / {(host?.load5 ?? 0).toFixed(2)} / {(host?.load15 ?? 0).toFixed(2)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 dark:text-slate-400">Uptime: </span>
-                  <span className="font-mono">
-                    {host?.uptime_sec ? `${Math.floor(host.uptime_sec / 3600)}h` : '—'}
-                  </span>
-                </div>
+              <ProgressBar percent={cpuPct} colorClass="bg-accent" />
+              <div className="flex items-center justify-between text-[11px] text-ink-muted tabular-nums">
+                <span>
+                  Load: {(host?.load1 ?? 0).toFixed(2)} / {(host?.load5 ?? 0).toFixed(2)} /{' '}
+                  {(host?.load15 ?? 0).toFixed(2)}
+                </span>
+                <span>Uptime: {host?.uptime_sec ? `${Math.floor(host.uptime_sec / 3600)}h` : '—'}</span>
               </div>
             </div>
 
-            {/* Zero-Downtime Upgrades */}
-            <div className="card p-4 space-y-4">
-              <div className="flex items-center gap-2">
-                <Rocket className="h-4 w-4 text-emerald-500" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Zero-Downtime Binary Upgrade</h3>
+            <div className="card space-y-2.5 p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-ink-secondary">Memory Utilization</span>
+                <span className="font-mono font-semibold text-ink tabular-nums">{memPct.toFixed(1)}%</span>
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Uses <code className="font-mono">SO_REUSEPORT</code> and FD + ephemeral DNS pause handoff so DNS, DHCP,
-                and HTTP stay live with zero dropped packets.
-              </p>
+              <ProgressBar percent={memPct} colorClass="bg-accent" />
+              <div className="text-[11px] text-ink-muted font-mono tabular-nums">
+                {host?.mem_total_bytes
+                  ? `${formatBytes(host.mem_used_bytes)} / ${formatBytes(host.mem_total_bytes)}`
+                  : 'Waiting for host sample...'}
+              </div>
+            </div>
 
-              <dl className="grid grid-cols-2 gap-2 text-xs rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-                <div>
-                  <dt className="text-slate-500 dark:text-slate-400">Current Version</dt>
-                  <dd className="font-mono font-semibold text-slate-900 dark:text-slate-100">{upgrade?.version || 'dev'}</dd>
-                </div>
-                <div>
-                  <dt className="text-slate-500 dark:text-slate-400">Live Handoff</dt>
-                  <dd className={`font-semibold ${upgrade?.supported ? 'text-emerald-500' : 'text-amber-400'}`}>
-                    {upgrade?.supported ? 'Supported' : 'Not Active'}
-                  </dd>
-                </div>
-                {upgrade?.state && (
-                  <div>
-                    <dt className="text-slate-500 dark:text-slate-400">State</dt>
-                    <dd className="font-mono capitalize">{upgrade.state}</dd>
-                  </div>
-                )}
-                {upgrade?.pid && (
-                  <div>
-                    <dt className="text-slate-500 dark:text-slate-400">Daemon PID</dt>
-                    <dd className="font-mono">{upgrade.pid}</dd>
-                  </div>
-                )}
-                {upgrade?.listeners && upgrade.listeners.length > 0 && (
-                  <div>
-                    <dt className="text-slate-500 dark:text-slate-400">Managed Listeners</dt>
-                    <dd className="font-mono">{upgrade.listeners.length}</dd>
-                  </div>
-                )}
-                {upgrade?.upgraded_at && (
-                  <div>
-                    <dt className="text-slate-500 dark:text-slate-400">Last Upgrade</dt>
-                    <dd className="font-mono">{timeAgo(upgrade.upgraded_at)}</dd>
-                  </div>
-                )}
-              </dl>
+            <div className="card space-y-2.5 p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-ink-secondary">Disk Utilization</span>
+                <span className="font-mono font-semibold text-ink tabular-nums">{diskPct.toFixed(1)}%</span>
+              </div>
+              <ProgressBar percent={diskPct} colorClass="bg-ok" />
+              <div className="text-[11px] text-ink-muted font-mono tabular-nums">
+                {host?.disk_total_bytes
+                  ? `${formatBytes(host.disk_used_bytes)} / ${formatBytes(host.disk_total_bytes)}`
+                  : 'Waiting for host sample...'}
+              </div>
+            </div>
+          </div>
 
-              {upgrade?.last_error && (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
-                  Last upgrade error: {upgrade.last_error}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* Database Backup & Maintenance */}
+            <Panel
+              title="Database Backup & Maintenance"
+              subtitle="Online SQLite configuration backup and telemetry.db space compaction"
+              action={<Database className="h-4 w-4 text-ink-muted" />}
+            >
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+                  <div className="rounded-lg border border-line bg-surface-subtle/50 p-3">
+                    <div className="text-[11px] text-ink-muted">Telemetry DB Size</div>
+                    <div className="mt-1 font-mono text-sm font-semibold text-ink tabular-nums">
+                      {telemetryDbBytes !== null ? formatBytes(telemetryDbBytes) : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-surface-subtle/50 p-3">
+                    <div className="text-[11px] text-ink-muted">Last Reclaimed</div>
+                    <div className="mt-1 font-mono text-sm font-semibold text-ok tabular-nums">
+                      {lastCompactInfo ? formatBytes(lastCompactInfo.reclaimed) : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-surface-subtle/50 p-3">
+                    <div className="text-[11px] text-ink-muted">Backup Format</div>
+                    <div className="mt-1 font-mono text-xs font-semibold text-ink">SQLite WAL (.db)</div>
+                  </div>
                 </div>
-              )}
 
-              <div className="space-y-2">
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-                  Target Binary Path (blank = re-exec current binary)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    value={upgradeBinaryPath}
-                    onChange={(e) => setUpgradeBinaryPath(e.target.value)}
-                    placeholder="/usr/local/bin/shepherd"
-                    className="input-field font-mono text-xs"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={triggerUpgrade}
-                    disabled={
-                      upgrading ||
-                      !upgrade?.supported ||
-                      upgrade.state === 'spawning' ||
-                      upgrade.state === 'draining'
-                    }
-                    className="btn-primary text-xs shrink-0"
+                    type="button"
+                    onClick={() => backupMutation.mutate()}
+                    disabled={backupMutation.isPending}
+                    className="btn-secondary text-xs"
                   >
-                    <Rocket className="h-3.5 w-3.5" />
-                    {upgrading || upgrade?.state === 'spawning' || upgrade?.state === 'draining'
-                      ? 'Upgrading...'
-                      : 'Trigger Upgrade'}
+                    <Download className={`h-3.5 w-3.5 ${backupMutation.isPending ? 'animate-bounce' : ''}`} />
+                    {backupMutation.isPending ? 'Downloading...' : 'Download SQLite Backup (.db)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => compactMutation.mutate()}
+                    disabled={compactMutation.isPending}
+                    className="btn-primary text-xs"
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${compactMutation.isPending ? 'animate-spin' : ''}`} />
+                    {compactMutation.isPending ? 'Compacting...' : 'Compact telemetry.db'}
                   </button>
                 </div>
               </div>
-            </div>
+            </Panel>
+
+            {/* Zero-Downtime Upgrades */}
+            <Panel
+              title="Zero-Downtime Binary Upgrade"
+              subtitle="SO_REUSEPORT + FD handoff keeps DNS, DHCP, and HTTP live during upgrades"
+              action={<Rocket className="h-4 w-4 text-ink-muted" />}
+            >
+              <div className="space-y-4">
+                <dl className="grid grid-cols-2 gap-2.5 rounded-lg border border-line bg-surface-subtle/50 p-3 text-xs sm:grid-cols-3">
+                  <div>
+                    <dt className="text-[11px] text-ink-muted">Version</dt>
+                    <dd className="mt-0.5 font-mono font-semibold text-ink">{upgrade?.version || 'dev'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-ink-muted">Live Handoff</dt>
+                    <dd className="mt-0.5">
+                      <StatusPill tone={upgrade?.supported ? 'ok' : 'warn'} dot>
+                        {upgrade?.supported ? 'Supported' : 'Inactive'}
+                      </StatusPill>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-ink-muted">State</dt>
+                    <dd className="mt-0.5 font-mono capitalize text-ink">{upgrade?.state || '—'}</dd>
+                  </div>
+                  {upgrade?.pid ? (
+                    <div>
+                      <dt className="text-[11px] text-ink-muted">Daemon PID</dt>
+                      <dd className="mt-0.5 font-mono text-ink-secondary tabular-nums">{upgrade.pid}</dd>
+                    </div>
+                  ) : null}
+                  {upgrade?.listeners && upgrade.listeners.length > 0 && (
+                    <div>
+                      <dt className="text-[11px] text-ink-muted">Managed Listeners</dt>
+                      <dd className="mt-0.5 font-mono text-ink-secondary tabular-nums">
+                        {upgrade.listeners.length}
+                      </dd>
+                    </div>
+                  )}
+                  {upgrade?.upgraded_at && (
+                    <div>
+                      <dt className="text-[11px] text-ink-muted">Last Upgrade</dt>
+                      <dd className="mt-0.5 font-mono text-ink-secondary tabular-nums">
+                        {timeAgo(upgrade.upgraded_at)}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                {upgrade?.last_error && (
+                  <div className="rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+                    Last upgrade error: {upgrade.last_error}
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-ink-secondary">
+                    Target Binary Path{' '}
+                    <span className="text-[11px] text-ink-muted">(blank = re-exec current)</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      value={upgradeBinaryPath}
+                      onChange={(e) => setUpgradeBinaryPath(e.target.value)}
+                      placeholder="/usr/local/bin/shepherd"
+                      className="input-field font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => upgradeMutation.mutate(upgradeBinaryPath.trim() || undefined)}
+                      disabled={
+                        upgradeMutation.isPending ||
+                        !upgrade?.supported ||
+                        upgrade.state === 'spawning' ||
+                        upgrade.state === 'draining'
+                      }
+                      className="btn-primary shrink-0 text-xs"
+                    >
+                      <Rocket className="h-3.5 w-3.5" />
+                      {upgradeMutation.isPending ||
+                      upgrade?.state === 'spawning' ||
+                      upgrade?.state === 'draining'
+                        ? 'Upgrading...'
+                        : 'Trigger Upgrade'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Panel>
           </div>
 
-          {/* Database Backup & Maintenance Card */}
-          <div className="card p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-400">
-                  <Database className="h-4 w-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Database Backup &amp; Maintenance
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Snapshot Shepherd&apos;s SQLite configuration database or reclaim disk space via telemetry compaction
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  onClick={handleDownloadBackup}
-                  disabled={downloadingBackup}
-                  className="btn-secondary text-xs"
-                >
-                  <Download className={`h-3.5 w-3.5 ${downloadingBackup ? 'animate-bounce' : ''}`} />
-                  {downloadingBackup ? 'Downloading...' : 'Download Config Backup (.db)'}
-                </button>
-                <button
-                  onClick={handleCompactDB}
-                  disabled={compactingDb}
-                  className="btn-primary text-xs"
-                >
-                  <Sparkles className={`h-3.5 w-3.5 ${compactingDb ? 'animate-spin' : ''}`} />
-                  {compactingDb ? 'Compacting...' : 'Compact Telemetry DB'}
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-                <div className="text-slate-500 dark:text-slate-400">Telemetry DB Size</div>
-                <div className="mt-1 font-mono text-base font-bold text-slate-900 dark:text-slate-100">
-                  {telemetryDbBytes !== null ? formatBytes(telemetryDbBytes) : '—'}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-                <div className="text-slate-500 dark:text-slate-400">Last Compaction Reclaimed</div>
-                <div className="mt-1 font-mono text-base font-bold text-emerald-500">
-                  {lastCompactInfo ? formatBytes(lastCompactInfo.reclaimed) : '—'}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-                <div className="text-slate-500 dark:text-slate-400">Backup Format</div>
-                <div className="mt-1 font-mono text-sm font-semibold text-slate-800 dark:text-slate-200">
-                  SQLite WAL Snapshot (.db)
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Host Interfaces Table */}
-          {host?.interfaces && host.interfaces.length > 0 && (
-            <div className="card overflow-hidden">
-              <div className="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Host Network Interfaces</h3>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50/80 text-[11px] uppercase text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
-                    <tr>
-                      <th className="px-4 py-2">Interface</th>
-                      <th className="px-4 py-2">State</th>
-                      <th className="px-4 py-2">Speed / Packets</th>
-                      <th className="px-4 py-2 text-right">Rx / Tx Rate</th>
-                      <th className="px-4 py-2 text-right">Total Bytes</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono">
-                    {host.interfaces.map((iface) => {
-                      const isUp = iface.oper_state.toLowerCase() === 'up'
-                      return (
-                        <tr key={iface.name}>
-                          <td className="px-4 py-2 font-semibold">{iface.name}</td>
-                          <td className="px-4 py-2">
-                            <span
-                              className={`rounded-full px-2 py-0.5 font-sans text-[10px] font-semibold uppercase ${
-                                isUp ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-500/15 text-slate-400'
-                              }`}
-                            >
-                              {iface.oper_state || 'unknown'}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2 text-[11px] text-slate-400">
-                            <div>{iface.speed_mbps > 0 ? `${iface.speed_mbps} Mbps` : '—'}</div>
-                            <div>
-                              {iface.rx_packets.toLocaleString()} / {iface.tx_packets.toLocaleString()} pkts
-                            </div>
-                          </td>
-                          <td className="px-4 py-2 text-right">
-                            <span className="text-emerald-500">↓ {formatBps(iface.rx_bps)}</span> /{' '}
-                            <span className="text-indigo-400">↑ {formatBps(iface.tx_bps)}</span>
-                          </td>
-                          <td className="px-4 py-2 text-right text-slate-400">
-                            {formatBytes(iface.rx_bytes)} / {formatBytes(iface.tx_bytes)}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+          {/* Host Network Interfaces Table */}
+          <Panel
+            title="Host Network Interfaces"
+            subtitle="Live NIC operational state, link speed, packet counters, and throughput"
+            action={
+              <button
+                type="button"
+                onClick={() => {
+                  void hostQ.refetch()
+                  void upgradeQ.refetch()
+                }}
+                disabled={hostQ.isFetching}
+                className="btn-secondary text-xs"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${hostQ.isFetching ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            }
+          >
+            <DataTable
+              data={hostInterfaces}
+              columns={nicColumns}
+              showSearch={hostInterfaces.length > 8}
+              searchPlaceholder="Search interfaces..."
+              emptyText={
+                hostQ.isLoading ? 'Loading host interfaces...' : 'No host network interfaces reported.'
+              }
+            />
+          </Panel>
         </div>
       )}
+
+      {/* Revision Snapshot / Diff Inspector Drawer */}
+      <InspectorDrawer
+        open={selectedRevId !== null}
+        onClose={() => {
+          setSelectedRevId(null)
+          setConfirmRollbackId(null)
+        }}
+        widthClass="max-w-[780px]"
+        title={
+          selectedRevId !== null
+            ? `Revision #${selectedRevId}${selectedRevMeta?.summary ? ` — ${selectedRevMeta.summary}` : ''}`
+            : 'Revision'
+        }
+        subtitle={
+          selectedRevMeta
+            ? `${selectedRevMeta.actor} · ${new Date(selectedRevMeta.created_at).toLocaleString()}`
+            : undefined
+        }
+        badge={
+          selectedRevId !== null && selectedRevId === latestRevisionId ? (
+            <StatusPill tone="ok">Current</StatusPill>
+          ) : undefined
+        }
+        footer={
+          selectedRevId !== null && selectedRevId !== latestRevisionId ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-ink-muted">
+                Restoring creates a new revision matching snapshot #{selectedRevId}.
+              </span>
+              <div className="flex items-center gap-2">
+                {confirmRollbackId === selectedRevId ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRollbackId(null)}
+                      className="btn-secondary text-xs"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rollbackMutation.isPending}
+                      onClick={() => rollbackMutation.mutate(selectedRevId)}
+                      className="btn-danger text-xs"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {rollbackMutation.isPending
+                        ? 'Rolling Back...'
+                        : `Confirm Rollback to #${selectedRevId}`}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRollbackId(selectedRevId)}
+                    className="btn-secondary text-xs text-warn"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Rollback to #{selectedRevId}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : undefined
+        }
+      >
+        <div className="space-y-4">
+          {/* Mode Switcher + Diff Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface-subtle p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setDrawerMode('view')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition cursor-pointer ${
+                  drawerMode === 'view' ? 'bg-surface text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <Eye className="h-3.5 w-3.5" />
+                Snapshot YAML
+              </button>
+              <button
+                type="button"
+                onClick={() => setDrawerMode('diff')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition cursor-pointer ${
+                  drawerMode === 'diff' ? 'bg-surface text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <GitCompareArrows className="h-3.5 w-3.5" />
+                Diff
+              </button>
+            </div>
+
+            {drawerMode === 'view' && snapshotYAML && (
+              <button
+                type="button"
+                onClick={() => snapshotClipboard.copy(snapshotYAML)}
+                className="btn-secondary px-2.5 py-1 text-xs"
+              >
+                {snapshotClipboard.copied ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {snapshotClipboard.copied ? 'Copied' : 'Copy YAML'}
+              </button>
+            )}
+
+            {drawerMode === 'diff' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface-subtle p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setDiffAgainst('prev')}
+                    className={`rounded-md px-2 py-1 font-medium transition cursor-pointer ${
+                      diffAgainst === 'prev'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    vs Previous
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDiffAgainst('current')}
+                    className={`rounded-md px-2 py-1 font-medium transition cursor-pointer ${
+                      diffAgainst === 'current'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    vs Current
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface-subtle p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setDiffViewMode('side-by-side')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition cursor-pointer ${
+                      diffViewMode === 'side-by-side'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    <Columns2 className="h-3 w-3" />
+                    Split
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDiffViewMode('unified')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition cursor-pointer ${
+                      diffViewMode === 'unified'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    <Rows3 className="h-3 w-3" />
+                    Unified
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Drawer Content: Snapshot YAML */}
+          {drawerMode === 'view' &&
+            (revDetailQ.isLoading ? (
+              <div className="flex items-center justify-center py-12 text-xs text-ink-muted">
+                <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+                Loading revision snapshot...
+              </div>
+            ) : revDetailQ.isError ? (
+              <div className="rounded-lg border border-danger/30 bg-danger/10 p-3.5 text-xs text-danger">
+                {getErrorMessage(revDetailQ.error, 'Failed to load revision snapshot')}
+              </div>
+            ) : (
+              <pre className="overflow-auto rounded-lg border border-line bg-canvas p-3.5 font-mono text-[11px] leading-relaxed text-ink">
+                {snapshotYAML}
+              </pre>
+            ))}
+
+          {/* Drawer Content: Revision Diff */}
+          {drawerMode === 'diff' &&
+            (revDiffQ.isLoading ? (
+              <div className="flex items-center justify-center py-12 text-xs text-ink-muted">
+                <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
+                Computing revision diff...
+              </div>
+            ) : revDiffQ.isError ? (
+              <div className="rounded-lg border border-danger/30 bg-danger/10 p-3.5 text-xs text-danger">
+                {getErrorMessage(revDiffQ.error, 'Failed to load revision diff')}
+              </div>
+            ) : revDiffQ.data && computedDiff ? (
+              (() => {
+                const diffData = revDiffQ.data
+                const changes = diffData.diff.changes || []
+                const addCount = changes.filter((c) => c.action === 'add').length
+                const updCount = changes.filter((c) => c.action === 'update').length
+                const remCount = changes.filter((c) => c.action === 'remove').length
+
+                return (
+                  <div className="space-y-3">
+                    {/* Structured Diff Summary */}
+                    <div className="space-y-2.5 rounded-lg border border-line bg-surface-subtle/50 p-3.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-ink">
+                          {diffData.diff.summary ||
+                            (changes.length > 0
+                              ? `${changes.length} structured change(s)`
+                              : 'No structural differences')}
+                          <span className="ml-2 font-mono text-[11px] font-normal text-ink-muted">
+                            (#{diffData.from_revision} → #{diffData.to_revision})
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                          <StatusPill tone="ok">+{addCount} added</StatusPill>
+                          <StatusPill tone="warn">~{updCount} updated</StatusPill>
+                          <StatusPill tone="danger">-{remCount} removed</StatusPill>
+                        </div>
+                      </div>
+
+                      {changes.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {changes.map((c, idx) => (
+                            <span
+                              key={idx}
+                              title={c.detail || `${c.action} ${c.kind} ${c.id}`}
+                              className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                                c.action === 'add'
+                                  ? 'border-ok/30 bg-ok/10 text-ok'
+                                  : c.action === 'remove'
+                                    ? 'border-danger/30 bg-danger/10 text-danger'
+                                    : 'border-warn/30 bg-warn/10 text-warn'
+                              }`}
+                            >
+                              <span className="font-bold">
+                                {c.action === 'add' ? '+' : c.action === 'remove' ? '-' : '~'}
+                              </span>
+                              <span className="opacity-75">{c.kind}</span>
+                              <span className="font-semibold">{c.id}</span>
+                              {c.detail ? <span className="opacity-75">({c.detail})</span> : null}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Line-by-Line YAML Diff */}
+                    {diffViewMode === 'side-by-side' ? (
+                      <div className="overflow-hidden rounded-lg border border-line">
+                        <div className="grid grid-cols-2 border-b border-line bg-surface-subtle text-[11px] font-semibold text-ink-secondary">
+                          <div className="border-r border-line px-3 py-1.5">
+                            {diffAgainst === 'prev'
+                              ? `Previous (#${diffData.from_revision})`
+                              : `Current Active (#${diffData.from_revision})`}
+                          </div>
+                          <div className="px-3 py-1.5">Target (#{diffData.to_revision})</div>
+                        </div>
+                        <div className="max-h-[520px] overflow-auto bg-canvas font-mono text-[11px] leading-5 text-ink">
+                          {computedDiff.sideRows.map((row, idx) => (
+                            <div key={idx} className="grid grid-cols-2 border-b border-line/50">
+                              <div
+                                className={`flex border-r border-line ${
+                                  row.left?.type === 'remove'
+                                    ? 'bg-danger/10 text-danger'
+                                    : row.left?.type === 'empty'
+                                      ? 'bg-surface-subtle/50'
+                                      : ''
+                                }`}
+                              >
+                                <span className="w-9 shrink-0 select-none px-1.5 text-right text-ink-muted tabular-nums">
+                                  {row.left?.num ?? ''}
+                                </span>
+                                <span className="w-4 shrink-0 select-none text-center font-bold text-danger">
+                                  {row.left?.type === 'remove' ? '-' : ''}
+                                </span>
+                                <span className="whitespace-pre pr-2">{row.left?.text ?? ''}</span>
+                              </div>
+                              <div
+                                className={`flex ${
+                                  row.right?.type === 'add'
+                                    ? 'bg-ok/10 text-ok'
+                                    : row.right?.type === 'empty'
+                                      ? 'bg-surface-subtle/50'
+                                      : ''
+                                }`}
+                              >
+                                <span className="w-9 shrink-0 select-none px-1.5 text-right text-ink-muted tabular-nums">
+                                  {row.right?.num ?? ''}
+                                </span>
+                                <span className="w-4 shrink-0 select-none text-center font-bold text-ok">
+                                  {row.right?.type === 'add' ? '+' : ''}
+                                </span>
+                                <span className="whitespace-pre pr-2">{row.right?.text ?? ''}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="max-h-[520px] overflow-auto rounded-lg border border-line bg-canvas font-mono text-[11px] leading-5 text-ink">
+                        {computedDiff.lines.map((line, idx) => (
+                          <div
+                            key={idx}
+                            className={`flex ${
+                              line.type === 'add'
+                                ? 'bg-ok/10 text-ok'
+                                : line.type === 'remove'
+                                  ? 'bg-danger/10 text-danger'
+                                  : ''
+                            }`}
+                          >
+                            <span className="w-9 shrink-0 select-none px-1.5 text-right text-ink-muted tabular-nums">
+                              {line.oldNum ?? ''}
+                            </span>
+                            <span className="w-9 shrink-0 select-none px-1.5 text-right text-ink-muted tabular-nums">
+                              {line.newNum ?? ''}
+                            </span>
+                            <span
+                              className={`w-5 shrink-0 select-none text-center font-bold ${
+                                line.type === 'add'
+                                  ? 'text-ok'
+                                  : line.type === 'remove'
+                                    ? 'text-danger'
+                                    : 'text-ink-muted'
+                              }`}
+                            >
+                              {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+                            </span>
+                            <span className="whitespace-pre pr-3">{line.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )
+              })()
+            ) : null)}
+        </div>
+      </InspectorDrawer>
     </div>
   )
 }
