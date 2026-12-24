@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,83 +18,14 @@ import (
 	"time"
 
 	mdns "github.com/miekg/dns"
-	"github.com/vishvananda/netlink"
 )
 
-// LinuxConntrackReader reads IPv4 and IPv6 conntrack entries via Linux netlink.
-type LinuxConntrackReader struct{}
-
-func NewLinuxConntrackReader() *LinuxConntrackReader {
-	return &LinuxConntrackReader{}
-}
-
-func (r *LinuxConntrackReader) ReadFlows(ctx context.Context) ([]ConntrackEntry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var out []ConntrackEntry
-	var errs []error
-
-	families := []struct {
-		nlFam  netlink.InetFamily
-		famNum uint8
-	}{
-		{nlFam: netlink.InetFamily(netlink.FAMILY_V4), famNum: 4},
-		{nlFam: netlink.InetFamily(netlink.FAMILY_V6), famNum: 6},
-	}
-
-	for _, f := range families {
-		flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, f.nlFam)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for _, fl := range flows {
-			if fl == nil {
-				continue
-			}
-			entry := ConntrackEntry{
-				Family:       f.famNum,
-				Protocol:     fl.Forward.Protocol,
-				OrigSrcIP:    ipToString(fl.Forward.SrcIP),
-				OrigSrcPort:  fl.Forward.SrcPort,
-				OrigDstIP:    ipToString(fl.Forward.DstIP),
-				OrigDstPort:  fl.Forward.DstPort,
-				OrigBytes:    fl.Forward.Bytes,
-				OrigPackets:  fl.Forward.Packets,
-				ReplySrcIP:   ipToString(fl.Reverse.SrcIP),
-				ReplySrcPort: fl.Reverse.SrcPort,
-				ReplyDstIP:   ipToString(fl.Reverse.DstIP),
-				ReplyDstPort: fl.Reverse.DstPort,
-				ReplyBytes:   fl.Reverse.Bytes,
-				ReplyPackets: fl.Reverse.Packets,
-			}
-			out = append(out, entry)
-		}
-	}
-
-	if len(out) == 0 && len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return out, nil
-}
-
-func ipToString(ip net.IP) string {
-	if len(ip) == 0 {
-		return ""
-	}
-	if v4 := ip.To4(); v4 != nil {
-		return v4.String()
-	}
-	return ip.String()
-}
-
-// LinuxHostReader reads host CPU, memory, load, uptime, disk, and /sys/class/net counters.
+// LinuxHostReader reads host CPU, memory, load, uptime, disk, thermals, conntrack pressure,
+// TCP retransmits, and /sys/class/net counters.
 type LinuxHostReader struct {
-	ProcRoot          string
-	SysRoot           string
-	DiskPath          string
-	ConntrackAcctPath string
+	ProcRoot string
+	SysRoot  string
+	DiskPath string
 }
 
 func NewLinuxHostReader() *LinuxHostReader {
@@ -146,29 +78,95 @@ func (r *LinuxHostReader) ReadHost(ctx context.Context) (RawHostStats, error) {
 	if ifaces, err := readSysNetInterfaces(filepath.Join(sysRoot, "class", "net")); err == nil {
 		stats.Interfaces = ifaces
 	}
-	acctPath := r.ConntrackAcctPath
-	if acctPath == "" {
-		acctPath = filepath.Join(procRoot, "sys", "net", "netfilter", "nf_conntrack_acct")
+	stats.TempC = readHostTempC(sysRoot)
+	if cnt, err := readUintFile(filepath.Join(procRoot, "sys", "net", "netfilter", "nf_conntrack_count")); err == nil {
+		stats.ConntrackCount = cnt
 	}
-	stats.ConntrackAccountingEnabled = readConntrackAcct(acctPath)
+	if maxCnt, err := readUintFile(filepath.Join(procRoot, "sys", "net", "netfilter", "nf_conntrack_max")); err == nil {
+		stats.ConntrackMax = maxCnt
+	}
+	if retrans, err := readProcTCPRetrans(filepath.Join(procRoot, "net", "snmp")); err == nil {
+		stats.TCPRetrans = retrans
+	}
 	return stats, nil
 }
 
-func readConntrackAcct(path string) *bool {
-	raw, err := os.ReadFile(path)
+// readHostTempC returns the highest valid Celsius temperature from /sys/class/thermal
+// or /sys/class/hwmon sensors.
+func readHostTempC(sysRoot string) *float64 {
+	var best float64
+	found := false
+
+	checkMilli := func(path string) {
+		v := readIntFile(path)
+		if v <= 0 || v > 150000 {
+			return
+		}
+		c := math.Round(float64(v)/100.0) / 10.0 // 1 decimal place
+		if !found || c > best {
+			best = c
+			found = true
+		}
+	}
+
+	if entries, err := os.ReadDir(filepath.Join(sysRoot, "class", "thermal")); err == nil {
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), "thermal_zone") {
+				continue
+			}
+			checkMilli(filepath.Join(sysRoot, "class", "thermal", e.Name(), "temp"))
+		}
+	}
+	if !found {
+		if entries, err := os.ReadDir(filepath.Join(sysRoot, "class", "hwmon")); err == nil {
+			for _, e := range entries {
+				hwDir := filepath.Join(sysRoot, "class", "hwmon", e.Name())
+				files, err := os.ReadDir(hwDir)
+				if err != nil {
+					continue
+				}
+				for _, f := range files {
+					if strings.HasPrefix(f.Name(), "temp") && strings.HasSuffix(f.Name(), "_input") {
+						checkMilli(filepath.Join(hwDir, f.Name()))
+					}
+				}
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &best
+}
+
+// readProcTCPRetrans parses Tcp: RetransSegs from /proc/net/snmp.
+func readProcTCPRetrans(path string) (uint64, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return 0, err
 	}
-	switch strings.TrimSpace(string(raw)) {
-	case "0":
-		v := false
-		return &v
-	case "1":
-		v := true
-		return &v
-	default:
-		return nil
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	var header []string
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "Tcp:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if header == nil {
+			header = fields
+			continue
+		}
+		for i, name := range header {
+			if name == "RetransSegs" && i < len(fields) {
+				return strconv.ParseUint(fields[i], 10, 64)
+			}
+		}
+		break
 	}
+	return 0, errors.New("Tcp RetransSegs not found in /proc/net/snmp")
 }
 
 func readProcStat(path string) (RawCPUStats, error) {
@@ -292,6 +290,10 @@ func readSysNetInterfaces(netDir string) ([]RawIfaceStats, error) {
 		txBytes, _ := readUintFile(filepath.Join(statDir, "tx_bytes"))
 		rxPkts, _ := readUintFile(filepath.Join(statDir, "rx_packets"))
 		txPkts, _ := readUintFile(filepath.Join(statDir, "tx_packets"))
+		rxDrop, _ := readUintFile(filepath.Join(statDir, "rx_dropped"))
+		txDrop, _ := readUintFile(filepath.Join(statDir, "tx_dropped"))
+		rxErr, _ := readUintFile(filepath.Join(statDir, "rx_errors"))
+		txErr, _ := readUintFile(filepath.Join(statDir, "tx_errors"))
 		oper := strings.TrimSpace(readStringFile(filepath.Join(base, "operstate")))
 		speed := readIntFile(filepath.Join(base, "speed"))
 		if speed < 0 {
@@ -306,6 +308,10 @@ func readSysNetInterfaces(netDir string) ([]RawIfaceStats, error) {
 			TxBytes:   txBytes,
 			RxPackets: rxPkts,
 			TxPackets: txPkts,
+			RxDropped: rxDrop,
+			TxDropped: txDrop,
+			RxErrors:  rxErr,
+			TxErrors:  txErr,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

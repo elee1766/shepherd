@@ -181,6 +181,88 @@ func (e *Engine) CurrentGraph() *Graph {
 	return e.graph.Clone()
 }
 
+// SwitchPortTelemetry summarizes a single SNMP-polled switch/AP port's live throughput.
+type SwitchPortTelemetry struct {
+	NodeID    string
+	NodeName  string
+	PortName  string
+	OperUp    bool
+	SpeedMbps int
+	RxBps     float64
+	TxBps     float64
+}
+
+// WiFiClientTelemetry summarizes a single associated wireless station from AP SNMP telemetry.
+type WiFiClientTelemetry struct {
+	NodeID string
+	MAC    string
+	SSID   string
+	Band   string
+	RSSI   int
+}
+
+// InfraTelemetrySnapshot returns the latest switch port rates and wireless station signal metrics.
+type InfraTelemetrySnapshot struct {
+	SwitchPorts []SwitchPortTelemetry
+	WiFiClients []WiFiClientTelemetry
+}
+
+// TelemetrySnapshot returns a point-in-time snapshot of SNMP switch port rates and AP Wi-Fi RSSI.
+func (e *Engine) TelemetrySnapshot() InfraTelemetrySnapshot {
+	st, _ := e.reg.State()
+	nodeNames := make(map[string]string, len(st.Topology.InfraNodes))
+	for _, n := range st.Topology.InfraNodes {
+		name := n.Name
+		if name == "" {
+			name = n.ID
+		}
+		nodeNames[n.ID] = name
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	var snap InfraTelemetrySnapshot
+	for nodeID, pr := range e.pollResults {
+		if pr == nil || !pr.Online {
+			continue
+		}
+		nodeName := nodeNames[nodeID]
+		if nodeName == "" {
+			nodeName = nodeID
+		}
+		for ifIdx, port := range pr.Ports {
+			if port == nil || !port.OperUp {
+				continue
+			}
+			key := fmt.Sprintf("%s:%d", nodeID, ifIdx)
+			rate := e.portRates[key]
+			snap.SwitchPorts = append(snap.SwitchPorts, SwitchPortTelemetry{
+				NodeID:    nodeID,
+				NodeName:  nodeName,
+				PortName:  port.Name,
+				OperUp:    port.OperUp,
+				SpeedMbps: port.SpeedMbps,
+				RxBps:     rate.rxBps,
+				TxBps:     rate.txBps,
+			})
+		}
+		for _, cli := range pr.WiFiClients {
+			if cli.MAC == "" || cli.RSSI == 0 {
+				continue
+			}
+			snap.WiFiClients = append(snap.WiFiClients, WiFiClientTelemetry{
+				NodeID: nodeID,
+				MAC:    cli.MAC,
+				SSID:   cli.SSID,
+				Band:   cli.Band,
+				RSSI:   cli.RSSI,
+			})
+		}
+	}
+	return snap
+}
+
 // Start launches the passive LLDP listener, initial topology build, event bus watcher,
 // and periodic SNMP polling loop.
 func (e *Engine) Start(ctx context.Context) {

@@ -45,27 +45,18 @@ ssh root@jelly '
   chmod 0755 /usr/local/bin/shepherd.new /etc/init.d/shepherd
   mv -f /usr/local/bin/shepherd.new /usr/local/bin/shepherd
 
-  # Required for unprivileged binding of ports 53/67/547/853, raw ICMPv6 RA, and netlink/conntrack
+  # Required for unprivileged binding of ports 53/67/547/853, raw ICMPv6 RA, and eBPF TCX + kfree_skb
   apk add --no-cache libcap-utils >/dev/null
-  setcap cap_net_bind_service,cap_net_raw,cap_net_admin+ep /usr/local/bin/shepherd
+  setcap cap_net_bind_service,cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon+ep /usr/local/bin/shepherd
   getcap /usr/local/bin/shepherd
 '
 ```
 
-### 0.4 Enable conntrack accounting (`net.netfilter.nf_conntrack_acct=1`)
-`jelly` currently has `net.netfilter.nf_conntrack_acct = 0`, which leaves kernel conntrack per-flow byte and packet counters disabled. Enable it before shadow-mode testing and persist it via `/etc/sysctl.d/99-shepherd.conf` so Shepherd's per-device bandwidth telemetry works immediately and across reboots:
+### 0.4 Verify Linux 6.6+ BTF & eBPF support
+Shepherd uses Linux 6.6+ eBPF TCX (`link.AttachTCX`) and `raw_tp/kfree_skb` for per-device flow accounting and kernel packet-drop telemetry — no `nf_conntrack_acct` sysctl is required. Confirm `/sys/kernel/btf/vmlinux` is present on `jelly`:
 
 ```bash
-ssh root@jelly '
-  set -e
-  cat <<EOF >/etc/sysctl.d/99-shepherd.conf
-# Enable netfilter conntrack byte/packet accounting for Shepherd per-device bandwidth telemetry
-net.netfilter.nf_conntrack_acct = 1
-EOF
-  sysctl -w net.netfilter.nf_conntrack_acct=1
-  sysctl net.netfilter.nf_conntrack_acct
-  # Expected: net.netfilter.nf_conntrack_acct = 1
-'
+ssh root@jelly 'uname -r && ls -lh /sys/kernel/btf/vmlinux'
 ```
 
 ---

@@ -13,13 +13,16 @@ import (
 // PrometheusDeps supplies live subsystem snapshots to the Prometheus exposition handler.
 // Every callback is optional; omitted callbacks simply omit their metric families.
 type PrometheusDeps struct {
-	DNS        func() *DNSMetrics
-	DHCPPools  func() []DHCPPoolMetric
-	WAN        func() *WANMetric
-	Interfaces func() []InterfaceMetric
-	Devices    func() []DeviceMetric
-	Host       func() *HostMetric
-	DBSize     func() int64
+	DNS         func() *DNSMetrics
+	DHCPPools   func() []DHCPPoolMetric
+	WAN         func() *WANMetric
+	Interfaces  func() []InterfaceMetric
+	Devices     func() []DeviceMetric
+	Host        func() *HostMetric
+	KernelDrops func() []KernelDropMetric
+	SwitchPorts func() []SwitchPortMetric
+	WiFiClients func() []WiFiClientMetric
+	DBSize      func() int64
 }
 
 type DNSMetrics struct {
@@ -62,6 +65,10 @@ type InterfaceMetric struct {
 	TxBytes   uint64
 	RxPackets uint64
 	TxPackets uint64
+	RxDropped uint64
+	TxDropped uint64
+	RxErrors  uint64
+	TxErrors  uint64
 	RxBps     float64
 	TxBps     float64
 }
@@ -83,6 +90,31 @@ type HostMetric struct {
 	DiskUsedBytes  uint64
 	DiskTotalBytes uint64
 	Load1          float64
+	TempC          *float64
+	ConntrackCount uint64
+	ConntrackMax   uint64
+	TCPRetrans     uint64
+	EBPFActive     bool
+}
+
+type KernelDropMetric struct {
+	Reason string
+	Count  uint64
+}
+
+type SwitchPortMetric struct {
+	NodeID   string
+	PortName string
+	RxBps    float64
+	TxBps    float64
+}
+
+type WiFiClientMetric struct {
+	NodeID string
+	MAC    string
+	SSID   string
+	Band   string
+	RSSI   int
 }
 
 // PrometheusHandler returns an http.Handler serving Shepherd telemetry in
@@ -216,6 +248,26 @@ func PrometheusHandler(deps PrometheusDeps) http.Handler {
 				for _, iface := range sorted {
 					writeSample(&buf, "shepherd_interface_tx_bps", []promLabel{{k: "interface", v: iface.Name}}, iface.TxBps)
 				}
+
+				writeHeader(&buf, "shepherd_interface_rx_dropped_total", "counter", "Total received packets dropped on network interface")
+				for _, iface := range sorted {
+					writeSample(&buf, "shepherd_interface_rx_dropped_total", []promLabel{{k: "interface", v: iface.Name}}, float64(iface.RxDropped))
+				}
+
+				writeHeader(&buf, "shepherd_interface_tx_dropped_total", "counter", "Total transmitted packets dropped on network interface")
+				for _, iface := range sorted {
+					writeSample(&buf, "shepherd_interface_tx_dropped_total", []promLabel{{k: "interface", v: iface.Name}}, float64(iface.TxDropped))
+				}
+
+				writeHeader(&buf, "shepherd_interface_rx_errors_total", "counter", "Total receive errors on network interface")
+				for _, iface := range sorted {
+					writeSample(&buf, "shepherd_interface_rx_errors_total", []promLabel{{k: "interface", v: iface.Name}}, float64(iface.RxErrors))
+				}
+
+				writeHeader(&buf, "shepherd_interface_tx_errors_total", "counter", "Total transmit errors on network interface")
+				for _, iface := range sorted {
+					writeSample(&buf, "shepherd_interface_tx_errors_total", []promLabel{{k: "interface", v: iface.Name}}, float64(iface.TxErrors))
+				}
 			}
 		}
 
@@ -286,11 +338,84 @@ func PrometheusHandler(deps PrometheusDeps) http.Handler {
 
 				writeHeader(&buf, "shepherd_host_load1", "gauge", "Host 1-minute load average")
 				writeSample(&buf, "shepherd_host_load1", nil, h.Load1)
+
+				if h.TempC != nil {
+					writeHeader(&buf, "shepherd_host_temperature_celsius", "gauge", "Host thermal sensor temperature in Celsius")
+					writeSample(&buf, "shepherd_host_temperature_celsius", nil, *h.TempC)
+				}
+				if h.ConntrackMax > 0 || h.ConntrackCount > 0 {
+					writeHeader(&buf, "shepherd_conntrack_count", "gauge", "Current kernel netfilter conntrack table entries")
+					writeSample(&buf, "shepherd_conntrack_count", nil, float64(h.ConntrackCount))
+
+					writeHeader(&buf, "shepherd_conntrack_max", "gauge", "Maximum kernel netfilter conntrack table entries")
+					writeSample(&buf, "shepherd_conntrack_max", nil, float64(h.ConntrackMax))
+				}
+				writeHeader(&buf, "shepherd_tcp_retrans_total", "counter", "Total kernel TCP segments retransmitted")
+				writeSample(&buf, "shepherd_tcp_retrans_total", nil, float64(h.TCPRetrans))
+
+				writeHeader(&buf, "shepherd_ebpf_active", "gauge", "Whether the eBPF TCX traffic collector is attached (1=active, 0=inactive)")
+				writeSample(&buf, "shepherd_ebpf_active", nil, boolGauge(h.EBPFActive))
+			}
+		}
+
+		if deps.KernelDrops != nil {
+			drops := deps.KernelDrops()
+			if len(drops) > 0 {
+				sorted := append([]KernelDropMetric(nil), drops...)
+				sort.Slice(sorted, func(i, j int) bool { return sorted[i].Reason < sorted[j].Reason })
+				writeHeader(&buf, "shepherd_kernel_drops_total", "counter", "Total kernel skb drops observed via eBPF kfree_skb by reason")
+				for _, d := range sorted {
+					writeSample(&buf, "shepherd_kernel_drops_total", []promLabel{{k: "reason", v: d.Reason}}, float64(d.Count))
+				}
+			}
+		}
+
+		if deps.SwitchPorts != nil {
+			ports := deps.SwitchPorts()
+			if len(ports) > 0 {
+				sorted := append([]SwitchPortMetric(nil), ports...)
+				sort.Slice(sorted, func(i, j int) bool {
+					if sorted[i].NodeID != sorted[j].NodeID {
+						return sorted[i].NodeID < sorted[j].NodeID
+					}
+					return sorted[i].PortName < sorted[j].PortName
+				})
+				writeHeader(&buf, "shepherd_switch_port_rx_bps", "gauge", "Switch/AP port receive throughput in bits per second")
+				for _, p := range sorted {
+					writeSample(&buf, "shepherd_switch_port_rx_bps", []promLabel{
+						{k: "node_id", v: p.NodeID},
+						{k: "port", v: p.PortName},
+					}, p.RxBps)
+				}
+				writeHeader(&buf, "shepherd_switch_port_tx_bps", "gauge", "Switch/AP port transmit throughput in bits per second")
+				for _, p := range sorted {
+					writeSample(&buf, "shepherd_switch_port_tx_bps", []promLabel{
+						{k: "node_id", v: p.NodeID},
+						{k: "port", v: p.PortName},
+					}, p.TxBps)
+				}
+			}
+		}
+
+		if deps.WiFiClients != nil {
+			clients := deps.WiFiClients()
+			if len(clients) > 0 {
+				sorted := append([]WiFiClientMetric(nil), clients...)
+				sort.Slice(sorted, func(i, j int) bool { return sorted[i].MAC < sorted[j].MAC })
+				writeHeader(&buf, "shepherd_wifi_client_rssi_dbm", "gauge", "Associated wireless client signal strength in dBm")
+				for _, c := range sorted {
+					writeSample(&buf, "shepherd_wifi_client_rssi_dbm", []promLabel{
+						{k: "node_id", v: c.NodeID},
+						{k: "mac", v: c.MAC},
+						{k: "ssid", v: c.SSID},
+						{k: "band", v: c.Band},
+					}, float64(c.RSSI))
+				}
 			}
 		}
 
 		if deps.DBSize != nil {
-			writeHeader(&buf, "shepherd_telemetry_db_bytes", "gauge", "Telemetry SQLite database size in bytes")
+			writeHeader(&buf, "shepherd_telemetry_db_bytes", "gauge", "Telemetry storage size in bytes (SQLite + TSDB)")
 			writeSample(&buf, "shepherd_telemetry_db_bytes", nil, float64(deps.DBSize()))
 		}
 

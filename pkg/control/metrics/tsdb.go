@@ -19,19 +19,31 @@ const (
 
 // Canonical TSDB series names recorded at 10s granularity.
 const (
-	SeriesWANRxBps      = "wan_rx_bps"
-	SeriesWANTxBps      = "wan_tx_bps"
-	SeriesIfaceRxBps    = "iface_rx_bps"
-	SeriesIfaceTxBps    = "iface_tx_bps"
-	SeriesDeviceRxBps   = "device_rx_bps"
-	SeriesDeviceTxBps   = "device_tx_bps"
-	SeriesDNSQPS        = "dns_qps"
-	SeriesDNSBlockedPct = "dns_blocked_pct"
-	SeriesDNSLatencyMs  = "dns_latency_ms"
-	SeriesDHCPPoolPct   = "dhcp_pool_pct"
-	SeriesWANLatencyMs  = "wan_latency_ms"
-	SeriesHostCPUPct    = "host_cpu_pct"
-	SeriesHostMemPct    = "host_mem_pct"
+	SeriesWANRxBps        = "wan_rx_bps"
+	SeriesWANTxBps        = "wan_tx_bps"
+	SeriesIfaceRxBps      = "iface_rx_bps"
+	SeriesIfaceTxBps      = "iface_tx_bps"
+	SeriesIfaceRxDropsPS  = "iface_rx_drops_ps"
+	SeriesIfaceTxDropsPS  = "iface_tx_drops_ps"
+	SeriesDeviceRxBps     = "device_rx_bps"
+	SeriesDeviceTxBps     = "device_tx_bps"
+	SeriesDNSQPS          = "dns_qps"
+	SeriesDNSBlockedPct   = "dns_blocked_pct"
+	SeriesDNSCacheHitPct  = "dns_cache_hit_pct"
+	SeriesDNSErrorPct     = "dns_error_pct"
+	SeriesDNSLatencyMs    = "dns_latency_ms"
+	SeriesDHCPPoolPct     = "dhcp_pool_pct"
+	SeriesWANLatencyMs    = "wan_latency_ms"
+	SeriesHostCPUPct      = "host_cpu_pct"
+	SeriesHostMemPct      = "host_mem_pct"
+	SeriesHostTempC       = "host_temp_c"
+	SeriesConntrackCount  = "conntrack_count"
+	SeriesConntrackPct    = "conntrack_pct"
+	SeriesTCPRetransPS    = "tcp_retrans_ps"
+	SeriesKernelDropsPS   = "kernel_drops_ps"
+	SeriesSwitchPortRxBps = "switch_port_rx_bps"
+	SeriesSwitchPortTxBps = "switch_port_tx_bps"
+	SeriesWiFiRSSIDbm     = "wifi_rssi_dbm"
 )
 
 const (
@@ -105,20 +117,33 @@ type SampleSnapshot struct {
 	WANTxBps     float64
 	WANLatencyMs *float64
 
-	IfaceRxBps map[string]float64
-	IfaceTxBps map[string]float64
+	IfaceRxBps     map[string]float64
+	IfaceTxBps     map[string]float64
+	IfaceRxDropsPS map[string]float64
+	IfaceTxDropsPS map[string]float64
 
 	DeviceRxBps map[string]float64
 	DeviceTxBps map[string]float64
 
-	DNSQPS        *float64
-	DNSBlockedPct *float64
-	DNSLatencyMs  *float64
+	DNSQPS         *float64
+	DNSBlockedPct  *float64
+	DNSCacheHitPct *float64
+	DNSErrorPct    *float64
+	DNSLatencyMs   *float64
 
 	DHCPPoolPct map[string]float64
 
-	HostCPUPct *float64
-	HostMemPct *float64
+	HostCPUPct     *float64
+	HostMemPct     *float64
+	HostTempC      *float64
+	ConntrackCount *float64
+	ConntrackPct   *float64
+	TCPRetransPS   *float64
+
+	KernelDropsPS   map[string]float64
+	SwitchPortRxBps map[string]float64
+	SwitchPortTxBps map[string]float64
+	WiFiRSSIDbm     map[string]float64
 }
 
 // Record persists raw 10s metric points into the embedded TSDB engine.
@@ -158,6 +183,12 @@ func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
 	for iface, bps := range snap.IfaceTxBps {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesIfaceTxBps, Label: iface, Value: bps})
 	}
+	for iface, rate := range snap.IfaceRxDropsPS {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesIfaceRxDropsPS, Label: iface, Value: rate})
+	}
+	for iface, rate := range snap.IfaceTxDropsPS {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesIfaceTxDropsPS, Label: iface, Value: rate})
+	}
 	for devID, bps := range snap.DeviceRxBps {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDeviceRxBps, Label: devID, Value: bps})
 	}
@@ -170,6 +201,12 @@ func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
 	if snap.DNSBlockedPct != nil {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSBlockedPct, Label: "", Value: *snap.DNSBlockedPct})
 	}
+	if snap.DNSCacheHitPct != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSCacheHitPct, Label: "", Value: *snap.DNSCacheHitPct})
+	}
+	if snap.DNSErrorPct != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSErrorPct, Label: "", Value: *snap.DNSErrorPct})
+	}
 	if snap.DNSLatencyMs != nil {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesDNSLatencyMs, Label: "", Value: *snap.DNSLatencyMs})
 	}
@@ -181,6 +218,30 @@ func (t *TSDB) RecordSnapshot(ctx context.Context, snap SampleSnapshot) error {
 	}
 	if snap.HostMemPct != nil {
 		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesHostMemPct, Label: "", Value: *snap.HostMemPct})
+	}
+	if snap.HostTempC != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesHostTempC, Label: "", Value: *snap.HostTempC})
+	}
+	if snap.ConntrackCount != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesConntrackCount, Label: "", Value: *snap.ConntrackCount})
+	}
+	if snap.ConntrackPct != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesConntrackPct, Label: "", Value: *snap.ConntrackPct})
+	}
+	if snap.TCPRetransPS != nil {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesTCPRetransPS, Label: "", Value: *snap.TCPRetransPS})
+	}
+	for reason, rate := range snap.KernelDropsPS {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesKernelDropsPS, Label: reason, Value: rate})
+	}
+	for key, bps := range snap.SwitchPortRxBps {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesSwitchPortRxBps, Label: key, Value: bps})
+	}
+	for key, bps := range snap.SwitchPortTxBps {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesSwitchPortTxBps, Label: key, Value: bps})
+	}
+	for mac, rssi := range snap.WiFiRSSIDbm {
+		points = append(points, model.MetricPoint{Timestamp: ts, Series: SeriesWiFiRSSIDbm, Label: mac, Value: rssi})
 	}
 
 	return t.Record(ctx, points)

@@ -23,7 +23,6 @@ const (
 	defaultTrafficInterval  = 10 * time.Second
 	defaultWANProbeInterval = 15 * time.Second
 	wanHistoryWindow        = 60
-	conntrackAcctWarning    = "net.netfilter.nf_conntrack_acct is 0 — per-device traffic byte counters require running 'sysctl -w net.netfilter.nf_conntrack_acct=1' (and persisting in /etc/sysctl.d/99-shepherd.conf)"
 )
 
 // Options configures the traffic & health monitoring Service.
@@ -34,37 +33,42 @@ type Options struct {
 	TSDB     *metrics.TSDB
 	Logger   *slog.Logger
 
-	Conntrack ConntrackReader
-	Host      HostReader
-	WAN       WANProber
+	Flows FlowReader
+	Drops DropReader
+	Host  HostReader
+	WAN   WANProber
 
-	// Optional integration hooks wired from DNS, DHCP, and Discovery subsystems.
-	DomainLookup   func(ip string) string
-	DNSSummaryFunc func() DNSSummary
-	DHCPPoolsFunc  func() []DHCPPoolSummary
-	IsDeviceOnline func(deviceID string) bool
+	// Optional integration hooks wired from DNS, DHCP, Discovery, eBPF, and Topology subsystems.
+	DomainLookup       func(ip string) string
+	DNSSummaryFunc     func() DNSSummary
+	DHCPPoolsFunc      func() []DHCPPoolSummary
+	IsDeviceOnline     func(deviceID string) bool
+	EBPFStatusFunc     func() EBPFStatus
+	InfraTelemetryFunc func() InfraTelemetrySnapshot
 
 	TrafficInterval  time.Duration
 	WANProbeInterval time.Duration
 }
 
 type flowKey struct {
-	family   uint8
-	proto    uint8
-	origSrc  string
-	origSP   uint16
-	origDst  string
-	origDP   uint16
+	family  uint8
+	proto   uint8
+	srcIP   string
+	srcPort uint16
+	dstIP   string
+	dstPort uint16
 }
 
 type flowPrev struct {
-	origBytes  uint64
-	replyBytes uint64
+	rxBytes uint64
+	txBytes uint64
 }
 
 type ifacePrev struct {
-	rxBytes uint64
-	txBytes uint64
+	rxBytes   uint64
+	txBytes   uint64
+	rxDropped uint64
+	txDropped uint64
 }
 
 type devTotals struct {
@@ -77,8 +81,8 @@ type wanProbeSample struct {
 	latencyMs float64
 }
 
-// Service collects per-device conntrack bandwidth & flows, interface/host telemetry,
-// WAN health probes, writes 10s samples to TSDB, and serves api.MonitorProvider.
+// Service collects per-device eBPF bandwidth & flows, kernel drop reasons, interface/host/thermal
+// telemetry, WAN health probes, and switch/AP SNMP metrics; writes 10s samples to TSDB; and serves api.MonitorProvider.
 type Service struct {
 	reg    *registry.Manager
 	stores *store.Stores
@@ -86,14 +90,17 @@ type Service struct {
 	tsdb   *metrics.TSDB
 	logger *slog.Logger
 
-	conntrack ConntrackReader
-	host      HostReader
-	wan       WANProber
+	flows FlowReader
+	drops DropReader
+	host  HostReader
+	wan   WANProber
 
 	domainLookup   func(ip string) string
 	dnsSummaryFn   func() DNSSummary
 	dhcpPoolsFn    func() []DHCPPoolSummary
 	isDeviceOnline func(deviceID string) bool
+	ebpfStatusFn   func() EBPFStatus
+	infraTeleFn    func() InfraTelemetrySnapshot
 
 	trafficInterval  time.Duration
 	wanProbeInterval time.Duration
@@ -106,8 +113,11 @@ type Service struct {
 	prevFlows        map[flowKey]flowPrev
 	devTotals        map[string]*devTotals
 	prevIface        map[string]ifacePrev
+	prevDrops        map[string]uint64
 	hasCPU           bool
 	prevCPU          RawCPUStats
+	hasRetrans       bool
+	prevRetrans      uint64
 	hasDNS           bool
 	prevDNSTotal     uint64
 
@@ -120,6 +130,8 @@ type Service struct {
 	wanHistory  []wanProbeSample
 	lastWANIPv4 string
 	lastWANIPv6 string
+	lastDrops   []KernelDropStat
+	lastInfra   InfraTelemetrySnapshot
 
 	promHandler http.Handler
 
@@ -133,9 +145,6 @@ type Service struct {
 func NewService(opts Options) *Service {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
-	}
-	if opts.Conntrack == nil {
-		opts.Conntrack = NewLinuxConntrackReader()
 	}
 	if opts.Host == nil {
 		opts.Host = NewLinuxHostReader()
@@ -156,18 +165,22 @@ func NewService(opts Options) *Service {
 		bus:              opts.Bus,
 		tsdb:             opts.TSDB,
 		logger:           opts.Logger,
-		conntrack:        opts.Conntrack,
+		flows:            opts.Flows,
+		drops:            opts.Drops,
 		host:             opts.Host,
 		wan:              opts.WAN,
 		domainLookup:     opts.DomainLookup,
 		dnsSummaryFn:     opts.DNSSummaryFunc,
 		dhcpPoolsFn:      opts.DHCPPoolsFunc,
 		isDeviceOnline:   opts.IsDeviceOnline,
+		ebpfStatusFn:     opts.EBPFStatusFunc,
+		infraTeleFn:      opts.InfraTelemetryFunc,
 		trafficInterval:  opts.TrafficInterval,
 		wanProbeInterval: opts.WANProbeInterval,
 		prevFlows:        make(map[flowKey]flowPrev),
 		devTotals:        make(map[string]*devTotals),
 		prevIface:        make(map[string]ifacePrev),
+		prevDrops:        make(map[string]uint64),
 		deviceStats:      []DeviceTrafficStats{},
 		deviceFlows:      make(map[string][]FlowRecord),
 		hostHealth:       HostHealthSnapshot{Interfaces: []InterfaceStats{}},
@@ -175,6 +188,13 @@ func NewService(opts Options) *Service {
 	}
 	s.promHandler = metrics.PrometheusHandler(s.prometheusDeps())
 	return s
+}
+
+// SetInfraTelemetryFunc attaches the switch/AP telemetry provider (wired post-construction to avoid fx cycles).
+func (s *Service) SetInfraTelemetryFunc(fn func() InfraTelemetrySnapshot) {
+	s.mu.Lock()
+	s.infraTeleFn = fn
+	s.mu.Unlock()
 }
 
 // Start begins background traffic sampling, WAN probing, and TSDB rollups.
@@ -261,9 +281,11 @@ func (s *Service) Overview() OverviewSnapshot {
 	} else {
 		ov.Host.Interfaces = []InterfaceStats{}
 	}
-	ov.Host.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.Host.ConntrackAccountingEnabled)
+	ov.Host.TempC = cloneFloatPtr(s.overview.Host.TempC)
+	ov.Host.KernelDrops = append([]KernelDropStat(nil), s.overview.Host.KernelDrops...)
 	ov.Host.Warnings = cloneStrings(s.overview.Host.Warnings)
-	ov.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.ConntrackAccountingEnabled)
+	ov.EBPF.Interfaces = cloneStrings(s.overview.EBPF.Interfaces)
+	ov.Protocols = append([]ProtocolTrafficStat(nil), s.overview.Protocols...)
 	ov.Warnings = cloneStrings(s.overview.Warnings)
 	ov.DBSizeBytes = s.storageSizeBytes()
 	return ov
@@ -319,7 +341,8 @@ func (s *Service) HostHealth() HostHealthSnapshot {
 	} else {
 		cp.Interfaces = []InterfaceStats{}
 	}
-	cp.ConntrackAccountingEnabled = cloneBoolPtr(s.hostHealth.ConntrackAccountingEnabled)
+	cp.TempC = cloneFloatPtr(s.hostHealth.TempC)
+	cp.KernelDrops = append([]KernelDropStat(nil), s.hostHealth.KernelDrops...)
 	cp.Warnings = cloneStrings(s.hostHealth.Warnings)
 	return cp
 }
@@ -375,14 +398,28 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	ipToDevID, devIndex := s.buildDeviceIndex(st, leases, discovered)
 	lanPrefixes, gatewayIPs := extractLANPrefixes(st)
 
-	// Read raw conntrack & host telemetry outside the lock.
-	var ctEntries []ConntrackEntry
-	if s.conntrack != nil {
-		if entries, err := s.conntrack.ReadFlows(ctx); err == nil {
-			ctEntries = entries
+	// Read raw eBPF flow, kernel drop, and host telemetry outside the lock.
+	var flowEntries []FlowSnapshot
+	if s.flows != nil {
+		if entries, err := s.flows.ReadFlows(ctx); err == nil {
+			flowEntries = entries
 		} else {
-			s.logger.Debug("conntrack read failed", "err", err)
+			s.logger.Debug("ebpf flow read failed", "err", err)
 		}
+	}
+
+	var dropEntries []KernelDropStat
+	if s.drops != nil {
+		if drops, err := s.drops.ReadDrops(ctx); err == nil {
+			dropEntries = drops
+		} else {
+			s.logger.Debug("ebpf drop read failed", "err", err)
+		}
+	}
+
+	var ebpfSt EBPFStatus
+	if s.ebpfStatusFn != nil {
+		ebpfSt = s.ebpfStatusFn()
 	}
 
 	var rawHost RawHostStats
@@ -408,6 +445,14 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		dhcpPools = s.dhcpPoolsFn()
 	}
 
+	s.mu.RLock()
+	infraFn := s.infraTeleFn
+	s.mu.RUnlock()
+	var infraSnap InfraTelemetrySnapshot
+	if infraFn != nil {
+		infraSnap = infraFn()
+	}
+
 	s.mu.Lock()
 	dt := 0.0
 	if s.hasTrafficSample {
@@ -417,110 +462,124 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	// 1. Attribute conntrack flows & deltas to devices.
-	nextPrevFlows := make(map[flowKey]flowPrev, len(ctEntries))
+	// 1. Attribute eBPF flows & deltas to devices and protocols.
+	nextPrevFlows := make(map[flowKey]flowPrev, len(flowEntries))
 	devDeltaRx := make(map[string]uint64)
 	devDeltaTx := make(map[string]uint64)
 	devFlowLists := make(map[string][]FlowRecord)
+	protoAgg := make(map[string]*ProtocolTrafficStat)
 
-	for _, e := range ctEntries {
+	for _, e := range flowEntries {
 		fk := flowKey{
 			family:  e.Family,
 			proto:   e.Protocol,
-			origSrc: e.OrigSrcIP,
-			origSP:  e.OrigSrcPort,
-			origDst: e.OrigDstIP,
-			origDP:  e.OrigDstPort,
+			srcIP:   e.SrcIP,
+			srcPort: e.SrcPort,
+			dstIP:   e.DstIP,
+			dstPort: e.DstPort,
 		}
-		nextPrevFlows[fk] = flowPrev{origBytes: e.OrigBytes, replyBytes: e.ReplyBytes}
+		nextPrevFlows[fk] = flowPrev{rxBytes: e.RxBytes, txBytes: e.TxBytes}
 
-		var dOrig, dReply uint64
+		var dRx, dTx uint64
 		if prev, existed := s.prevFlows[fk]; existed {
-			if e.OrigBytes >= prev.origBytes {
-				dOrig = e.OrigBytes - prev.origBytes
+			if e.RxBytes >= prev.rxBytes {
+				dRx = e.RxBytes - prev.rxBytes
 			} else {
-				dOrig = e.OrigBytes
+				dRx = e.RxBytes
 			}
-			if e.ReplyBytes >= prev.replyBytes {
-				dReply = e.ReplyBytes - prev.replyBytes
+			if e.TxBytes >= prev.txBytes {
+				dTx = e.TxBytes - prev.txBytes
 			} else {
-				dReply = e.ReplyBytes
+				dTx = e.TxBytes
 			}
 		} else {
-			// Brand new flow: its counters represent bytes transferred since last snapshot
-			// (on the very first baseline sample, dt == 0 so bps stays 0 while totals seed).
-			dOrig = e.OrigBytes
-			dReply = e.ReplyBytes
+			dRx = e.RxBytes
+			dTx = e.TxBytes
 		}
 
-		origDevID := resolveIPToDevice(e.OrigSrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
-		dstIPForInbound := e.OrigDstIP
-		dstPortForInbound := e.OrigDstPort
-		dstDevID := resolveIPToDevice(dstIPForInbound, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
-		// Handle DNAT inbound where OrigDstIP is WAN IP and ReplySrcIP is the internal LAN IP.
-		if dstDevID == "" && e.ReplySrcIP != "" && e.ReplySrcIP != e.OrigDstIP {
-			if dnatID := resolveIPToDevice(e.ReplySrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs); dnatID != "" {
-				dstDevID = dnatID
-				dstIPForInbound = e.ReplySrcIP
-				dstPortForInbound = e.ReplySrcPort
-			}
-		}
+		srcDevID := resolveIPToDevice(e.SrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
+		dstDevID := resolveIPToDevice(e.DstIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
 
 		protoName := protoToString(e.Protocol)
+		appProto := classifyAppProtocol(e.Protocol, e.SrcPort, e.DstPort)
+		flowRxBps := bytesToBps(dRx, dt)
+		flowTxBps := bytesToBps(dTx, dt)
 
-		if origDevID != "" {
-			// Outbound from origDevID: Tx = Orig, Rx = Reply
-			devDeltaTx[origDevID] += dOrig
-			devDeltaRx[origDevID] += dReply
-			flowTxBps := bytesToBps(dOrig, dt)
-			flowRxBps := bytesToBps(dReply, dt)
+		pa := protoAgg[appProto]
+		if pa == nil {
+			pa = &ProtocolTrafficStat{Protocol: appProto}
+			protoAgg[appProto] = pa
+		}
+		pa.RxBps += flowRxBps
+		pa.TxBps += flowTxBps
+		pa.RxBytes += e.RxBytes
+		pa.TxBytes += e.TxBytes
+		pa.Flows++
+
+		if srcDevID != "" {
+			devDeltaRx[srcDevID] += dRx
+			devDeltaTx[srcDevID] += dTx
 			var dstDomain string
-			if s.domainLookup != nil && e.OrigDstIP != "" {
-				dstDomain = s.domainLookup(e.OrigDstIP)
+			if s.domainLookup != nil && e.DstIP != "" {
+				dstDomain = s.domainLookup(e.DstIP)
 			}
-			devFlowLists[origDevID] = append(devFlowLists[origDevID], FlowRecord{
+			devFlowLists[srcDevID] = append(devFlowLists[srcDevID], FlowRecord{
 				Proto:     protoName,
-				SrcIP:     e.OrigSrcIP,
-				SrcPort:   e.OrigSrcPort,
-				DstIP:     e.OrigDstIP,
-				DstPort:   e.OrigDstPort,
+				SrcIP:     e.SrcIP,
+				SrcPort:   e.SrcPort,
+				DstIP:     e.DstIP,
+				DstPort:   e.DstPort,
 				DstDomain: dstDomain,
-				RxBytes:   e.ReplyBytes,
-				TxBytes:   e.OrigBytes,
-				RxPackets: e.ReplyPackets,
-				TxPackets: e.OrigPackets,
+				RxBytes:   e.RxBytes,
+				TxBytes:   e.TxBytes,
+				RxPackets: e.RxPackets,
+				TxPackets: e.TxPackets,
 				RxBps:     flowRxBps,
 				TxBps:     flowTxBps,
 			})
 		}
 
-		if dstDevID != "" && dstDevID != origDevID {
-			// Inbound to dstDevID: Rx = Orig, Tx = Reply
-			devDeltaRx[dstDevID] += dOrig
-			devDeltaTx[dstDevID] += dReply
-			flowRxBps := bytesToBps(dOrig, dt)
-			flowTxBps := bytesToBps(dReply, dt)
+		if dstDevID != "" && dstDevID != srcDevID {
+			// Reverse side of a LAN-to-LAN or inbound-only flow: swap Rx/Tx.
+			devDeltaRx[dstDevID] += dTx
+			devDeltaTx[dstDevID] += dRx
 			var remoteDomain string
-			if s.domainLookup != nil && e.OrigSrcIP != "" {
-				remoteDomain = s.domainLookup(e.OrigSrcIP)
+			if s.domainLookup != nil && e.SrcIP != "" {
+				remoteDomain = s.domainLookup(e.SrcIP)
 			}
 			devFlowLists[dstDevID] = append(devFlowLists[dstDevID], FlowRecord{
 				Proto:     protoName,
-				SrcIP:     dstIPForInbound,
-				SrcPort:   dstPortForInbound,
-				DstIP:     e.OrigSrcIP,
-				DstPort:   e.OrigSrcPort,
+				SrcIP:     e.DstIP,
+				SrcPort:   e.DstPort,
+				DstIP:     e.SrcIP,
+				DstPort:   e.SrcPort,
 				DstDomain: remoteDomain,
-				RxBytes:   e.OrigBytes,
-				TxBytes:   e.ReplyBytes,
-				RxPackets: e.OrigPackets,
-				TxPackets: e.ReplyPackets,
-				RxBps:     flowRxBps,
-				TxBps:     flowTxBps,
+				RxBytes:   e.TxBytes,
+				TxBytes:   e.RxBytes,
+				RxPackets: e.TxPackets,
+				TxPackets: e.RxPackets,
+				RxBps:     flowTxBps,
+				TxBps:     flowRxBps,
 			})
 		}
 	}
 	s.prevFlows = nextPrevFlows
+
+	protocols := make([]ProtocolTrafficStat, 0, len(protoAgg))
+	for _, p := range protoAgg {
+		protocols = append(protocols, *p)
+	}
+	sort.Slice(protocols, func(i, j int) bool {
+		bi := protocols[i].RxBps + protocols[i].TxBps
+		bj := protocols[j].RxBps + protocols[j].TxBps
+		if bi != bj {
+			return bi > bj
+		}
+		if (protocols[i].RxBytes + protocols[i].TxBytes) != (protocols[j].RxBytes + protocols[j].TxBytes) {
+			return (protocols[i].RxBytes + protocols[i].TxBytes) > (protocols[j].RxBytes + protocols[j].TxBytes)
+		}
+		return protocols[i].Protocol < protocols[j].Protocol
+	})
 
 	// Accumulate monotonic per-device totals and build DeviceTrafficStats slice.
 	devStatsList := make([]DeviceTrafficStats, 0, len(devIndex))
@@ -603,9 +662,34 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		return devStatsList[i].Hostname < devStatsList[j].Hostname
 	})
 
-	// 2. Host & Interface stats delta calculation.
+	// 2. Host, Interface, Thermal, Conntrack Pressure, TCP Retransmits, and Kernel Drops.
 	tsdbIfaceRx := make(map[string]float64)
 	tsdbIfaceTx := make(map[string]float64)
+	tsdbIfaceRxDrops := make(map[string]float64)
+	tsdbIfaceTxDrops := make(map[string]float64)
+	tsdbKernelDrops := make(map[string]float64)
+
+	nextDrops := make([]KernelDropStat, 0, len(dropEntries))
+	nextPrevDrops := make(map[string]uint64, len(dropEntries))
+	for _, d := range dropEntries {
+		nextPrevDrops[d.Reason] = d.Count
+		var rate float64
+		if prev, ok := s.prevDrops[d.Reason]; ok && dt > 0 && d.Count >= prev {
+			rate = float64(d.Count-prev) / dt
+		}
+		if rate > 0 {
+			tsdbKernelDrops[d.Reason] = rate
+		}
+		nextDrops = append(nextDrops, KernelDropStat{
+			Reason:  d.Reason,
+			Count:   d.Count,
+			DropsPS: rate,
+		})
+	}
+	s.prevDrops = nextPrevDrops
+	s.lastDrops = nextDrops
+	s.lastInfra = infraSnap
+
 	hostSnap := s.hostHealth
 	wanIface := st.System.WANInterface
 	var wanRxBps, wanTxBps float64
@@ -627,6 +711,13 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 		s.prevCPU = rawHost.CPU
 		s.hasCPU = true
 
+		var tcpRetransPS float64
+		if s.hasRetrans && dt > 0 && rawHost.TCPRetrans >= s.prevRetrans {
+			tcpRetransPS = float64(rawHost.TCPRetrans-s.prevRetrans) / dt
+		}
+		s.prevRetrans = rawHost.TCPRetrans
+		s.hasRetrans = true
+
 		var memUsed uint64
 		if rawHost.MemTotalBytes >= rawHost.MemAvailBytes {
 			memUsed = rawHost.MemTotalBytes - rawHost.MemAvailBytes
@@ -645,11 +736,21 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 			diskPct = clampPct(float64(diskUsed) * 100.0 / float64(rawHost.DiskTotalBytes))
 		}
 
+		conntrackPct := 0.0
+		if rawHost.ConntrackMax > 0 {
+			conntrackPct = clampPct(float64(rawHost.ConntrackCount) * 100.0 / float64(rawHost.ConntrackMax))
+		}
+
 		ifaces := make([]InterfaceStats, 0, len(rawHost.Interfaces))
 		nextPrevIface := make(map[string]ifacePrev, len(rawHost.Interfaces))
 		for _, raw := range rawHost.Interfaces {
-			nextPrevIface[raw.Name] = ifacePrev{rxBytes: raw.RxBytes, txBytes: raw.TxBytes}
-			var rxBps, txBps float64
+			nextPrevIface[raw.Name] = ifacePrev{
+				rxBytes:   raw.RxBytes,
+				txBytes:   raw.TxBytes,
+				rxDropped: raw.RxDropped,
+				txDropped: raw.TxDropped,
+			}
+			var rxBps, txBps, rxDropsPS, txDropsPS float64
 			if prev, ok := s.prevIface[raw.Name]; ok && dt > 0 {
 				if raw.RxBytes >= prev.rxBytes {
 					rxBps = bytesToBps(raw.RxBytes-prev.rxBytes, dt)
@@ -657,9 +758,21 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 				if raw.TxBytes >= prev.txBytes {
 					txBps = bytesToBps(raw.TxBytes-prev.txBytes, dt)
 				}
+				if raw.RxDropped >= prev.rxDropped {
+					rxDropsPS = float64(raw.RxDropped-prev.rxDropped) / dt
+				}
+				if raw.TxDropped >= prev.txDropped {
+					txDropsPS = float64(raw.TxDropped-prev.txDropped) / dt
+				}
 			}
 			tsdbIfaceRx[raw.Name] = rxBps
 			tsdbIfaceTx[raw.Name] = txBps
+			if rxDropsPS > 0 {
+				tsdbIfaceRxDrops[raw.Name] = rxDropsPS
+			}
+			if txDropsPS > 0 {
+				tsdbIfaceTxDrops[raw.Name] = txDropsPS
+			}
 			if raw.Name == wanIface {
 				wanRxBps = rxBps
 				wanTxBps = txBps
@@ -673,34 +786,49 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 				TxBytes:   raw.TxBytes,
 				RxPackets: raw.RxPackets,
 				TxPackets: raw.TxPackets,
+				RxDropped: raw.RxDropped,
+				TxDropped: raw.TxDropped,
+				RxErrors:  raw.RxErrors,
+				TxErrors:  raw.TxErrors,
 				RxBps:     rxBps,
 				TxBps:     txBps,
+				RxDropsPS: rxDropsPS,
+				TxDropsPS: txDropsPS,
 			})
 		}
 		s.prevIface = nextPrevIface
 
-		acctEnabled := cloneBoolPtr(rawHost.ConntrackAccountingEnabled)
 		var warnings []string
-		if acctEnabled != nil && !*acctEnabled {
-			warnings = append(warnings, conntrackAcctWarning)
+		if ebpfSt.Error != "" {
+			warnings = append(warnings, "eBPF traffic collector: "+ebpfSt.Error)
+		}
+		if conntrackPct >= 80.0 {
+			warnings = append(warnings, "conntrack table utilization above 80%")
 		}
 
 		hostSnap = HostHealthSnapshot{
-			CPUPct:                     cpuPct,
-			MemUsedBytes:               memUsed,
-			MemTotalBytes:              rawHost.MemTotalBytes,
-			MemPct:                     memPct,
-			DiskUsedBytes:              diskUsed,
-			DiskTotalBytes:             rawHost.DiskTotalBytes,
-			DiskPct:                    diskPct,
-			Load1:                      rawHost.Load1,
-			Load5:                      rawHost.Load5,
-			Load15:                     rawHost.Load15,
-			UptimeSec:                  rawHost.UptimeSec,
-			Interfaces:                 ifaces,
-			ConntrackAccountingEnabled: acctEnabled,
-			Warnings:                   warnings,
-			SampledAt:                  now,
+			CPUPct:         cpuPct,
+			MemUsedBytes:   memUsed,
+			MemTotalBytes:  rawHost.MemTotalBytes,
+			MemPct:         memPct,
+			DiskUsedBytes:  diskUsed,
+			DiskTotalBytes: rawHost.DiskTotalBytes,
+			DiskPct:        diskPct,
+			Load1:          rawHost.Load1,
+			Load5:          rawHost.Load5,
+			Load15:         rawHost.Load15,
+			UptimeSec:      rawHost.UptimeSec,
+			TempC:          cloneFloatPtr(rawHost.TempC),
+			ConntrackCount: rawHost.ConntrackCount,
+			ConntrackMax:   rawHost.ConntrackMax,
+			ConntrackPct:   conntrackPct,
+			TCPRetrans:     rawHost.TCPRetrans,
+			TCPRetransPS:   tcpRetransPS,
+			EBPFActive:     ebpfSt.Active,
+			KernelDrops:    nextDrops,
+			Interfaces:     ifaces,
+			Warnings:       warnings,
+			SampledAt:      now,
 		}
 	}
 
@@ -728,18 +856,19 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	s.deviceFlows = devFlowLists
 	s.hostHealth = hostSnap
 	s.overview = OverviewSnapshot{
-		WAN:                        s.wanHealth,
-		TotalRxBps:                 totalRxBps,
-		TotalTxBps:                 totalTxBps,
-		ActiveClients:              activeClients,
-		TotalDevices:               len(devStatsList),
-		ActiveFlows:                totalActiveFlows,
-		DNS:                        dnsSum,
-		Host:                       hostSnap,
-		ConntrackAccountingEnabled: cloneBoolPtr(hostSnap.ConntrackAccountingEnabled),
-		Warnings:                   cloneStrings(hostSnap.Warnings),
-		DBSizeBytes:                dbSize,
-		UpdatedAt:                  now,
+		WAN:           s.wanHealth,
+		TotalRxBps:    totalRxBps,
+		TotalTxBps:    totalTxBps,
+		ActiveClients: activeClients,
+		TotalDevices:  len(devStatsList),
+		ActiveFlows:   totalActiveFlows,
+		DNS:           dnsSum,
+		Host:          hostSnap,
+		EBPF:          ebpfSt,
+		Protocols:     protocols,
+		Warnings:      cloneStrings(hostSnap.Warnings),
+		DBSizeBytes:   dbSize,
+		UpdatedAt:     now,
 	}
 	s.hasTrafficSample = true
 	s.lastTrafficAt = now
@@ -749,14 +878,17 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 	// 4. Persist 10s sample into TSDB.
 	if s.tsdb != nil {
 		snap := metrics.SampleSnapshot{
-			Timestamp:    now,
-			WANInterface: wanIface,
-			WANRxBps:     wanRxBps,
-			WANTxBps:     wanTxBps,
-			IfaceRxBps:   tsdbIfaceRx,
-			IfaceTxBps:   tsdbIfaceTx,
-			DeviceRxBps:  tsdbDevRx,
-			DeviceTxBps:  tsdbDevTx,
+			Timestamp:      now,
+			WANInterface:   wanIface,
+			WANRxBps:       wanRxBps,
+			WANTxBps:       wanTxBps,
+			IfaceRxBps:     tsdbIfaceRx,
+			IfaceTxBps:     tsdbIfaceTx,
+			IfaceRxDropsPS: tsdbIfaceRxDrops,
+			IfaceTxDropsPS: tsdbIfaceTxDrops,
+			DeviceRxBps:    tsdbDevRx,
+			DeviceTxBps:    tsdbDevTx,
+			KernelDropsPS:  tsdbKernelDrops,
 		}
 		if !wanSnap.LastChecked.IsZero() && wanSnap.Up {
 			lat := wanSnap.LatencyMs
@@ -767,6 +899,20 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 			mem := hostSnap.MemPct
 			snap.HostCPUPct = &cpu
 			snap.HostMemPct = &mem
+			if hostSnap.TempC != nil {
+				temp := *hostSnap.TempC
+				snap.HostTempC = &temp
+			}
+			if hostSnap.ConntrackMax > 0 || hostSnap.ConntrackCount > 0 {
+				cnt := float64(hostSnap.ConntrackCount)
+				pct := hostSnap.ConntrackPct
+				snap.ConntrackCount = &cnt
+				snap.ConntrackPct = &pct
+			}
+			if hostSnap.TCPRetransPS > 0 || hostSnap.TCPRetrans > 0 {
+				rt := hostSnap.TCPRetransPS
+				snap.TCPRetransPS = &rt
+			}
 		}
 		if hasDNSSum {
 			qps := dnsSum.QPS
@@ -775,12 +921,33 @@ func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
 			snap.DNSQPS = &qps
 			snap.DNSBlockedPct = &blk
 			snap.DNSLatencyMs = &lat
+			if dnsSum.TotalQueries > 0 {
+				cacheHit := clampPct(float64(dnsSum.CachedQueries) * 100.0 / float64(dnsSum.TotalQueries))
+				errPct := clampPct(float64(dnsSum.ErrorQueries) * 100.0 / float64(dnsSum.TotalQueries))
+				snap.DNSCacheHitPct = &cacheHit
+				snap.DNSErrorPct = &errPct
+			}
 		}
 		if len(dhcpPools) > 0 {
 			snap.DHCPPoolPct = make(map[string]float64, len(dhcpPools))
 			for _, p := range dhcpPools {
 				key := p.NetworkID + "/" + p.PoolName
 				snap.DHCPPoolPct[key] = p.Percent
+			}
+		}
+		if len(infraSnap.SwitchPorts) > 0 {
+			snap.SwitchPortRxBps = make(map[string]float64, len(infraSnap.SwitchPorts))
+			snap.SwitchPortTxBps = make(map[string]float64, len(infraSnap.SwitchPorts))
+			for _, sp := range infraSnap.SwitchPorts {
+				key := sp.NodeID + "/" + sp.PortName
+				snap.SwitchPortRxBps[key] = sp.RxBps
+				snap.SwitchPortTxBps[key] = sp.TxBps
+			}
+		}
+		if len(infraSnap.WiFiClients) > 0 {
+			snap.WiFiRSSIDbm = make(map[string]float64, len(infraSnap.WiFiClients))
+			for _, wc := range infraSnap.WiFiClients {
+				snap.WiFiRSSIDbm[wc.MAC] = float64(wc.RSSI)
 			}
 		}
 		if err := s.tsdb.RecordSnapshot(ctx, snap); err != nil {
@@ -1153,6 +1320,10 @@ func (s *Service) prometheusDeps() metrics.PrometheusDeps {
 					TxBytes:   i.TxBytes,
 					RxPackets: i.RxPackets,
 					TxPackets: i.TxPackets,
+					RxDropped: i.RxDropped,
+					TxDropped: i.TxDropped,
+					RxErrors:  i.RxErrors,
+					TxErrors:  i.TxErrors,
 					RxBps:     i.RxBps,
 					TxBps:     i.TxBps,
 				})
@@ -1191,11 +1362,103 @@ func (s *Service) prometheusDeps() metrics.PrometheusDeps {
 				DiskUsedBytes:  h.DiskUsedBytes,
 				DiskTotalBytes: h.DiskTotalBytes,
 				Load1:          h.Load1,
+				TempC:          cloneFloatPtr(h.TempC),
+				ConntrackCount: h.ConntrackCount,
+				ConntrackMax:   h.ConntrackMax,
+				TCPRetrans:     h.TCPRetrans,
+				EBPFActive:     h.EBPFActive,
 			}
+		},
+		KernelDrops: func() []metrics.KernelDropMetric {
+			s.mu.RLock()
+			drops := append([]KernelDropStat(nil), s.lastDrops...)
+			s.mu.RUnlock()
+			out := make([]metrics.KernelDropMetric, 0, len(drops))
+			for _, d := range drops {
+				out = append(out, metrics.KernelDropMetric{
+					Reason: d.Reason,
+					Count:  d.Count,
+				})
+			}
+			return out
+		},
+		SwitchPorts: func() []metrics.SwitchPortMetric {
+			s.mu.RLock()
+			ports := append([]SwitchPortTelemetry(nil), s.lastInfra.SwitchPorts...)
+			s.mu.RUnlock()
+			out := make([]metrics.SwitchPortMetric, 0, len(ports))
+			for _, p := range ports {
+				out = append(out, metrics.SwitchPortMetric{
+					NodeID:   p.NodeID,
+					PortName: p.PortName,
+					RxBps:    p.RxBps,
+					TxBps:    p.TxBps,
+				})
+			}
+			return out
+		},
+		WiFiClients: func() []metrics.WiFiClientMetric {
+			s.mu.RLock()
+			clients := append([]WiFiClientTelemetry(nil), s.lastInfra.WiFiClients...)
+			s.mu.RUnlock()
+			out := make([]metrics.WiFiClientMetric, 0, len(clients))
+			for _, c := range clients {
+				out = append(out, metrics.WiFiClientMetric{
+					NodeID: c.NodeID,
+					MAC:    c.MAC,
+					SSID:   c.SSID,
+					Band:   c.Band,
+					RSSI:   c.RSSI,
+				})
+			}
+			return out
 		},
 		DBSize: func() int64 {
 			return s.storageSizeBytes()
 		},
+	}
+}
+
+func classifyAppProtocol(proto uint8, srcPort, dstPort uint16) string {
+	port := dstPort
+	if port == 0 || (srcPort > 0 && srcPort < 1024 && dstPort >= 1024) {
+		port = srcPort
+	}
+	switch proto {
+	case 6: // TCP
+		switch port {
+		case 443:
+			return "HTTPS"
+		case 80:
+			return "HTTP"
+		case 22:
+			return "SSH"
+		case 53, 853:
+			return "DNS"
+		case 445:
+			return "SMB"
+		case 3389:
+			return "RDP"
+		default:
+			return "TCP"
+		}
+	case 17: // UDP
+		switch port {
+		case 443:
+			return "QUIC"
+		case 53:
+			return "DNS"
+		case 123:
+			return "NTP"
+		case 51820:
+			return "WireGuard"
+		default:
+			return "UDP"
+		}
+	case 1, 58:
+		return "ICMP"
+	default:
+		return "Other"
 	}
 }
 
@@ -1231,7 +1494,7 @@ func clampPct(v float64) float64 {
 	return v
 }
 
-func cloneBoolPtr(p *bool) *bool {
+func cloneFloatPtr(p *float64) *float64 {
 	if p == nil {
 		return nil
 	}

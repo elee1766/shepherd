@@ -1261,6 +1261,31 @@
         ],
         "type": "object"
       },
+      "EBPFStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "drop_trace_active": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          },
+          "interfaces": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "active",
+          "drop_trace_active"
+        ],
+        "type": "object"
+      },
       "ErrorDetail": {
         "additionalProperties": false,
         "properties": {
@@ -1594,8 +1619,19 @@
       "HostHealthSnapshot": {
         "additionalProperties": false,
         "properties": {
-          "conntrack_accounting_enabled": {
-            "type": "boolean"
+          "conntrack_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "conntrack_max": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "conntrack_pct": {
+            "format": "double",
+            "type": "number"
           },
           "cpu_pct": {
             "format": "double",
@@ -1615,9 +1651,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "ebpf_active": {
+            "type": "boolean"
+          },
           "interfaces": {
             "items": {
               "$ref": "#/components/schemas/InterfaceStats"
+            },
+            "type": "array"
+          },
+          "kernel_drops": {
+            "items": {
+              "$ref": "#/components/schemas/KernelDropStat"
             },
             "type": "array"
           },
@@ -1651,6 +1696,19 @@
             "format": "date-time",
             "type": "string"
           },
+          "tcp_retrans": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tcp_retrans_ps": {
+            "format": "double",
+            "type": "number"
+          },
+          "temp_c": {
+            "format": "double",
+            "type": "number"
+          },
           "uptime_sec": {
             "format": "int64",
             "minimum": 0,
@@ -1675,6 +1733,7 @@
           "load5",
           "load15",
           "uptime_sec",
+          "ebpf_active",
           "interfaces",
           "sampled_at"
         ],
@@ -1793,6 +1852,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "rx_dropped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_drops_ps": {
+            "format": "double",
+            "type": "number"
+          },
+          "rx_errors": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "rx_packets": {
             "format": "int64",
             "minimum": 0,
@@ -1811,6 +1884,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "tx_dropped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_drops_ps": {
+            "format": "double",
+            "type": "number"
+          },
+          "tx_errors": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "tx_packets": {
             "format": "int64",
             "minimum": 0,
@@ -1825,6 +1912,10 @@
           "tx_bytes",
           "rx_packets",
           "tx_packets",
+          "rx_dropped",
+          "tx_dropped",
+          "rx_errors",
+          "tx_errors",
           "rx_bps",
           "tx_bps"
         ],
@@ -1879,6 +1970,28 @@
           "autonomous_flag",
           "mtu",
           "advertisements_sent"
+        ],
+        "type": "object"
+      },
+      "KernelDropStat": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "drops_ps": {
+            "format": "double",
+            "type": "number"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "count"
         ],
         "type": "object"
       },
@@ -2151,9 +2264,6 @@
             "format": "int64",
             "type": "integer"
           },
-          "conntrack_accounting_enabled": {
-            "type": "boolean"
-          },
           "db_size_bytes": {
             "format": "int64",
             "type": "integer"
@@ -2161,8 +2271,17 @@
           "dns": {
             "$ref": "#/components/schemas/DNSSummary"
           },
+          "ebpf": {
+            "$ref": "#/components/schemas/EBPFStatus"
+          },
           "host": {
             "$ref": "#/components/schemas/HostHealthSnapshot"
+          },
+          "protocols": {
+            "items": {
+              "$ref": "#/components/schemas/ProtocolTrafficStat"
+            },
+            "type": "array"
           },
           "total_devices": {
             "format": "int64",
@@ -2199,6 +2318,7 @@
           "active_flows",
           "dns",
           "host",
+          "ebpf",
           "db_size_bytes",
           "updated_at"
         ],
@@ -2379,6 +2499,45 @@
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "ProtocolTrafficStat": {
+        "additionalProperties": false,
+        "properties": {
+          "flows": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "rx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "rx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_bps": {
+            "format": "double",
+            "type": "number"
+          },
+          "tx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "protocol",
+          "rx_bps",
+          "tx_bps",
+          "rx_bytes",
+          "tx_bytes",
+          "flows"
         ],
         "type": "object"
       },

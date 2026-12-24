@@ -23,21 +23,38 @@ import (
 	"github.com/elee1766/shepherd/pkg/storage/tsdb"
 )
 
-type scriptedConntrack struct {
+type scriptedFlows struct {
 	mu      sync.Mutex
-	entries []monitor.ConntrackEntry
+	entries []monitor.FlowSnapshot
 }
 
-func (s *scriptedConntrack) Set(entries []monitor.ConntrackEntry) {
+func (s *scriptedFlows) Set(entries []monitor.FlowSnapshot) {
 	s.mu.Lock()
-	s.entries = append([]monitor.ConntrackEntry(nil), entries...)
+	s.entries = append([]monitor.FlowSnapshot(nil), entries...)
 	s.mu.Unlock()
 }
 
-func (s *scriptedConntrack) ReadFlows(ctx context.Context) ([]monitor.ConntrackEntry, error) {
+func (s *scriptedFlows) ReadFlows(ctx context.Context) ([]monitor.FlowSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]monitor.ConntrackEntry(nil), s.entries...), nil
+	return append([]monitor.FlowSnapshot(nil), s.entries...), nil
+}
+
+type scriptedDrops struct {
+	mu    sync.Mutex
+	drops []monitor.KernelDropStat
+}
+
+func (s *scriptedDrops) Set(drops []monitor.KernelDropStat) {
+	s.mu.Lock()
+	s.drops = append([]monitor.KernelDropStat(nil), drops...)
+	s.mu.Unlock()
+}
+
+func (s *scriptedDrops) ReadDrops(ctx context.Context) ([]monitor.KernelDropStat, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]monitor.KernelDropStat(nil), s.drops...), nil
 }
 
 type scriptedHost struct {
@@ -162,11 +179,12 @@ func setupMonitorEnv(t *testing.T) (*store.Stores, *registry.Manager, *bus.Bus) 
 	return st, reg, evBus
 }
 
-func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
+func TestEBPFFlowAttributionAndDNSCorrelation(t *testing.T) {
 	ctx := context.Background()
 	st, reg, evBus := setupMonitorEnv(t)
 
-	ct := &scriptedConntrack{}
+	flows := &scriptedFlows{}
+	drops := &scriptedDrops{}
 	hr := &scriptedHost{}
 	wp := &scriptedWAN{}
 
@@ -182,15 +200,30 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
+	tempC := 52.5
 	dnsCalls := 0
 	svc := monitor.NewService(monitor.Options{
-		Registry:  reg,
-		Stores:    st,
-		Bus:       evBus,
-		TSDB:      metrics.NewTSDB(eng, metrics.TSDBConfig{}),
-		Conntrack: ct,
-		Host:      hr,
-		WAN:       wp,
+		Registry: reg,
+		Stores:   st,
+		Bus:      evBus,
+		TSDB:     metrics.NewTSDB(eng, metrics.TSDBConfig{}),
+		Flows:    flows,
+		Drops:    drops,
+		Host:     hr,
+		WAN:      wp,
+		EBPFStatusFunc: func() monitor.EBPFStatus {
+			return monitor.EBPFStatus{Active: true, Interfaces: []string{"br0"}, DropTraceActive: true}
+		},
+		InfraTelemetryFunc: func() monitor.InfraTelemetrySnapshot {
+			return monitor.InfraTelemetrySnapshot{
+				SwitchPorts: []monitor.SwitchPortTelemetry{
+					{NodeID: "sw-1", NodeName: "Zyxel", PortName: "port1", OperUp: true, SpeedMbps: 1000, RxBps: 500000, TxBps: 120000},
+				},
+				WiFiClients: []monitor.WiFiClientTelemetry{
+					{NodeID: "ap-1", MAC: "aa:bb:cc:dd:ee:02", SSID: "Home5G", Band: "5GHz", RSSI: -58},
+				},
+			}
+		},
 		DomainLookup: func(ip string) string {
 			return domains[ip]
 		},
@@ -199,6 +232,8 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 			return monitor.DNSSummary{
 				TotalQueries:   uint64(dnsCalls * 100),
 				BlockedQueries: uint64(dnsCalls * 20),
+				CachedQueries:  uint64(dnsCalls * 50),
+				ErrorQueries:   uint64(dnsCalls * 2),
 				BlockedPct:     20.0,
 				AvgLatencyMs:   5.5,
 			}
@@ -216,32 +251,33 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 
 	// Sample 1 (baseline)
-	ct.Set([]monitor.ConntrackEntry{
+	flows.Set([]monitor.FlowSnapshot{
 		{
 			Family: 4, Protocol: 6,
-			OrigSrcIP: "192.168.1.10", OrigSrcPort: 50000,
-			OrigDstIP: "142.250.72.14", OrigDstPort: 443,
-			OrigBytes: 1000, OrigPackets: 10,
-			ReplySrcIP: "142.250.72.14", ReplySrcPort: 443,
-			ReplyDstIP: "203.0.113.1", ReplyDstPort: 50000,
-			ReplyBytes: 5000, ReplyPackets: 25,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "142.250.72.14", DstPort: 443,
+			TxBytes: 1000, TxPackets: 10,
+			RxBytes: 5000, RxPackets: 25,
 		},
 		{
 			Family: 6, Protocol: 17,
-			OrigSrcIP: "2001:db8:1::50", OrigSrcPort: 40000,
-			OrigDstIP: "2606:4700::1", OrigDstPort: 443,
-			OrigBytes: 2000, OrigPackets: 20,
-			ReplySrcIP: "2606:4700::1", ReplySrcPort: 443,
-			ReplyDstIP: "2001:db8:1::50", ReplyDstPort: 40000,
-			ReplyBytes: 8000, ReplyPackets: 40,
+			SrcIP: "2001:db8:1::50", SrcPort: 40000,
+			DstIP: "2606:4700::1", DstPort: 443,
+			TxBytes: 2000, TxPackets: 20,
+			RxBytes: 8000, RxPackets: 40,
 		},
 	})
+	drops.Set([]monitor.KernelDropStat{{Reason: "netfilter_drop", Count: 10}})
 	hr.Set(monitor.RawHostStats{
-		CPU:           monitor.RawCPUStats{Idle: 800, Total: 1000},
-		MemTotalBytes: 8 << 30,
-		MemAvailBytes: 4 << 30,
+		CPU:            monitor.RawCPUStats{Idle: 800, Total: 1000},
+		MemTotalBytes:  8 << 30,
+		MemAvailBytes:  4 << 30,
+		TempC:          &tempC,
+		ConntrackCount: 500,
+		ConntrackMax:   2000,
+		TCPRetrans:     100,
 		Interfaces: []monitor.RawIfaceStats{
-			{Name: "eth1", OperState: "up", SpeedMbps: 1000, RxBytes: 100000, TxBytes: 50000},
+			{Name: "eth1", OperState: "up", SpeedMbps: 1000, RxBytes: 100000, TxBytes: 50000, RxDropped: 2, TxDropped: 1, RxErrors: 0, TxErrors: 0},
 			{Name: "br0", OperState: "up", SpeedMbps: 1000, RxBytes: 50000, TxBytes: 100000},
 		},
 	})
@@ -249,48 +285,42 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 		t.Fatalf("SampleTraffic t0: %v", err)
 	}
 
-	// Sample 2 (10 seconds later):
-	// - desktop flow1: +2000 tx bytes (1600 bps), +10000 rx bytes (8000 bps)
-	// - desktop new flow2: +1000 tx bytes (800 bps), +5000 rx bytes (4000 bps) -> total desktop: 2400 tx bps, 12000 rx bps
-	// - phone IPv6 flow: +500 tx bytes (400 bps), +2500 rx bytes (2000 bps)
-	// - eth1 interface: +20000 rx bytes (16000 bps), +5000 tx bytes (4000 bps)
-	// - CPU delta: total +100, idle +75 -> 25% CPU
+	// Sample 2 (10 seconds later)
 	t1 := t0.Add(10 * time.Second)
-	ct.Set([]monitor.ConntrackEntry{
+	flows.Set([]monitor.FlowSnapshot{
 		{
 			Family: 4, Protocol: 6,
-			OrigSrcIP: "192.168.1.10", OrigSrcPort: 50000,
-			OrigDstIP: "142.250.72.14", OrigDstPort: 443,
-			OrigBytes: 3000, OrigPackets: 30,
-			ReplySrcIP: "142.250.72.14", ReplySrcPort: 443,
-			ReplyDstIP: "203.0.113.1", ReplyDstPort: 50000,
-			ReplyBytes: 15000, ReplyPackets: 75,
+			SrcIP: "192.168.1.10", SrcPort: 50000,
+			DstIP: "142.250.72.14", DstPort: 443,
+			TxBytes: 3000, TxPackets: 30,
+			RxBytes: 15000, RxPackets: 75,
 		},
 		{
 			Family: 4, Protocol: 6,
-			OrigSrcIP: "192.168.1.10", OrigSrcPort: 50001,
-			OrigDstIP: "93.184.216.34", OrigDstPort: 443,
-			OrigBytes: 1000, OrigPackets: 10,
-			ReplySrcIP: "93.184.216.34", ReplySrcPort: 443,
-			ReplyDstIP: "203.0.113.1", ReplyDstPort: 50001,
-			ReplyBytes: 5000, ReplyPackets: 20,
+			SrcIP: "192.168.1.10", SrcPort: 50001,
+			DstIP: "93.184.216.34", DstPort: 443,
+			TxBytes: 1000, TxPackets: 10,
+			RxBytes: 5000, RxPackets: 20,
 		},
 		{
 			Family: 6, Protocol: 17,
-			OrigSrcIP: "2001:db8:1::50", OrigSrcPort: 40000,
-			OrigDstIP: "2606:4700::1", OrigDstPort: 443,
-			OrigBytes: 2500, OrigPackets: 25,
-			ReplySrcIP: "2606:4700::1", ReplySrcPort: 443,
-			ReplyDstIP: "2001:db8:1::50", ReplyDstPort: 40000,
-			ReplyBytes: 10500, ReplyPackets: 50,
+			SrcIP: "2001:db8:1::50", SrcPort: 40000,
+			DstIP: "2606:4700::1", DstPort: 443,
+			TxBytes: 2500, TxPackets: 25,
+			RxBytes: 10500, RxPackets: 50,
 		},
 	})
+	drops.Set([]monitor.KernelDropStat{{Reason: "netfilter_drop", Count: 30}})
 	hr.Set(monitor.RawHostStats{
-		CPU:           monitor.RawCPUStats{Idle: 875, Total: 1100},
-		MemTotalBytes: 8 << 30,
-		MemAvailBytes: 4 << 30,
+		CPU:            monitor.RawCPUStats{Idle: 875, Total: 1100},
+		MemTotalBytes:  8 << 30,
+		MemAvailBytes:  4 << 30,
+		TempC:          &tempC,
+		ConntrackCount: 500,
+		ConntrackMax:   2000,
+		TCPRetrans:     120,
 		Interfaces: []monitor.RawIfaceStats{
-			{Name: "eth1", OperState: "up", SpeedMbps: 1000, RxBytes: 120000, TxBytes: 55000},
+			{Name: "eth1", OperState: "up", SpeedMbps: 1000, RxBytes: 120000, TxBytes: 55000, RxDropped: 12, TxDropped: 1, RxErrors: 3, TxErrors: 0},
 			{Name: "br0", OperState: "up", SpeedMbps: 1000, RxBytes: 55000, TxBytes: 120000},
 		},
 	})
@@ -361,14 +391,51 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 	if math.Abs(ov.Host.CPUPct-25.0) > 1e-6 || math.Abs(ov.Host.MemPct-50.0) > 1e-6 {
 		t.Errorf("host cpu/mem = (%v%%, %v%%), want (25%%, 50%%)", ov.Host.CPUPct, ov.Host.MemPct)
 	}
+	if !ov.EBPF.Active || !ov.Host.EBPFActive {
+		t.Errorf("expected eBPF active in overview & host: %+v", ov.EBPF)
+	}
+	if ov.Host.TempC == nil || math.Abs(*ov.Host.TempC-52.5) > 1e-6 {
+		t.Errorf("host TempC = %v, want 52.5", ov.Host.TempC)
+	}
+	if math.Abs(ov.Host.ConntrackPct-25.0) > 1e-6 || math.Abs(ov.Host.TCPRetransPS-2.0) > 1e-6 {
+		t.Errorf("conntrackPct=%v tcpRetransPS=%v, want (25, 2)", ov.Host.ConntrackPct, ov.Host.TCPRetransPS)
+	}
+	if len(ov.Protocols) != 2 || ov.Protocols[0].Protocol != "HTTPS" || ov.Protocols[1].Protocol != "QUIC" {
+		t.Errorf("unexpected protocol breakdown: %+v", ov.Protocols)
+	}
+	if len(ov.Host.KernelDrops) != 1 || ov.Host.KernelDrops[0].Reason != "netfilter_drop" || math.Abs(ov.Host.KernelDrops[0].DropsPS-2.0) > 1e-6 {
+		t.Errorf("unexpected kernel drops: %+v", ov.Host.KernelDrops)
+	}
 
-	// Verify TSDB persistence via QuerySeries
+	// Verify TSDB persistence across device, thermal, kernel drops, switch port, and Wi-Fi RSSI series.
 	pts, err := svc.QuerySeries(ctx, metrics.Resolution10s, metrics.SeriesDeviceRxBps, "dev-desktop", t0, t1.Add(time.Second))
 	if err != nil {
 		t.Fatalf("QuerySeries: %v", err)
 	}
 	if len(pts) != 2 || math.Abs(pts[1].Value-12000) > 1e-6 {
 		t.Errorf("QuerySeries device_rx_bps = %+v, want last value 12000", pts)
+	}
+	for _, check := range []struct {
+		series string
+		label  string
+		want   float64
+	}{
+		{metrics.SeriesHostTempC, "", 52.5},
+		{metrics.SeriesConntrackPct, "", 25.0},
+		{metrics.SeriesTCPRetransPS, "", 2.0},
+		{metrics.SeriesKernelDropsPS, "netfilter_drop", 2.0},
+		{metrics.SeriesIfaceRxDropsPS, "eth1", 1.0},
+		{metrics.SeriesDNSCacheHitPct, "", 50.0},
+		{metrics.SeriesSwitchPortRxBps, "sw-1/port1", 500000},
+		{metrics.SeriesWiFiRSSIDbm, "aa:bb:cc:dd:ee:02", -58},
+	} {
+		got, err := svc.QuerySeries(ctx, metrics.Resolution10s, check.series, check.label, t0, t1.Add(time.Second))
+		if err != nil {
+			t.Fatalf("QuerySeries(%s,%s): %v", check.series, check.label, err)
+		}
+		if len(got) == 0 || math.Abs(got[len(got)-1].Value-check.want) > 1e-6 {
+			t.Errorf("QuerySeries(%s,%s) = %+v, want last %v", check.series, check.label, got, check.want)
+		}
 	}
 
 	// Verify EventTrafficSampled emitted on bus
@@ -381,13 +448,23 @@ func TestConntrackAttributionAndDNSCorrelation(t *testing.T) {
 		t.Fatal("timed out waiting for EventTrafficSampled")
 	}
 
-	// Verify Prometheus handler serves real collected stats
+	// Verify Prometheus handler serves real collected stats including eBPF, thermal, drops, SNMP & Wi-Fi
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	rec := httptest.NewRecorder()
 	svc.PrometheusHandler().ServeHTTP(rec, req)
 	body := rec.Body.String()
 	for _, substr := range []string{
 		"shepherd_up 1",
+		"shepherd_ebpf_active 1",
+		"shepherd_host_temperature_celsius 52.5",
+		"shepherd_conntrack_count 500",
+		"shepherd_conntrack_max 2000",
+		"shepherd_tcp_retrans_total 120",
+		`shepherd_interface_rx_dropped_total{interface="eth1"} 12`,
+		`shepherd_interface_rx_errors_total{interface="eth1"} 3`,
+		`shepherd_kernel_drops_total{reason="netfilter_drop"} 30`,
+		`shepherd_switch_port_rx_bps{node_id="sw-1",port="port1"} 500000`,
+		`shepherd_wifi_client_rssi_dbm{node_id="ap-1",mac="aa:bb:cc:dd:ee:02",ssid="Home5G",band="5GHz"} -58`,
 		`shepherd_device_rx_bytes_total{device_id="dev-desktop",hostname="desktop"} 20000`,
 		`shepherd_interface_rx_bytes_total{interface="eth1"} 120000`,
 		`shepherd_dhcp_pool_utilization_percent{network="lan",pool="dynamic"} 45`,
@@ -427,7 +504,27 @@ func TestLinuxHostReaderParsing(t *testing.T) {
 	write(filepath.Join(sysNet, "eth1", "statistics", "tx_bytes"), "7654321\n")
 	write(filepath.Join(sysNet, "eth1", "statistics", "rx_packets"), "1000\n")
 	write(filepath.Join(sysNet, "eth1", "statistics", "tx_packets"), "2000\n")
+	write(filepath.Join(sysNet, "eth1", "statistics", "rx_dropped"), "7\n")
+	write(filepath.Join(sysNet, "eth1", "statistics", "tx_dropped"), "3\n")
+	write(filepath.Join(sysNet, "eth1", "statistics", "rx_errors"), "2\n")
+	write(filepath.Join(sysNet, "eth1", "statistics", "tx_errors"), "1\n")
 	write(filepath.Join(sysNet, "lo", "statistics", "rx_bytes"), "999\n")
+
+	if err := os.MkdirAll(filepath.Join(root, "sys", "class", "thermal", "thermal_zone0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(root, "sys", "class", "thermal", "thermal_zone0", "temp"), "48500\n")
+
+	if err := os.MkdirAll(filepath.Join(procDir, "sys", "net", "netfilter"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(procDir, "sys", "net", "netfilter", "nf_conntrack_count"), "1742\n")
+	write(filepath.Join(procDir, "sys", "net", "netfilter", "nf_conntrack_max"), "262144\n")
+
+	if err := os.MkdirAll(filepath.Join(procDir, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(procDir, "net", "snmp"), "Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts\nTcp: 1 200 120000 -1 10 20 1 2 5 1000 900 42 0 3\n")
 
 	reader := &monitor.LinuxHostReader{
 		ProcRoot: procDir,
@@ -447,6 +544,12 @@ func TestLinuxHostReaderParsing(t *testing.T) {
 	if raw.Load1 != 0.75 || raw.Load5 != 0.50 || raw.Load15 != 0.25 || raw.UptimeSec != 86400 {
 		t.Errorf("Load/Uptime unexpected: %+v", raw)
 	}
+	if raw.TempC == nil || math.Abs(*raw.TempC-48.5) > 1e-6 {
+		t.Errorf("TempC = %v, want 48.5", raw.TempC)
+	}
+	if raw.ConntrackCount != 1742 || raw.ConntrackMax != 262144 || raw.TCPRetrans != 42 {
+		t.Errorf("Conntrack/TCP = (%d/%d, retrans=%d), want (1742/262144, 42)", raw.ConntrackCount, raw.ConntrackMax, raw.TCPRetrans)
+	}
 	if raw.DiskTotalBytes == 0 {
 		t.Errorf("DiskTotalBytes should be > 0 from statfs")
 	}
@@ -454,7 +557,8 @@ func TestLinuxHostReaderParsing(t *testing.T) {
 	if len(raw.Interfaces) != 1 || raw.Interfaces[0].Name != "eth1" {
 		t.Fatalf("Interfaces = %+v, want only eth1", raw.Interfaces)
 	}
-	if raw.Interfaces[0].SpeedMbps != 2500 || raw.Interfaces[0].OperState != "up" || raw.Interfaces[0].RxBytes != 1234567 {
+	if raw.Interfaces[0].SpeedMbps != 2500 || raw.Interfaces[0].OperState != "up" || raw.Interfaces[0].RxBytes != 1234567 ||
+		raw.Interfaces[0].RxDropped != 7 || raw.Interfaces[0].TxDropped != 3 || raw.Interfaces[0].RxErrors != 2 || raw.Interfaces[0].TxErrors != 1 {
 		t.Errorf("eth1 stats = %+v", raw.Interfaces[0])
 	}
 }
@@ -558,12 +662,12 @@ func TestWANProberAndHealthTracking(t *testing.T) {
 	}
 }
 
-func TestInboundDNATAndLifecycleStartStop(t *testing.T) {
+func TestLANToLANFlowAndLifecycleStartStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	st, reg, evBus := setupMonitorEnv(t)
 
-	ct := &scriptedConntrack{}
+	flows := &scriptedFlows{}
 	hr := &scriptedHost{}
 	wp := &scriptedWAN{}
 	wp.Set(monitor.WANProbeResult{Up: true, LatencyMs: 5, IPv4: "203.0.113.1"})
@@ -572,55 +676,50 @@ func TestInboundDNATAndLifecycleStartStop(t *testing.T) {
 		Registry:         reg,
 		Stores:           st,
 		Bus:              evBus,
-		Conntrack:        ct,
+		Flows:            flows,
 		Host:             hr,
 		WAN:              wp,
 		TrafficInterval:  50 * time.Millisecond,
 		WANProbeInterval: 50 * time.Millisecond,
 	})
 
-	// DNAT inbound flow from external client 198.51.100.77 -> WAN 203.0.113.1:8443 -> LAN desktop 192.168.1.10:443
+	// Reverse-direction flow (remote -> LAN desktop on post-DNAT LAN interface)
 	t0 := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
-	ct.Set([]monitor.ConntrackEntry{
+	flows.Set([]monitor.FlowSnapshot{
 		{
 			Family: 4, Protocol: 6,
-			OrigSrcIP: "198.51.100.77", OrigSrcPort: 54321,
-			OrigDstIP: "203.0.113.1", OrigDstPort: 8443,
-			OrigBytes: 1000, OrigPackets: 5,
-			ReplySrcIP: "192.168.1.10", ReplySrcPort: 443,
-			ReplyDstIP: "198.51.100.77", ReplyDstPort: 54321,
-			ReplyBytes: 4000, ReplyPackets: 10,
+			SrcIP: "198.51.100.77", SrcPort: 54321,
+			DstIP: "192.168.1.10", DstPort: 443,
+			TxBytes: 1000, TxPackets: 5,
+			RxBytes: 4000, RxPackets: 10,
 		},
 	})
 	if err := svc.SampleTraffic(ctx, t0); err != nil {
 		t.Fatal(err)
 	}
-	ct.Set([]monitor.ConntrackEntry{
+	flows.Set([]monitor.FlowSnapshot{
 		{
 			Family: 4, Protocol: 6,
-			OrigSrcIP: "198.51.100.77", OrigSrcPort: 54321,
-			OrigDstIP: "203.0.113.1", OrigDstPort: 8443,
-			OrigBytes: 3000, OrigPackets: 15,
-			ReplySrcIP: "192.168.1.10", ReplySrcPort: 443,
-			ReplyDstIP: "198.51.100.77", ReplyDstPort: 54321,
-			ReplyBytes: 14000, ReplyPackets: 35,
+			SrcIP: "198.51.100.77", SrcPort: 54321,
+			DstIP: "192.168.1.10", DstPort: 443,
+			TxBytes: 3000, TxPackets: 15,
+			RxBytes: 14000, RxPackets: 35,
 		},
 	})
 	if err := svc.SampleTraffic(ctx, t0.Add(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	// Inbound: Orig delta (+2000B) = Rx (1600 bps), Reply delta (+10000B) = Tx (8000 bps)
 	// Lookup must use canonical device ID (hostname fallback is not supported).
 	if stale := svc.DeviceFlows("desktop"); len(stale) != 0 {
 		t.Fatalf("expected hostname lookup to return empty, got %+v", stale)
 	}
-	flows := svc.DeviceFlows("dev-desktop")
-	if len(flows) != 1 {
-		t.Fatalf("expected 1 DNAT inbound flow for desktop, got %+v", flows)
+	devFlows := svc.DeviceFlows("dev-desktop")
+	if len(devFlows) != 1 {
+		t.Fatalf("expected 1 flow for desktop, got %+v", devFlows)
 	}
-	if math.Abs(flows[0].RxBps-1600) > 1e-6 || math.Abs(flows[0].TxBps-8000) > 1e-6 {
-		t.Errorf("DNAT inbound bps = (rx=%v, tx=%v), want (1600, 8000)", flows[0].RxBps, flows[0].TxBps)
+	if math.Abs(devFlows[0].RxBps-1600) > 1e-6 || math.Abs(devFlows[0].TxBps-8000) > 1e-6 {
+		t.Errorf("reversed flow bps = (rx=%v, tx=%v), want (1600, 8000)", devFlows[0].RxBps, devFlows[0].TxBps)
 	}
 
 	// Exercise Start / Stop concurrency safely under -race
@@ -630,106 +729,40 @@ func TestInboundDNATAndLifecycleStartStop(t *testing.T) {
 	svc.Stop() // idempotent
 }
 
-func TestConntrackAccountingDetection(t *testing.T) {
+func TestConntrackPressureAndEBPFErrorWarnings(t *testing.T) {
 	ctx := context.Background()
 	st, reg, evBus := setupMonitorEnv(t)
 
-	root := t.TempDir()
-	procDir := filepath.Join(root, "proc")
-	netfilterDir := filepath.Join(procDir, "sys", "net", "netfilter")
-	if err := os.MkdirAll(netfilterDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	acctPath := filepath.Join(netfilterDir, "nf_conntrack_acct")
-
-	reader := &monitor.LinuxHostReader{
-		ProcRoot: procDir,
-		SysRoot:  filepath.Join(root, "sys"),
-		DiskPath: root,
-	}
+	hr := &scriptedHost{}
+	hr.Set(monitor.RawHostStats{
+		ConntrackCount: 900,
+		ConntrackMax:   1000,
+	})
 	svc := monitor.NewService(monitor.Options{
-		Registry:  reg,
-		Stores:    st,
-		Bus:       evBus,
-		Conntrack: &scriptedConntrack{},
-		Host:      reader,
-		WAN:       &scriptedWAN{},
+		Registry: reg,
+		Stores:   st,
+		Bus:      evBus,
+		Flows:    &scriptedFlows{},
+		Host:     hr,
+		WAN:      &scriptedWAN{},
+		EBPFStatusFunc: func() monitor.EBPFStatus {
+			return monitor.EBPFStatus{Active: false, Error: "operation not permitted"}
+		},
 	})
 
 	t0 := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
-
-	// 1. When nf_conntrack_acct is absent, field is nil and omitted with no warning.
 	if err := svc.SampleTraffic(ctx, t0); err != nil {
-		t.Fatalf("SampleTraffic (absent): %v", err)
+		t.Fatalf("SampleTraffic: %v", err)
 	}
-	hostSnap := svc.HostHealth()
-	ovSnap := svc.Overview()
-	if hostSnap.ConntrackAccountingEnabled != nil || len(hostSnap.Warnings) != 0 {
-		t.Fatalf("absent file: got host acct=%v warnings=%v, want nil / empty", hostSnap.ConntrackAccountingEnabled, hostSnap.Warnings)
+	ov := svc.Overview()
+	if len(ov.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings (ebpf + conntrack pressure), got %v", ov.Warnings)
 	}
-	if ovSnap.ConntrackAccountingEnabled != nil || len(ovSnap.Warnings) != 0 {
-		t.Fatalf("absent file: got overview acct=%v warnings=%v, want nil / empty", ovSnap.ConntrackAccountingEnabled, ovSnap.Warnings)
-	}
-
-	// 2. When nf_conntrack_acct == "0", ConntrackAccountingEnabled=false and actionable warning is emitted.
-	if err := os.WriteFile(acctPath, []byte("0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.SampleTraffic(ctx, t0.Add(10*time.Second)); err != nil {
-		t.Fatalf("SampleTraffic (0): %v", err)
-	}
-	const wantWarning = "net.netfilter.nf_conntrack_acct is 0 — per-device traffic byte counters require running 'sysctl -w net.netfilter.nf_conntrack_acct=1' (and persisting in /etc/sysctl.d/99-shepherd.conf)"
-
-	hostSnap = svc.HostHealth()
-	ovSnap = svc.Overview()
-	if hostSnap.ConntrackAccountingEnabled == nil || *hostSnap.ConntrackAccountingEnabled {
-		t.Fatalf("acct=0: host ConntrackAccountingEnabled = %v, want false", hostSnap.ConntrackAccountingEnabled)
-	}
-	if len(hostSnap.Warnings) != 1 || hostSnap.Warnings[0] != wantWarning {
-		t.Fatalf("acct=0: host warnings = %q, want [%q]", hostSnap.Warnings, wantWarning)
-	}
-	if ovSnap.ConntrackAccountingEnabled == nil || *ovSnap.ConntrackAccountingEnabled {
-		t.Fatalf("acct=0: overview ConntrackAccountingEnabled = %v, want false", ovSnap.ConntrackAccountingEnabled)
-	}
-	if len(ovSnap.Warnings) != 1 || ovSnap.Warnings[0] != wantWarning {
-		t.Fatalf("acct=0: overview warnings = %q, want [%q]", ovSnap.Warnings, wantWarning)
-	}
-
-	rawJSON, err := json.Marshal(ovSnap)
+	rawJSON, err := json.Marshal(ov)
 	if err != nil {
 		t.Fatalf("marshal overview: %v", err)
 	}
-	if !strings.Contains(string(rawJSON), `"conntrack_accounting_enabled":false`) {
-		t.Errorf("overview JSON missing conntrack_accounting_enabled:false: %s", string(rawJSON))
-	}
-
-	// 3. When nf_conntrack_acct == "1", ConntrackAccountingEnabled=true with no warnings.
-	if err := os.WriteFile(acctPath, []byte("1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.SampleTraffic(ctx, t0.Add(20*time.Second)); err != nil {
-		t.Fatalf("SampleTraffic (1): %v", err)
-	}
-	hostSnap = svc.HostHealth()
-	ovSnap = svc.Overview()
-	if hostSnap.ConntrackAccountingEnabled == nil || !*hostSnap.ConntrackAccountingEnabled {
-		t.Fatalf("acct=1: host ConntrackAccountingEnabled = %v, want true", hostSnap.ConntrackAccountingEnabled)
-	}
-	if len(hostSnap.Warnings) != 0 {
-		t.Fatalf("acct=1: host warnings = %v, want empty", hostSnap.Warnings)
-	}
-	if ovSnap.ConntrackAccountingEnabled == nil || !*ovSnap.ConntrackAccountingEnabled {
-		t.Fatalf("acct=1: overview ConntrackAccountingEnabled = %v, want true", ovSnap.ConntrackAccountingEnabled)
-	}
-	if len(ovSnap.Warnings) != 0 {
-		t.Fatalf("acct=1: overview warnings = %v, want empty", ovSnap.Warnings)
-	}
-
-	rawJSON, err = json.Marshal(ovSnap)
-	if err != nil {
-		t.Fatalf("marshal overview: %v", err)
-	}
-	if !strings.Contains(string(rawJSON), `"conntrack_accounting_enabled":true`) || strings.Contains(string(rawJSON), `"warnings"`) {
-		t.Errorf("acct=1 overview JSON unexpected: %s", string(rawJSON))
+	if !strings.Contains(string(rawJSON), `"ebpf_active":false`) || !strings.Contains(string(rawJSON), `"conntrack_pct":90`) {
+		t.Errorf("overview JSON missing expected fields: %s", string(rawJSON))
 	}
 }

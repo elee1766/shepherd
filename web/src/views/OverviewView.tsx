@@ -285,13 +285,6 @@ export function OverviewView() {
     }
     for (const w of overview?.warnings || []) pushUnique(w)
     for (const w of host?.warnings || []) pushUnique(w)
-    const conntrackDisabled =
-      overview?.conntrack_accounting_enabled === false || host?.conntrack_accounting_enabled === false
-    if (conntrackDisabled && !out.some((w) => w.toLowerCase().includes('conntrack'))) {
-      pushUnique(
-        'Conntrack byte accounting is disabled (net.netfilter.nf_conntrack_acct = 0). Per-device bandwidth and flow byte counters will stay at 0 until enabled via: sysctl -w net.netfilter.nf_conntrack_acct=1',
-      )
-    }
     return out
   }, [overview, host])
 

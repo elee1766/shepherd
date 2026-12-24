@@ -29,10 +29,10 @@ output_log="${SHEPHERD_LOG_FILE}"
 error_log="${SHEPHERD_ERR_FILE}"
 
 # Grant minimal ambient capabilities so Shepherd runs unprivileged while binding
-# DNS (53/853), DHCPv4/v6 (67/547), ICMPv6 RA raw sockets, and reading netlink/conntrack.
+# DNS (53/853), DHCPv4/v6 (67/547), ICMPv6 RA raw sockets, and attaching eBPF TCX + kfree_skb.
 # Also set file caps on the binary after upgrades so child re-exec preserves them:
-#   setcap cap_net_bind_service,cap_net_raw,cap_net_admin+ep /usr/local/bin/shepherd
-capabilities="^cap_net_bind_service,^cap_net_raw,^cap_net_admin"
+#   setcap cap_net_bind_service,cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon+ep /usr/local/bin/shepherd
+capabilities="^cap_net_bind_service,^cap_net_raw,^cap_net_admin,^cap_bpf,^cap_perfmon"
 
 extra_commands="checkconfig"
 extra_started_commands="reload upgrade"

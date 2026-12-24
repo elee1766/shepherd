@@ -27,6 +27,7 @@ import (
 	"github.com/elee1766/shepherd/pkg/dataplane/dhcp6"
 	"github.com/elee1766/shepherd/pkg/dataplane/discovery"
 	sdns "github.com/elee1766/shepherd/pkg/dataplane/dns"
+	sebpf "github.com/elee1766/shepherd/pkg/dataplane/ebpf"
 	"github.com/elee1766/shepherd/pkg/dataplane/ra"
 	"github.com/elee1766/shepherd/pkg/storage/store"
 	"github.com/elee1766/shepherd/pkg/storage/tsdb"
@@ -175,6 +176,7 @@ func newUpgradeManager(
 var dataplaneModule = fx.Module("dataplane",
 	fx.Provide(
 		newDiscoveryService,
+		newEBPFCollector,
 		newDHCP4Server,
 		newDHCP6Server,
 		newRADaemon,
@@ -213,6 +215,10 @@ func (c *dhcpCoordinator) RAStatus() []ra.InterfaceStatus           { return c.r
 
 func newDiscoveryService(reg *registry.Manager, stores *store.Stores, evBus *bus.Bus, logger *slog.Logger) *discovery.Service {
 	return discovery.NewService(reg, stores, evBus, logger)
+}
+
+func newEBPFCollector(logger *slog.Logger) *sebpf.Collector {
+	return sebpf.NewCollector(sebpf.Options{Logger: logger})
 }
 
 func newDHCP4Server(
@@ -274,6 +280,7 @@ func startDataplane(
 	upgMgr *lifecycle.UpgradeManager,
 	drainer *drainRegistry,
 	disc *discovery.Service,
+	ebpfCol *sebpf.Collector,
 	d4 *dhcp4.Server,
 	d6 *dhcp6.Server,
 	rad *ra.Daemon,
@@ -286,6 +293,7 @@ func startDataplane(
 		rad.Stop()
 		d6.Stop()
 		d4.Stop()
+		_ = ebpfCol.Close()
 		_ = dnsSrv.Stop(drainCtx)
 		return nil
 	})
@@ -293,8 +301,24 @@ func startDataplane(
 	var (
 		runCancel context.CancelFunc
 		unsubPfx  func()
+		unsubCfg  func()
 		wg        sync.WaitGroup
 	)
+
+	lanIfaces := func() []string {
+		st, _ := reg.State()
+		seen := make(map[string]struct{})
+		var ifaces []string
+		for _, n := range st.Networks {
+			if n.Enabled && n.Interface != "" {
+				if _, ok := seen[n.Interface]; !ok {
+					seen[n.Interface] = struct{}{}
+					ifaces = append(ifaces, n.Interface)
+				}
+			}
+		}
+		return ifaces
+	}
 
 	lc.Append(fx.Hook{
 		OnStart: func(startCtx context.Context) error {
@@ -324,6 +348,29 @@ func startDataplane(
 
 			dnsSrv.StartBackground(runCtx)
 			if !opts.DisableDataplane {
+				if err := ebpfCol.Start(runCtx, lanIfaces()); err != nil {
+					logger.Warn("ebpf traffic collector unavailable", "err", err)
+				}
+				cfgCh, unsubC := evBus.Subscribe(bus.EventConfigApplied, bus.EventConfigRolledBack)
+				unsubCfg = unsubC
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-runCtx.Done():
+							return
+						case _, ok := <-cfgCh:
+							if !ok {
+								return
+							}
+							if err := ebpfCol.SetInterfaces(lanIfaces()); err != nil {
+								logger.Warn("ebpf interface sync failed", "err", err)
+							}
+						}
+					}
+				}()
+
 				if err := bindDNSListeners(startCtx, runCtx, reg, upgMgr, dnsSrv, logger); err != nil {
 					logger.Warn("dns listeners failed to bind", "err", err)
 				}
@@ -345,12 +392,16 @@ func startDataplane(
 			if unsubPfx != nil {
 				unsubPfx()
 			}
+			if unsubCfg != nil {
+				unsubCfg()
+			}
 			wg.Wait()
 
 			rad.Stop()
 			d6.Stop()
 			d4.Stop()
 			disc.Stop()
+			_ = ebpfCol.Close()
 			_ = dnsSrv.Stop(stopCtx)
 			return nil
 		},
@@ -447,24 +498,79 @@ func newTSDB(lc fx.Lifecycle, engine *tsdb.Engine, logger *slog.Logger) *metrics
 	return t
 }
 
+type ebpfMonitorAdapter struct {
+	col *sebpf.Collector
+}
+
+func (a ebpfMonitorAdapter) ReadFlows(ctx context.Context) ([]monitor.FlowSnapshot, error) {
+	raw, err := a.col.ReadFlows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]monitor.FlowSnapshot, len(raw))
+	for i, f := range raw {
+		out[i] = monitor.FlowSnapshot{
+			Family:    f.Family,
+			Protocol:  f.Protocol,
+			SrcIP:     f.SrcIP,
+			SrcPort:   f.SrcPort,
+			DstIP:     f.DstIP,
+			DstPort:   f.DstPort,
+			RxBytes:   f.RxBytes,
+			TxBytes:   f.TxBytes,
+			RxPackets: f.RxPackets,
+			TxPackets: f.TxPackets,
+		}
+	}
+	return out, nil
+}
+
+func (a ebpfMonitorAdapter) ReadDrops(ctx context.Context) ([]monitor.KernelDropStat, error) {
+	raw, err := a.col.ReadDrops(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]monitor.KernelDropStat, len(raw))
+	for i, d := range raw {
+		out[i] = monitor.KernelDropStat{
+			Reason: d.Reason,
+			Count:  d.Count,
+		}
+	}
+	return out, nil
+}
+
 func newMonitorService(
 	lc fx.Lifecycle,
 	reg *registry.Manager,
 	stores *store.Stores,
 	evBus *bus.Bus,
 	tsdb *metrics.TSDB,
+	ebpfCol *sebpf.Collector,
 	dnsSrv *sdns.Server,
 	d4 *dhcp4.Server,
 	disc *discovery.Service,
 	logger *slog.Logger,
 ) *monitor.Service {
+	ebpfAdapter := ebpfMonitorAdapter{col: ebpfCol}
 	monSvc := monitor.NewService(monitor.Options{
 		Registry:     reg,
 		Stores:       stores,
 		Bus:          evBus,
 		TSDB:         tsdb,
 		Logger:       logger,
+		Flows:        ebpfAdapter,
+		Drops:        ebpfAdapter,
 		DomainLookup: dnsSrv.LookupDomainForIP,
+		EBPFStatusFunc: func() monitor.EBPFStatus {
+			st := ebpfCol.Status()
+			return monitor.EBPFStatus{
+				Active:          st.Active,
+				Interfaces:      st.Interfaces,
+				DropTraceActive: st.DropTraceActive,
+				Error:           st.Error,
+			}
+		},
 		DNSSummaryFunc: func() monitor.DNSSummary {
 			snap := dnsSrv.Stats()
 			ups := make([]monitor.DNSUpstreamSummary, 0, len(snap.Upstreams))
@@ -602,6 +708,35 @@ func newTopologyEngine(
 			return false, "", "", ""
 		}),
 	)
+
+	monSvc.SetInfraTelemetryFunc(func() monitor.InfraTelemetrySnapshot {
+		snap := topoEng.TelemetrySnapshot()
+		out := monitor.InfraTelemetrySnapshot{
+			SwitchPorts: make([]monitor.SwitchPortTelemetry, len(snap.SwitchPorts)),
+			WiFiClients: make([]monitor.WiFiClientTelemetry, len(snap.WiFiClients)),
+		}
+		for i, sp := range snap.SwitchPorts {
+			out.SwitchPorts[i] = monitor.SwitchPortTelemetry{
+				NodeID:    sp.NodeID,
+				NodeName:  sp.NodeName,
+				PortName:  sp.PortName,
+				OperUp:    sp.OperUp,
+				SpeedMbps: sp.SpeedMbps,
+				RxBps:     sp.RxBps,
+				TxBps:     sp.TxBps,
+			}
+		}
+		for i, wc := range snap.WiFiClients {
+			out.WiFiClients[i] = monitor.WiFiClientTelemetry{
+				NodeID: wc.NodeID,
+				MAC:    wc.MAC,
+				SSID:   wc.SSID,
+				Band:   wc.Band,
+				RSSI:   wc.RSSI,
+			}
+		}
+		return out
+	})
 
 	var cancel context.CancelFunc
 	lc.Append(fx.Hook{

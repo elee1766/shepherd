@@ -4,9 +4,12 @@ MODULE := github.com/elee1766/shepherd
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build build-import build-alpine build-import-alpine openapi web-build test test-short vet check clean
+.PHONY: all ebpf build build-import build-alpine build-alpine-duckdb build-import-alpine openapi web-build test test-short vet check clean
 
 all: web-build build build-import
+
+ebpf:
+	go generate ./pkg/dataplane/ebpf
 
 openapi:
 	go run ./cmd/shepherd openapi -o openapi.json
@@ -25,6 +28,10 @@ build-import:
 
 build-alpine: web-build
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-amd64 ./cmd/shepherd
+
+# Run inside an Alpine (musl) container with `apk add build-base duckdb duckdb-dev`
+build-alpine-duckdb: web-build
+	CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -tags=duckdb_use_lib -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-amd64 ./cmd/shepherd
 
 build-import-alpine:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(IMPORT_BINARY)-linux-amd64 ./cmd/shepherd-import

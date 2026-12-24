@@ -1769,6 +1769,12 @@ export interface components {
             online: boolean;
             vendor?: string;
         };
+        EBPFStatus: {
+            active: boolean;
+            drop_trace_active: boolean;
+            error?: string;
+            interfaces?: string[];
+        };
         ErrorDetail: {
             /** @description Where the error occurred, e.g. 'body.items[3].tags' or 'path.thing-id' */
             location?: string;
@@ -1890,7 +1896,12 @@ export interface components {
             version: string;
         };
         HostHealthSnapshot: {
-            conntrack_accounting_enabled?: boolean;
+            /** Format: int64 */
+            conntrack_count?: number;
+            /** Format: int64 */
+            conntrack_max?: number;
+            /** Format: double */
+            conntrack_pct?: number;
             /** Format: double */
             cpu_pct: number;
             /** Format: double */
@@ -1899,7 +1910,9 @@ export interface components {
             disk_total_bytes: number;
             /** Format: int64 */
             disk_used_bytes: number;
+            ebpf_active: boolean;
             interfaces: components["schemas"]["InterfaceStats"][];
+            kernel_drops?: components["schemas"]["KernelDropStat"][];
             /** Format: double */
             load1: number;
             /** Format: double */
@@ -1914,6 +1927,12 @@ export interface components {
             mem_used_bytes: number;
             /** Format: date-time */
             sampled_at: string;
+            /** Format: int64 */
+            tcp_retrans?: number;
+            /** Format: double */
+            tcp_retrans_ps?: number;
+            /** Format: double */
+            temp_c?: number;
             /** Format: int64 */
             uptime_sec: number;
             warnings?: string[];
@@ -1955,6 +1974,12 @@ export interface components {
             /** Format: int64 */
             rx_bytes: number;
             /** Format: int64 */
+            rx_dropped: number;
+            /** Format: double */
+            rx_drops_ps?: number;
+            /** Format: int64 */
+            rx_errors: number;
+            /** Format: int64 */
             rx_packets: number;
             /** Format: int64 */
             speed_mbps: number;
@@ -1962,6 +1987,12 @@ export interface components {
             tx_bps: number;
             /** Format: int64 */
             tx_bytes: number;
+            /** Format: int64 */
+            tx_dropped: number;
+            /** Format: double */
+            tx_drops_ps?: number;
+            /** Format: int64 */
+            tx_errors: number;
             /** Format: int64 */
             tx_packets: number;
         };
@@ -1980,6 +2011,13 @@ export interface components {
             network_id: string;
             other_config_flag: boolean;
             rdnss?: string;
+        };
+        KernelDropStat: {
+            /** Format: int64 */
+            count: number;
+            /** Format: double */
+            drops_ps?: number;
+            reason: string;
         };
         Lease: {
             /** Format: date-time */
@@ -2058,11 +2096,12 @@ export interface components {
             active_clients: number;
             /** Format: int64 */
             active_flows: number;
-            conntrack_accounting_enabled?: boolean;
             /** Format: int64 */
             db_size_bytes: number;
             dns: components["schemas"]["DNSSummary"];
+            ebpf: components["schemas"]["EBPFStatus"];
             host: components["schemas"]["HostHealthSnapshot"];
+            protocols?: components["schemas"]["ProtocolTrafficStat"][];
             /** Format: int64 */
             total_devices: number;
             /** Format: double */
@@ -2125,6 +2164,19 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
             validation_errors?: string[];
+        };
+        ProtocolTrafficStat: {
+            /** Format: int64 */
+            flows: number;
+            protocol: string;
+            /** Format: double */
+            rx_bps: number;
+            /** Format: int64 */
+            rx_bytes: number;
+            /** Format: double */
+            tx_bps: number;
+            /** Format: int64 */
+            tx_bytes: number;
         };
         RankedCount: {
             /** Format: int64 */
