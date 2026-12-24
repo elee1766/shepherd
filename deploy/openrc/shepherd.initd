@@ -117,39 +117,34 @@ upgrade() {
 		return 1
 	}
 
-	# Wait for child to take over and parent to exit, then update pidfile atomically.
+	# Wait for the replacement child to complete MarkReady() (which atomically
+	# updates ${pidfile}) and for the old parent to finish draining and exit.
 	elapsed=0
-	new_pid=""
 	while [ "${elapsed}" -lt "${SHEPHERD_UPGRADE_TIMEOUT}" ]; do
-		new_pid=""
-		# Find any live `shepherd serve` process with a different PID than old_pid
-		for cand in $(pidof "$(basename "${SHEPHERD_BIN}")" 2>/dev/null); do
-			if [ "${cand}" != "${old_pid}" ] && kill -0 "${cand}" 2>/dev/null && \
-				tr '\0' '\n' < "/proc/${cand}/cmdline" 2>/dev/null | grep -qx "serve"; then
-				new_pid="${cand}"
-				break
+		cur_pid="$(cat "${pidfile}" 2>/dev/null)"
+		if [ -n "${cur_pid}" ] && [ "${cur_pid}" != "${old_pid}" ] && kill -0 "${cur_pid}" 2>/dev/null; then
+			if ! kill -0 "${old_pid}" 2>/dev/null; then
+				einfo "Upgraded ${name}: PID ${old_pid} -> ${cur_pid}"
+				eend 0
+				return 0
 			fi
-		done
-		if [ -n "${new_pid}" ] && kill -0 "${new_pid}" 2>/dev/null && ! kill -0 "${old_pid}" 2>/dev/null; then
-			printf '%s\n' "${new_pid}" > "${pidfile}.tmp" && mv -f "${pidfile}.tmp" "${pidfile}"
-			chown "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${pidfile}" 2>/dev/null || true
-			einfo "Upgraded ${name}: PID ${old_pid} -> ${new_pid}"
-			eend 0
-			return 0
 		fi
 		sleep 1
 		elapsed=$((elapsed + 1))
 	done
 
-	if [ -n "${new_pid}" ] && kill -0 "${new_pid}" 2>/dev/null; then
-		printf '%s\n' "${new_pid}" > "${pidfile}.tmp" && mv -f "${pidfile}.tmp" "${pidfile}"
-		chown "${SHEPHERD_USER}:${SHEPHERD_GROUP}" "${pidfile}" 2>/dev/null || true
-		ewarn "Child PID ${new_pid} is running; parent PID ${old_pid} still draining"
+	cur_pid="$(cat "${pidfile}" 2>/dev/null)"
+	if [ -n "${cur_pid}" ] && [ "${cur_pid}" != "${old_pid}" ] && kill -0 "${cur_pid}" 2>/dev/null; then
+		if ! kill -0 "${old_pid}" 2>/dev/null; then
+			einfo "Upgraded ${name}: PID ${old_pid} -> ${cur_pid}"
+		else
+			ewarn "Child PID ${cur_pid} is ready; parent PID ${old_pid} still draining"
+		fi
 		eend 0
 		return 0
 	fi
 
-	eerror "Zero-downtime upgrade timed out; check ${error_log} (parent PID ${old_pid} may still be serving)"
+	eerror "Zero-downtime upgrade timed out; check ${error_log} (pidfile holds '${cur_pid:-empty}', old PID ${old_pid})"
 	eend 1
 	return 1
 }

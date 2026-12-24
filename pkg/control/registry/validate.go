@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -44,7 +45,11 @@ func NormalizeAndValidate(st *model.DesiredState) ValidationErrors {
 	if st == nil {
 		return ValidationErrors{{Path: "$", Message: "state is nil"}}
 	}
+	rawReconcileInterval := st.Reconcile.IntervalSec
 	st.NormalizeSlices()
+	if rawReconcileInterval < 0 {
+		st.Reconcile.IntervalSec = rawReconcileInterval
+	}
 	var errs ValidationErrors
 	addErr := func(path, msg string) {
 		errs = append(errs, ValidationError{Path: path, Message: msg})
@@ -374,6 +379,9 @@ func validateReconcile(rc *model.ReconcileConfig, addErr func(path, msg string))
 	if rc.MinAutoApplyConfidence < 0 || rc.MinAutoApplyConfidence > 1 {
 		addErr("reconcile.min_auto_apply_confidence", "must be between 0.0 and 1.0")
 	}
+	if rc.IntervalSec < 0 || rc.IntervalSec > 86400 {
+		addErr("reconcile.interval_sec", "must be between 0 and 86400")
+	}
 	for kind, action := range rc.KindPolicies {
 		switch action {
 		case model.ReconcileActionRequireApproval, model.ReconcileActionAutoApply:
@@ -489,7 +497,37 @@ func validateDNS(d *model.DNSConfig, addErr func(path, msg string)) {
 		} else {
 			blIDs[b.ID] = struct{}{}
 		}
+		b.URL = strings.TrimSpace(b.URL)
+		if err := validateBlocklistURL(b.URL); err != nil {
+			addErr(p+".url", err.Error())
+		}
+		if b.RefreshIntervalHours < 0 {
+			addErr(p+".refresh_interval_hours", "must be >= 0")
+		}
 	}
+}
+
+func validateBlocklistURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("blocklist url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid blocklist url %q: %v", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		if strings.TrimSpace(u.Host) == "" {
+			return fmt.Errorf("blocklist url %q must include a host", raw)
+		}
+	case "file":
+		if strings.TrimSpace(u.Path) == "" {
+			return fmt.Errorf("file blocklist url %q must include a path", raw)
+		}
+	default:
+		return fmt.Errorf("blocklist url %q must use http, https, or file scheme", raw)
+	}
+	return nil
 }
 
 func validateDoHPath(p string) error {

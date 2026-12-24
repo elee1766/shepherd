@@ -1198,6 +1198,279 @@ func TestTopologyEngine_DoubleStartGuardAndLLDPConfigReconcile(t *testing.T) {
 	}
 }
 
+func TestSNMPPoll_APKindAliasesAndLLDPLocalChassisID(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. AP kind aliases ("access_point", "wifi") must poll OIDZyxelWLANStationTable.
+	for _, kind := range []string{"access_point", "wifi", "AP"} {
+		t.Run("kind_"+kind, func(t *testing.T) {
+			walker := newFakeSNMPWalker()
+			apNode := model.InfraNode{
+				ID:           "ap-alias",
+				Name:         "Office AP",
+				Kind:         kind,
+				Vendor:       "zyxel",
+				ManagementIP: "192.168.0.6",
+				SNMPEnabled:  true,
+			}
+			walker.setSubtree("ap-alias", OIDIfTable, []SNMPVar{
+				{OID: "1.3.6.1.2.1.2.2.1.2.1", Value: "eth0"},
+				{OID: "1.3.6.1.2.1.2.2.1.8.1", Value: 1},
+			})
+			walker.setSubtree("ap-alias", OIDZyxelWLANStationTable, []SNMPVar{
+				{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.2.1", Value: mustMACBytes("aa:bb:cc:dd:ee:44")},
+				{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.3.1", Value: "Office5G"},
+				{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.4.1", Value: -55},
+				{OID: "1.3.6.1.4.1.890.1.15.3.5.1.1.5.1", Value: "5GHz"},
+			})
+
+			res, err := PollInfraNode(ctx, walker, apNode)
+			if err != nil {
+				t.Fatalf("PollInfraNode(%s): %v", kind, err)
+			}
+			if len(res.WiFiClients) != 1 || res.WiFiClients[0].MAC != "aa:bb:cc:dd:ee:44" {
+				t.Fatalf("expected 1 WiFi client for kind %q, got %+v", kind, res.WiFiClients)
+			}
+		})
+	}
+
+	// 2. decodeSNMPChassisOrPort must not treat 6-byte ASCII local IDs (e.g. subtype 7 "core01") as binary MACs.
+	id, mac := decodeSNMPChassisOrPort(7, []byte("core01"), true)
+	if id != "core01" || mac != "" {
+		t.Errorf("subtype 7 []byte(\"core01\") = (%q, %q), want (\"core01\", \"\")", id, mac)
+	}
+	id, mac = decodeSNMPChassisOrPort(5, []byte("eth0.1"), false)
+	if id != "eth0.1" || mac != "" {
+		t.Errorf("port subtype 5 []byte(\"eth0.1\") = (%q, %q), want (\"eth0.1\", \"\")", id, mac)
+	}
+	id, mac = decodeSNMPChassisOrPort(7, []byte("AA:BB:CC:11:22:33"), true)
+	if id != "aa:bb:cc:11:22:33" || mac != "aa:bb:cc:11:22:33" {
+		t.Errorf("subtype 7 formatted MAC = (%q, %q), want aa:bb:cc:11:22:33", id, mac)
+	}
+	id, mac = decodeSNMPChassisOrPort(4, []byte{0xcc, 0x5d, 0x4e, 0x01, 0x02, 0x03}, true)
+	if id != "cc:5d:4e:01:02:03" || mac != "cc:5d:4e:01:02:03" {
+		t.Errorf("chassis subtype 4 binary MAC = (%q, %q), want cc:5d:4e:01:02:03", id, mac)
+	}
+	id, mac = decodeSNMPChassisOrPort(0, []byte{0xcc, 0x5d, 0x4e, 0x04, 0x05, 0x06}, true)
+	if id != "cc:5d:4e:04:05:06" || mac != "cc:5d:4e:04:05:06" {
+		t.Errorf("chassis subtype 0 binary MAC = (%q, %q), want cc:5d:4e:04:05:06", id, mac)
+	}
+	id, mac = decodeSNMPChassisOrPort(3, []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}, false)
+	if id != "00:11:22:33:44:55" || mac != "00:11:22:33:44:55" {
+		t.Errorf("port subtype 3 binary MAC = (%q, %q), want 00:11:22:33:44:55", id, mac)
+	}
+
+	// End-to-end check through parseLLDPRemTable via PollInfraNode.
+	walker := newFakeSNMPWalker()
+	swNode := model.InfraNode{ID: "sw-lldp", Name: "Edge Switch", Kind: "switch", ManagementIP: "192.168.0.7", SNMPEnabled: true}
+	walker.setSubtree("sw-lldp", OIDIfTable, []SNMPVar{
+		{OID: "1.3.6.1.2.1.2.2.1.2.1", Value: "gi1"},
+		{OID: "1.3.6.1.2.1.2.2.1.8.1", Value: 1},
+	})
+	walker.setSubtree("sw-lldp", OIDLLDPRemTable, []SNMPVar{
+		{OID: "1.0.8802.1.1.2.1.4.1.1.4.0.1.1", Value: 7}, // lldpRemChassisIdSubtype = local
+		{OID: "1.0.8802.1.1.2.1.4.1.1.5.0.1.1", Value: []byte("core01")},
+		{OID: "1.0.8802.1.1.2.1.4.1.1.6.0.1.1", Value: 5}, // lldpRemPortIdSubtype = interfaceName
+		{OID: "1.0.8802.1.1.2.1.4.1.1.7.0.1.1", Value: []byte("eth0.1")},
+		{OID: "1.0.8802.1.1.2.1.4.1.1.9.0.1.1", Value: "core01"},
+	})
+	res, err := PollInfraNode(ctx, walker, swNode)
+	if err != nil {
+		t.Fatalf("PollInfraNode(sw-lldp): %v", err)
+	}
+	if len(res.LLDPNeighbors) != 1 {
+		t.Fatalf("expected 1 LLDP neighbor, got %+v", res.LLDPNeighbors)
+	}
+	nb := res.LLDPNeighbors[0]
+	if nb.RemoteChassisID != "core01" || nb.RemoteChassisMAC != "" || nb.RemotePortID != "eth0.1" {
+		t.Errorf("unexpected decoded LLDP neighbor: %+v", nb)
+	}
+}
+
+func TestTopologyEngine_DisableSNMPClearsStalePollState(t *testing.T) {
+	ctx := context.Background()
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{
+		{ID: "lan", Name: "LAN", Interface: "eth3", Enabled: true, IPv4CIDR: "192.168.0.0/24", IPv4Gateway: "192.168.0.1"},
+	}
+	st.Topology.InfraNodes = []model.InfraNode{
+		{ID: "sw1", Name: "Zyxel SW", Kind: "switch", Vendor: "zyxel", ManagementIP: "192.168.0.2", ParentNodeID: "router", SNMPEnabled: true},
+	}
+
+	mgr, stores, evBus := openTopologyTestEnv(t, st)
+	walker := newFakeSNMPWalker()
+	walker.setSubtree("sw1", OIDIfTable, []SNMPVar{
+		{OID: "1.3.6.1.2.1.2.2.1.2.2", Value: "gi2"},
+		{OID: "1.3.6.1.2.1.2.2.1.8.2", Value: 1},
+	})
+	walker.setSubtree("sw1", OIDIfXTable, []SNMPVar{
+		{OID: "1.3.6.1.2.1.31.1.1.1.1.2", Value: "gi2"},
+		{OID: "1.3.6.1.2.1.31.1.1.1.15.2", Value: uint32(1000)},
+		{OID: "1.3.6.1.2.1.31.1.1.1.6.2", Value: uint64(1000)},
+		{OID: "1.3.6.1.2.1.31.1.1.1.10.2", Value: uint64(2000)},
+	})
+
+	eng := NewEngine(mgr, stores, evBus, WithSNMPWalker(walker))
+	if err := eng.TriggerPoll(ctx); err != nil {
+		t.Fatalf("first poll: %v", err)
+	}
+	eng.mu.Lock()
+	snap := eng.prevCounts["sw1:2"]
+	snap.at = snap.at.Add(-10 * time.Second)
+	eng.prevCounts["sw1:2"] = snap
+	eng.mu.Unlock()
+
+	walker.setSubtree("sw1", OIDIfXTable, []SNMPVar{
+		{OID: "1.3.6.1.2.1.31.1.1.1.1.2", Value: "gi2"},
+		{OID: "1.3.6.1.2.1.31.1.1.1.15.2", Value: uint32(1000)},
+		{OID: "1.3.6.1.2.1.31.1.1.1.6.2", Value: uint64(51_000)},
+		{OID: "1.3.6.1.2.1.31.1.1.1.10.2", Value: uint64(102_000)},
+	})
+	if err := eng.TriggerPoll(ctx); err != nil {
+		t.Fatalf("second poll: %v", err)
+	}
+	if ts := eng.TelemetrySnapshot(); len(ts.SwitchPorts) != 1 {
+		t.Fatalf("expected 1 switch port in telemetry snapshot while SNMP enabled, got %+v", ts.SwitchPorts)
+	}
+
+	// Disable SNMP on sw1 while keeping sw1 configured as an InfraNode.
+	if _, err := mgr.Mutate(ctx, "test", "disable snmp on sw1", func(s *model.DesiredState) error {
+		s.Topology.InfraNodes[0].SNMPEnabled = false
+		return nil
+	}); err != nil {
+		t.Fatalf("disable snmp: %v", err)
+	}
+	if err := eng.TriggerPoll(ctx); err != nil {
+		t.Fatalf("poll after snmp disable: %v", err)
+	}
+
+	eng.mu.RLock()
+	pollCount := len(eng.pollResults)
+	prevCount := len(eng.prevCounts)
+	rateCount := len(eng.portRates)
+	eng.mu.RUnlock()
+	if pollCount != 0 || prevCount != 0 || rateCount != 0 {
+		t.Fatalf("expected stale SNMP maps cleared after disabling SNMP, got pollResults=%d prevCounts=%d portRates=%d", pollCount, prevCount, rateCount)
+	}
+	if ts := eng.TelemetrySnapshot(); len(ts.SwitchPorts) != 0 {
+		t.Fatalf("expected empty switch ports in telemetry snapshot after disabling SNMP, got %+v", ts.SwitchPorts)
+	}
+}
+
+func TestLLDPListener_ReconcileClearsStaleNeighborsAndEdges(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Unit-level: Reconcile removes cached neighbors whose Interface is no longer in desired.
+	l := NewLLDPListener(nil, nil)
+	sw1MAC := net.HardwareAddr{0xcc, 0x5d, 0x4e, 0x11, 0x22, 0x33}
+	sw2MAC := net.HardwareAddr{0xcc, 0x5d, 0x4e, 0x44, 0x55, 0x66}
+	frame1 := buildLLDPEthernetFrame(sw1MAC, 0,
+		buildTLV(lldpTLVChassisID, append([]byte{4}, sw1MAC...)),
+		buildTLV(lldpTLVPortID, append([]byte{5}, []byte("gi1")...)),
+		buildTLV(lldpTLVTTL, []byte{0x00, 0x78}),
+		buildTLV(lldpTLVSysName, []byte("sw-eth3")),
+	)
+	frame2 := buildLLDPEthernetFrame(sw2MAC, 0,
+		buildTLV(lldpTLVChassisID, append([]byte{4}, sw2MAC...)),
+		buildTLV(lldpTLVPortID, append([]byte{5}, []byte("gi2")...)),
+		buildTLV(lldpTLVTTL, []byte{0x00, 0x78}),
+		buildTLV(lldpTLVSysName, []byte("sw-eth4")),
+	)
+	if _, err := l.InjectFrame("eth3", frame1); err != nil {
+		t.Fatalf("InjectFrame eth3: %v", err)
+	}
+	if _, err := l.InjectFrame("eth4", frame2); err != nil {
+		t.Fatalf("InjectFrame eth4: %v", err)
+	}
+	if got := l.Neighbors(); len(got) != 2 {
+		t.Fatalf("expected 2 cached LLDP neighbors, got %d", len(got))
+	}
+
+	// Remove eth3 from desired -> only eth4 neighbor remains.
+	l.Reconcile(ctx, []string{"eth4"})
+	got := l.Neighbors()
+	if len(got) != 1 || got[0].Interface != "eth4" {
+		t.Fatalf("expected only eth4 neighbor after removing eth3, got %+v", got)
+	}
+
+	// Disable LLDP (empty desired) -> all cached neighbors cleared.
+	l.Reconcile(ctx, nil)
+	if got := l.Neighbors(); len(got) != 0 {
+		t.Fatalf("expected 0 neighbors after Reconcile(nil), got %+v", got)
+	}
+
+	// 2. Engine-level: disabling LLDP clears stale LLDP edge from topology graph immediately.
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{
+		{ID: "lan", Name: "LAN", Interface: "eth3", Enabled: true, IPv4CIDR: "192.168.0.0/24", IPv4Gateway: "192.168.0.1"},
+	}
+	st.Topology = model.TopologyConfig{
+		LLDPEnabled:     true,
+		PollIntervalSec: 300,
+		InfraNodes: []model.InfraNode{
+			{ID: "sw1", Name: "zyxel-edge", Kind: "switch", Vendor: "zyxel", ManagementIP: "192.168.0.2"},
+		},
+	}
+
+	mgr, stores, evBus := openTopologyTestEnv(t, st)
+	eng := NewEngine(mgr, stores, evBus, WithSNMPWalker(newFakeSNMPWalker()))
+	evCh, unsub := evBus.Subscribe(bus.EventTopologyUpdated)
+	defer unsub()
+
+	eng.Start(ctx)
+	defer eng.Stop()
+
+	// Drain initial startup event.
+	select {
+	case <-evCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected initial EventTopologyUpdated")
+	}
+
+	edgeFrame := buildLLDPEthernetFrame(sw1MAC, 0,
+		buildTLV(lldpTLVChassisID, append([]byte{4}, sw1MAC...)),
+		buildTLV(lldpTLVPortID, append([]byte{5}, []byte("gi24")...)),
+		buildTLV(lldpTLVTTL, []byte{0x00, 0x78}),
+		buildTLV(lldpTLVSysName, []byte("zyxel-edge")),
+		buildMgmtAddrTLV(net.ParseIP("192.168.0.2")),
+	)
+	if _, err := eng.LLDPListener().InjectFrame("eth3", edgeFrame); err != nil {
+		t.Fatalf("InjectFrame: %v", err)
+	}
+	select {
+	case <-evCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected EventTopologyUpdated after InjectFrame")
+	}
+	assertSingleEdge(t, eng.CurrentGraph(), "infra:sw1", func(e GraphEdge) {
+		if e.SourceType != SourceLLDP || e.RemotePort != "gi24" {
+			t.Fatalf("expected LLDP edge to sw1, got %+v", e)
+		}
+	})
+
+	// Disable LLDP -> cached LLDP neighbor is cleared and graph edge drops SourceLLDP immediately.
+	if _, err := mgr.Mutate(ctx, "test", "disable lldp", func(s *model.DesiredState) error {
+		s.Topology.LLDPEnabled = false
+		return nil
+	}); err != nil {
+		t.Fatalf("disable lldp: %v", err)
+	}
+	select {
+	case <-evCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected EventTopologyUpdated after disabling LLDP")
+	}
+	if nbs := eng.LLDPListener().Neighbors(); len(nbs) != 0 {
+		t.Fatalf("expected cached LLDP neighbors cleared, got %+v", nbs)
+	}
+	assertSingleEdge(t, eng.CurrentGraph(), "infra:sw1", func(e GraphEdge) {
+		if e.SourceType == SourceLLDP {
+			t.Fatalf("expected stale LLDP edge cleared after disabling LLDP, got %+v", e)
+		}
+	})
+}
+
 // --- Graph Assertion Helpers ---
 
 func assertSingleEdge(t *testing.T, g *Graph, targetID string, check func(GraphEdge)) {

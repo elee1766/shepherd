@@ -239,6 +239,7 @@ function DeviceInspectorDrawer({
   networks,
   groupColorMap,
   pauses,
+  error,
   onClose,
   onError,
   onToast,
@@ -248,6 +249,7 @@ function DeviceInspectorDrawer({
   networks: Network[]
   groupColorMap: Map<string, string>
   pauses: DNSPause[]
+  error?: string | null
   onClose: () => void
   onError: (msg: string | null) => void
   onToast: (msg: string) => void
@@ -407,6 +409,7 @@ function DeviceInspectorDrawer({
     <InspectorDrawer
       open
       onClose={onClose}
+      error={error}
       widthClass="max-w-[520px]"
       title={row.name}
       subtitle={`${device.hostname} · ${device.id}`}
@@ -713,6 +716,7 @@ function DeviceInspectorDrawer({
               </div>
               <TimeSeriesChart
                 height={155}
+                resetKey={devChartRange}
                 formatValue={(v) => formatBps(v)}
                 emptyText={
                   devRxQ.isLoading || devTxQ.isLoading
@@ -1026,7 +1030,14 @@ function DeviceInspectorDrawer({
 
 export function ClientsView() {
   const params = useParams<{ id?: string }>()
-  const routeDeviceId = params.id ? decodeURIComponent(params.id) : null
+  const routeDeviceId = useMemo(() => {
+    if (!params.id) return null
+    try {
+      return decodeURIComponent(params.id)
+    } catch {
+      return params.id
+    }
+  }, [params.id])
 
   const [activeTab, setActiveTab] = useState<ClientsTab>('known')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
@@ -1414,6 +1425,7 @@ export function ClientsView() {
   }, [knownRows, routeDeviceId])
 
   const closeInspector = () => {
+    setError(null)
     navigateTo('/clients', { replace: true })
   }
 
@@ -1425,11 +1437,17 @@ export function ClientsView() {
   const [newCustomRulesText, setNewCustomRulesText] = useState('')
 
   const openAddDeviceModal = () => {
+    setError(null)
     setNewDev(emptyDevice())
     setNewMacsText('')
     setNewAliasesText('')
     setNewCustomRulesText('')
     setAddModalOpen(true)
+  }
+
+  const closeAddDeviceModal = () => {
+    setAddModalOpen(false)
+    setError(null)
   }
 
   // Promote Modal state
@@ -1446,6 +1464,7 @@ export function ClientsView() {
   })
 
   const openPromoteModal = (disc: DiscoveredDevice) => {
+    setError(null)
     const cleanHost = (disc.observed_hostname || '')
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, '-')
@@ -1463,6 +1482,11 @@ export function ClientsView() {
     })
   }
 
+  const closePromoteModal = () => {
+    setPromoteTarget(null)
+    setError(null)
+  }
+
   // Group Modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false)
   const [editingGroupOriginalName, setEditingGroupOriginalName] = useState<string | null>(null)
@@ -1470,12 +1494,14 @@ export function ClientsView() {
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<string | null>(null)
 
   const openAddGroup = () => {
+    setError(null)
     setEditingGroupOriginalName(null)
     setEditGroup(emptyGroup())
     setGroupModalOpen(true)
   }
 
   const openEditGroup = (g: DeviceGroup) => {
+    setError(null)
     setEditingGroupOriginalName(g.name)
     setEditGroup({
       name: g.name,
@@ -1488,6 +1514,11 @@ export function ClientsView() {
       },
     })
     setGroupModalOpen(true)
+  }
+
+  const closeGroupModal = () => {
+    setGroupModalOpen(false)
+    setError(null)
   }
 
   // Mutations
@@ -2008,7 +2039,10 @@ export function ClientsView() {
           emptyText={
             devicesQ.isLoading ? 'Loading known devices...' : 'No known devices match the current filter.'
           }
-          onRowClick={(row) => navigateTo(`/clients/${encodeURIComponent(row.id)}`)}
+          onRowClick={(row) => {
+            setError(null)
+            navigateTo(`/clients/${encodeURIComponent(row.id)}`)
+          }}
           getRowActive={(row) => inspectedRow?.id === row.id}
           toolbarRight={
             <>
@@ -2220,6 +2254,7 @@ export function ClientsView() {
           networks={networks}
           groupColorMap={groupColorMap}
           pauses={pauses}
+          error={error}
           onClose={closeInspector}
           onError={setError}
           onToast={showToast}
@@ -2229,7 +2264,8 @@ export function ClientsView() {
       {/* Add Known Device Modal */}
       <ModalDialog
         open={addModalOpen}
-        onClose={() => setAddModalOpen(false)}
+        onClose={closeAddDeviceModal}
+        error={error}
         title="Add Known Device"
         subtitle="Register a static or known client in Shepherd"
         maxWidth="max-w-xl"
@@ -2438,7 +2474,7 @@ export function ClientsView() {
           </label>
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button type="button" onClick={() => setAddModalOpen(false)} className="btn-secondary text-xs">
+            <button type="button" onClick={closeAddDeviceModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={createDeviceMutation.isPending} className="btn-primary text-xs">
@@ -2452,7 +2488,8 @@ export function ClientsView() {
       {/* Promote Unknown Device Modal */}
       <ModalDialog
         open={Boolean(promoteTarget)}
-        onClose={() => setPromoteTarget(null)}
+        onClose={closePromoteModal}
+        error={error}
         title="Promote to Known Device"
         subtitle={
           promoteTarget
@@ -2579,7 +2616,7 @@ export function ClientsView() {
           </label>
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button type="button" onClick={() => setPromoteTarget(null)} className="btn-secondary text-xs">
+            <button type="button" onClick={closePromoteModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={promoteMutation.isPending} className="btn-primary text-xs">
@@ -2593,7 +2630,8 @@ export function ClientsView() {
       {/* Add / Edit Device Group Modal */}
       <ModalDialog
         open={groupModalOpen}
-        onClose={() => setGroupModalOpen(false)}
+        onClose={closeGroupModal}
+        error={error}
         title={editingGroupOriginalName ? `Edit Group: ${editingGroupOriginalName}` : 'Add Device Group'}
         subtitle="Configure shared DNS blocking, upstream resolver override & firewall zone"
         maxWidth="max-w-md"
@@ -2694,7 +2732,7 @@ export function ClientsView() {
           </div>
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button type="button" onClick={() => setGroupModalOpen(false)} className="btn-secondary text-xs">
+            <button type="button" onClick={closeGroupModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={saveGroupMutation.isPending} className="btn-primary text-xs">

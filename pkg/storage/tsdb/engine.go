@@ -661,6 +661,29 @@ func (e *Engine) Close() error {
 	return firstErr
 }
 
+// CloseWithoutFlush closes WAL file handles without flushing head partitions or
+// rewriting/renaming head.wal. Used by a parent daemon shutting down after handing
+// off to a READY zero-downtime upgrade child so it never unlinks or replaces the
+// child's WAL.
+func (e *Engine) CloseWithoutFlush() error {
+	if e == nil {
+		return nil
+	}
+	var firstErr error
+	for _, res := range []string{Resolution10s, Resolution1m, Resolution1h} {
+		t, ok := e.tiers[res]
+		if !ok {
+			continue
+		}
+		t.mu.Lock()
+		if err := t.wal.close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		t.mu.Unlock()
+	}
+	return firstErr
+}
+
 func unixTimeUTC(sec int64) time.Time {
 	return time.Unix(sec, 0).UTC()
 }

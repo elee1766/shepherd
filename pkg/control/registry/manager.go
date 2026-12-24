@@ -89,6 +89,7 @@ func (m *Manager) Apply(ctx context.Context, candidate *model.DesiredState, acto
 	m.revisionID = rev.ID
 
 	m.unlinkRemovedDevices(ctx, prev, next)
+	m.linkCurrentDevices(ctx, prev, next)
 	m.emitStateEvents(prev, next, rev.ID, false)
 	return rev, diff, true, nil
 }
@@ -118,6 +119,7 @@ func (m *Manager) Rollback(ctx context.Context, targetRevID int64, actor string)
 	m.revisionID = rev.ID
 
 	m.unlinkRemovedDevices(ctx, prev, next)
+	m.linkCurrentDevices(ctx, prev, next)
 	m.emitStateEvents(prev, next, rev.ID, true)
 	return rev, diff, nil
 }
@@ -147,6 +149,7 @@ func (m *Manager) Mutate(ctx context.Context, actor, summary string, fn func(st 
 	m.revisionID = rev.ID
 
 	m.unlinkRemovedDevices(ctx, prev, next)
+	m.linkCurrentDevices(ctx, prev, next)
 	m.emitStateEvents(prev, next, rev.ID, false)
 	return rev, nil
 }
@@ -162,6 +165,26 @@ func (m *Manager) unlinkRemovedDevices(ctx context.Context, prev, next *model.De
 	for _, d := range prev.Devices {
 		if _, ok := nextIDs[d.ID]; !ok {
 			_ = m.stores.Telemetry.UnlinkDiscoveredDevice(ctx, d.ID)
+		}
+	}
+}
+
+func (m *Manager) linkCurrentDevices(ctx context.Context, prev, next *model.DesiredState) {
+	if m.stores == nil || m.stores.Telemetry == nil || next == nil {
+		return
+	}
+	prevDevs := make(map[string]model.Device)
+	if prev != nil {
+		for _, d := range prev.Devices {
+			prevDevs[d.ID] = d
+		}
+	}
+	for _, d := range next.Devices {
+		old, existed := prevDevs[d.ID]
+		if !existed || !jsonEqual(old, d) {
+			for _, mac := range d.MACs {
+				_ = m.stores.Telemetry.LinkDiscoveredToDevice(ctx, mac, d.ID)
+			}
 		}
 	}
 }

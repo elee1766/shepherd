@@ -66,6 +66,9 @@ func (s *Server) registerProposalRoutes() {
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
+		for i := range list {
+			list[i] = redactProposalForContext(ctx, list[i])
+		}
 		return &struct{ Body []model.Proposal }{Body: nonNilSlice(list)}, nil
 	})
 
@@ -85,6 +88,10 @@ func (s *Server) registerProposalRoutes() {
 		}
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
+		}
+		if p != nil {
+			red := redactProposalForContext(ctx, *p)
+			p = &red
 		}
 		return &struct{ Body *model.Proposal }{Body: p}, nil
 	})

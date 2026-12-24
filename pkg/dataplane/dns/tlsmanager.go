@@ -175,27 +175,6 @@ func (m *TLSManager) ApplyConfig(cfg model.TLSConfig) error {
 	}
 }
 
-func (m *TLSManager) commitMode(cfg model.TLSConfig) (context.Context, context.CancelFunc) {
-	modeCtx, modeCancel := context.WithCancel(context.Background())
-	m.mu.Lock()
-	if m.stopped {
-		m.mu.Unlock()
-		modeCancel()
-		return modeCtx, modeCancel
-	}
-	prevCancel := m.modeCancel
-	m.modeCancel = modeCancel
-	m.cfg = cfg
-	m.initialized = true
-	m.acmeMgr = nil
-	m.dns01Mgr = nil
-	m.mu.Unlock()
-	if prevCancel != nil {
-		prevCancel()
-	}
-	return modeCtx, modeCancel
-}
-
 func (m *TLSManager) applySelfSigned(cfg model.TLSConfig) error {
 	cert, err := m.loadOrCreateSelfSigned(cfg.ServerName)
 	if err != nil {
@@ -204,11 +183,21 @@ func (m *TLSManager) applySelfSigned(cfg model.TLSConfig) error {
 		m.mu.Unlock()
 		return err
 	}
-	_, cancel := m.commitMode(cfg)
-	cancel()
 
-	m.cert.Store(cert)
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.modeCancel != nil {
+		m.modeCancel()
+		m.modeCancel = nil
+	}
+	m.cfg = cfg
+	m.initialized = true
+	m.acmeMgr = nil
+	m.dns01Mgr = nil
+	m.cert.Store(cert)
 	m.source = "self-signed"
 	m.loadedAt = time.Now().UTC()
 	m.lastErr = ""
@@ -228,9 +217,22 @@ func (m *TLSManager) applyFile(cfg model.TLSConfig) error {
 		return fmt.Errorf("load tls cert/key pair: %w", err)
 	}
 
-	modeCtx, _ := m.commitMode(cfg)
-	m.cert.Store(&c)
+	modeCtx, modeCancel := context.WithCancel(context.Background())
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		modeCancel()
+		return nil
+	}
+	if m.modeCancel != nil {
+		m.modeCancel()
+	}
+	m.modeCancel = modeCancel
+	m.cfg = cfg
+	m.initialized = true
+	m.acmeMgr = nil
+	m.dns01Mgr = nil
+	m.cert.Store(&c)
 	m.source = "file"
 	m.loadedAt = time.Now().UTC()
 	m.lastErr = ""
@@ -278,13 +280,21 @@ func (m *TLSManager) applyACME(
 		}
 	}
 
-	_, cancel := m.commitMode(cfg)
-	cancel()
-
-	m.cert.Store(nil)
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.modeCancel != nil {
+		m.modeCancel()
+		m.modeCancel = nil
+	}
+	m.cfg = cfg
+	m.initialized = true
+	m.dns01Mgr = nil
 	m.acmeMgr = am
 	m.source = "acme"
+	m.cert.Store(nil)
 	m.loadedAt = time.Now().UTC()
 	m.lastErr = ""
 	m.mu.Unlock()
@@ -344,38 +354,43 @@ func (m *TLSManager) applyACMEDNS01(
 		return err
 	}
 
-	modeCtx, _ := m.commitMode(cfg)
-	if modeCtx.Err() != nil {
-		return nil
+	// 1. Load existing valid certificate from disk immediately if available; otherwise prepare
+	// a self-signed fallback cert immediately until asynchronous ACME issuance completes.
+	var (
+		activeLeaf *x509.Certificate
+		initCert   *tls.Certificate
+		initSource = "acme-dns01"
+	)
+	if cachedCert, leaf, err := mgr.LoadCachedCert(); err == nil {
+		initCert = cachedCert
+		activeLeaf = leaf
+	} else if fallbackCert, fbErr := m.loadOrCreateSelfSigned(cfg.ServerName); fbErr == nil && fallbackCert != nil {
+		initCert = fallbackCert
+		initSource = "self-signed"
 	}
 
-	// 1. Load existing valid certificate from disk immediately if available; otherwise serve
-	// a self-signed fallback cert immediately until asynchronous ACME issuance completes.
-	var activeLeaf *x509.Certificate
-	if cachedCert, leaf, err := mgr.LoadCachedCert(); err == nil {
-		m.cert.Store(cachedCert)
-		activeLeaf = leaf
-		m.mu.Lock()
-		m.dns01Mgr = mgr
-		m.source = "acme-dns01"
-		m.loadedAt = time.Now().UTC()
-		m.lastErr = ""
+	modeCtx, modeCancel := context.WithCancel(context.Background())
+	m.mu.Lock()
+	if m.stopped {
 		m.mu.Unlock()
-	} else {
-		fallbackCert, fbErr := m.loadOrCreateSelfSigned(cfg.ServerName)
-		m.mu.Lock()
-		m.dns01Mgr = mgr
-		if fbErr == nil && fallbackCert != nil {
-			m.cert.Store(fallbackCert)
-			m.source = "self-signed"
-			m.loadedAt = time.Now().UTC()
-		} else {
-			m.cert.Store(nil)
-			m.source = "acme-dns01"
-		}
-		m.lastErr = ""
-		m.mu.Unlock()
+		modeCancel()
+		return nil
 	}
+	if m.modeCancel != nil {
+		m.modeCancel()
+	}
+	m.modeCancel = modeCancel
+	m.cfg = cfg
+	m.initialized = true
+	m.acmeMgr = nil
+	m.dns01Mgr = mgr
+	m.cert.Store(initCert)
+	m.source = initSource
+	if initCert != nil {
+		m.loadedAt = time.Now().UTC()
+	}
+	m.lastErr = ""
+	m.mu.Unlock()
 
 	// 2. Run initial issuance (if needed) and periodic renewal asynchronously so ApplyConfig
 	// never blocks startup or the event bus loop.
@@ -503,12 +518,13 @@ func (m *TLSManager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificat
 	m.mu.RLock()
 	am := m.acmeMgr
 	src := m.source
+	c := m.cert.Load()
 	m.mu.RUnlock()
 
 	if src == "acme" && am != nil {
 		return am.GetCertificate(hello)
 	}
-	if c := m.cert.Load(); c != nil {
+	if c != nil {
 		return c, nil
 	}
 	return nil, fmt.Errorf("no TLS certificate loaded")
@@ -532,13 +548,17 @@ func (m *TLSManager) Status() TLSStatus {
 	return st
 }
 
-func (m *TLSManager) loadFromFiles(certFile, keyFile string) error {
+func (m *TLSManager) loadFromFiles(modeCtx context.Context, certFile, keyFile string) error {
 	c, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
-	if m.cfg.Mode == "file" && !m.stopped {
+	if m.cfg.Mode == "file" &&
+		m.cfg.CertFile == certFile &&
+		m.cfg.KeyFile == keyFile &&
+		!m.stopped &&
+		(modeCtx == nil || modeCtx.Err() == nil) {
 		m.cert.Store(&c)
 		m.source = "file"
 		m.loadedAt = time.Now().UTC()
@@ -603,10 +623,10 @@ func (m *TLSManager) startFileWatcher(modeCtx context.Context, certFile, keyFile
 				if modeCtx.Err() != nil {
 					return
 				}
-				if err := m.loadFromFiles(certFile, keyFile); err != nil {
+				if err := m.loadFromFiles(modeCtx, certFile, keyFile); err != nil {
 					m.logger.Warn("failed to hot-reload TLS certificate from disk", "cert", certFile, "err", err)
 					m.mu.Lock()
-					if modeCtx.Err() == nil && !m.stopped {
+					if m.cfg.Mode == "file" && m.cfg.CertFile == certFile && m.cfg.KeyFile == keyFile && modeCtx.Err() == nil && !m.stopped {
 						m.lastErr = err.Error()
 					}
 					m.mu.Unlock()
@@ -619,7 +639,9 @@ func (m *TLSManager) startFileWatcher(modeCtx context.Context, certFile, keyFile
 				}
 				m.logger.Warn("tls file watcher error", "err", watchErr)
 				m.mu.Lock()
-				m.lastErr = watchErr.Error()
+				if m.cfg.Mode == "file" && m.cfg.CertFile == certFile && m.cfg.KeyFile == keyFile && modeCtx.Err() == nil && !m.stopped {
+					m.lastErr = watchErr.Error()
+				}
 				m.mu.Unlock()
 			}
 		}
@@ -688,7 +710,7 @@ func (m *TLSManager) ReloadFromDisk(_ context.Context) error {
 	if cf == "" || kf == "" {
 		return fmt.Errorf("no cert/key files configured")
 	}
-	return m.loadFromFiles(cf, kf)
+	return m.loadFromFiles(nil, cf, kf)
 }
 
 func tlsConfigEqual(a, b model.TLSConfig) bool {

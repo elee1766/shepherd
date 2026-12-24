@@ -417,11 +417,18 @@ export function ProposalsView() {
   }, [selectedFlagId, flags, activeFlags])
 
   const openProposal = (id: string) => {
+    setErrorBanner(null)
     setSelectedProposalId(id)
     setProposalReviewNote('')
   }
 
+  const closeProposalDrawer = () => {
+    setSelectedProposalId(null)
+    setErrorBanner(null)
+  }
+
   const openFlag = (flag: DataFlag) => {
+    setErrorBanner(null)
     setSelectedFlagId(flag.id)
     setFlagResolutionStatus(
       flag.status === 'open' || flag.status === 'in_review'
@@ -429,6 +436,33 @@ export function ProposalsView() {
         : normalizeFlagResolutionStatus(flag.status),
     )
     setFlagResolutionNote(flag.resolution_note ?? '')
+  }
+
+  const closeFlagDrawer = () => {
+    setSelectedFlagId(null)
+    setErrorBanner(null)
+  }
+
+  const openNewProposalModal = () => {
+    setErrorBanner(null)
+    setProposalPayloadError(null)
+    setNewProposalOpen(true)
+  }
+
+  const closeNewProposalModal = () => {
+    setNewProposalOpen(false)
+    setProposalPayloadError(null)
+    setErrorBanner(null)
+  }
+
+  const openFlagModal = () => {
+    setErrorBanner(null)
+    setFlagModalOpen(true)
+  }
+
+  const closeFlagModal = () => {
+    setFlagModalOpen(false)
+    setErrorBanner(null)
   }
 
   // Metrics
@@ -634,6 +668,7 @@ export function ProposalsView() {
 
   const handleSavePolicy = (e: React.FormEvent) => {
     e.preventDefault()
+    if (!policyQ.data) return
     const cleanPolicies: Record<string, string> = {}
     for (const [k, v] of Object.entries(policyDraft.kind_policies || {})) {
       if (v === 'require_approval' || v === 'auto_apply') {
@@ -1075,11 +1110,11 @@ export function ProposalsView() {
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               Refresh
             </button>
-            <button type="button" onClick={() => setNewProposalOpen(true)} className="btn-secondary text-xs">
+            <button type="button" onClick={openNewProposalModal} className="btn-secondary text-xs">
               <Plus className="h-3.5 w-3.5" />
               New Proposal
             </button>
-            <button type="button" onClick={() => setFlagModalOpen(true)} className="btn-secondary text-xs">
+            <button type="button" onClick={openFlagModal} className="btn-secondary text-xs">
               <Flag className="h-3.5 w-3.5" />
               Flag Data
             </button>
@@ -1175,7 +1210,11 @@ export function ProposalsView() {
             title="Background Reconciler Policy"
             subtitle="Control how Shepherd validates agent proposals, detects conflicts, and auto-applies high-confidence edits"
             action={
-              <button type="submit" disabled={savePolicyMutation.isPending} className="btn-primary text-xs">
+              <button
+                type="submit"
+                disabled={!policyQ.data || savePolicyMutation.isPending}
+                className="btn-primary text-xs"
+              >
                 <Save className="h-3.5 w-3.5" />
                 {savePolicyMutation.isPending ? 'Saving...' : 'Save Policy'}
               </button>
@@ -1342,7 +1381,11 @@ export function ProposalsView() {
               </table>
             </div>
             <div className="flex justify-end border-t border-line bg-surface-subtle/40 px-4 py-3">
-              <button type="submit" disabled={savePolicyMutation.isPending} className="btn-primary text-xs">
+              <button
+                type="submit"
+                disabled={!policyQ.data || savePolicyMutation.isPending}
+                className="btn-primary text-xs"
+              >
                 <Save className="h-3.5 w-3.5" />
                 {savePolicyMutation.isPending ? 'Saving...' : 'Save Policy'}
               </button>
@@ -1354,7 +1397,8 @@ export function ProposalsView() {
       {/* Proposal Inspector Drawer */}
       <InspectorDrawer
         open={Boolean(selectedProposalId)}
-        onClose={() => setSelectedProposalId(null)}
+        onClose={closeProposalDrawer}
+        error={errorBanner}
         widthClass="max-w-[560px]"
         title={selectedProposal ? selectedProposal.summary || '(No summary)' : 'Loading proposal...'}
         subtitle={
@@ -1612,7 +1656,8 @@ export function ProposalsView() {
       {/* Data Flag Inspector Drawer */}
       <InspectorDrawer
         open={Boolean(selectedFlagId)}
-        onClose={() => setSelectedFlagId(null)}
+        onClose={closeFlagDrawer}
+        error={errorBanner}
         widthClass="max-w-[480px]"
         title={selectedFlag ? `${selectedFlag.target_kind} / ${selectedFlag.target_id}` : 'Data Flag'}
         subtitle={selectedFlag?.id ?? selectedFlagId ?? undefined}
@@ -1626,7 +1671,7 @@ export function ProposalsView() {
         footer={
           selectedFlag ? (
             <div className="flex items-center justify-end gap-2">
-              <button type="button" onClick={() => setSelectedFlagId(null)} className="btn-secondary text-xs">
+              <button type="button" onClick={closeFlagDrawer} className="btn-secondary text-xs">
                 Close
               </button>
               <button
@@ -1755,10 +1800,8 @@ export function ProposalsView() {
       {/* New Proposal Modal */}
       <ModalDialog
         open={newProposalOpen}
-        onClose={() => {
-          setNewProposalOpen(false)
-          setProposalPayloadError(null)
-        }}
+        onClose={closeNewProposalModal}
+        error={errorBanner}
         title="Submit New Proposal"
         subtitle="Propose a validated configuration change into the review queue"
         maxWidth="max-w-xl"
@@ -1871,14 +1914,7 @@ export function ProposalsView() {
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                setNewProposalOpen(false)
-                setProposalPayloadError(null)
-              }}
-              className="btn-secondary text-xs"
-            >
+            <button type="button" onClick={closeNewProposalModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={submitProposalMutation.isPending} className="btn-primary text-xs">
@@ -1892,7 +1928,8 @@ export function ProposalsView() {
       {/* Flag Data Modal */}
       <ModalDialog
         open={flagModalOpen}
-        onClose={() => setFlagModalOpen(false)}
+        onClose={closeFlagModal}
+        error={errorBanner}
         title="Flag Data for Review"
         subtitle="Mark a registry record as outdated, stale, or possibly incorrect"
         maxWidth="max-w-md"
@@ -1968,7 +2005,7 @@ export function ProposalsView() {
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setFlagModalOpen(false)} className="btn-secondary text-xs">
+            <button type="button" onClick={closeFlagModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={createFlagMutation.isPending} className="btn-primary text-xs">

@@ -274,9 +274,12 @@ func (s *Server) registerAuthRoutes() {
 		Middlewares:   s.requireScope(auth.ScopeAdmin),
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *struct{ Body CreateTokenRequest }) (*struct{ Body CreateTokenResponse }, error) {
+		if in.Body.ExpiresInDays < 0 || in.Body.ExpiresInDays > 3650 {
+			return nil, huma.Error400BadRequest("expires_in_days must be between 0 and 3650")
+		}
 		var exp *time.Time
 		if in.Body.ExpiresInDays > 0 {
-			t := time.Now().UTC().Add(time.Duration(in.Body.ExpiresInDays) * 24 * time.Hour)
+			t := time.Now().UTC().AddDate(0, 0, in.Body.ExpiresInDays)
 			exp = &t
 		}
 		raw, tok, err := s.deps.Auth.CreateAPIToken(ctx, in.Body.Name, in.Body.Scope, actorFromCtx(ctx), exp)

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -205,7 +206,28 @@ func (s *Service) Observe(ctx context.Context, mac, ipStr, hostname, fingerprint
 			var changed bool
 			p.IPv6Addrs, changed = recordObservedIPv6(p.IPv6Addrs, ip6)
 			if changed && devID != "" {
-				notifyIPv6 = append([]string(nil), p.IPv6Addrs...)
+				seen := make(map[string]struct{}, len(p.IPv6Addrs))
+				for _, a := range p.IPv6Addrs {
+					if _, ok := seen[a]; !ok {
+						seen[a] = struct{}{}
+						notifyIPv6 = append(notifyIPv6, a)
+					}
+				}
+				var otherMACs []string
+				for m, entry := range s.presence {
+					if m != normMAC && entry.DeviceID == devID && len(entry.IPv6Addrs) > 0 {
+						otherMACs = append(otherMACs, m)
+					}
+				}
+				sort.Strings(otherMACs)
+				for _, m := range otherMACs {
+					for _, a := range s.presence[m].IPv6Addrs {
+						if _, ok := seen[a]; !ok {
+							seen[a] = struct{}{}
+							notifyIPv6 = append(notifyIPv6, a)
+						}
+					}
+				}
 				obsFn = s.onDeviceIPv6
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	ciliumebpf "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 )
 
 func TestEmbeddedTrafficBPFSpec(t *testing.T) {
@@ -28,6 +29,19 @@ func TestEmbeddedTrafficBPFSpec(t *testing.T) {
 		}
 		if p.Type != wantType {
 			t.Errorf("program %q type = %v, want %v", name, p.Type, wantType)
+		}
+	}
+
+	for _, tcProg := range []string{trafficProgShepherdTcIngress, trafficProgShepherdTcEgress} {
+		usesLoadBytes := false
+		for _, ins := range spec.Programs[tcProg].Instructions {
+			if ins.OpCode.JumpOp() == asm.Call && asm.BuiltinFunc(ins.Constant) == asm.FnSkbLoadBytes {
+				usesLoadBytes = true
+				break
+			}
+		}
+		if !usesLoadBytes {
+			t.Errorf("program %q should use bpf_skb_load_bytes for non-linear skb safety", tcProg)
 		}
 	}
 
@@ -140,5 +154,25 @@ func TestKernelBTFDropReasonNames(t *testing.T) {
 		if !found[want] {
 			t.Errorf("missing expected kernel drop reason %q (loaded %d entries)", want, len(names))
 		}
+	}
+}
+
+func TestSetInterfacesUpdatesAndClearsLastError(t *testing.T) {
+	c := NewCollector(Options{})
+	c.started = true
+	c.objs = &trafficObjects{}
+
+	if err := c.SetInterfaces([]string{"shepherd-nonexistent-if99"}); err == nil {
+		t.Fatal("expected error attaching nonexistent interface")
+	}
+	if st := c.Status(); st.Error == "" {
+		t.Fatal("expected Status().Error to be set after SetInterfaces error")
+	}
+
+	if err := c.SetInterfaces(nil); err != nil {
+		t.Fatalf("SetInterfaces(nil) unexpected error: %v", err)
+	}
+	if st := c.Status(); st.Error != "" {
+		t.Fatalf("expected Status().Error cleared after successful SetInterfaces, got %q", st.Error)
 	}
 }

@@ -1,5 +1,5 @@
 import { useFocusTrap, useHotkeys } from '@mantine/hooks'
-import { Search, X } from 'lucide-react'
+import { AlertTriangle, Search, X } from 'lucide-react'
 import React, { useMemo, useState } from 'react'
 
 export function Panel({
@@ -164,6 +164,7 @@ export function InspectorDrawer({
   title,
   subtitle,
   badge,
+  error,
   widthClass = 'max-w-[460px]',
   footer,
   children,
@@ -173,6 +174,7 @@ export function InspectorDrawer({
   title: React.ReactNode
   subtitle?: React.ReactNode
   badge?: React.ReactNode
+  error?: string | null
   widthClass?: string
   footer?: React.ReactNode
   children: React.ReactNode
@@ -208,7 +210,18 @@ export function InspectorDrawer({
             <X className="h-4 w-4" />
           </button>
         </header>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="flex-1 overflow-y-auto px-5 py-4">
+          {error && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start gap-2 rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">{error}</span>
+            </div>
+          )}
+          {children}
+        </div>
         {footer && <footer className="border-t border-line bg-surface-subtle/50 px-5 py-3">{footer}</footer>}
       </aside>
     </div>
@@ -220,6 +233,7 @@ export function ModalDialog({
   onClose,
   title,
   subtitle,
+  error,
   maxWidth = 'max-w-lg',
   children,
 }: {
@@ -227,6 +241,7 @@ export function ModalDialog({
   onClose: () => void
   title: React.ReactNode
   subtitle?: React.ReactNode
+  error?: string | null
   maxWidth?: string
   children: React.ReactNode
 }) {
@@ -258,7 +273,18 @@ export function ModalDialog({
             <X className="h-4 w-4" />
           </button>
         </header>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="flex-1 overflow-y-auto px-5 py-4">
+          {error && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start gap-2 rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">{error}</span>
+            </div>
+          )}
+          {children}
+        </div>
       </div>
     </div>
   )

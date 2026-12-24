@@ -18,6 +18,7 @@ import {
   api,
   getErrorMessage,
   timeAgo,
+  type DeviceGroup,
   type Lease,
   type Network,
   type PoolUtilization,
@@ -159,6 +160,10 @@ export function NetworksView() {
     queryKey: qk.raStatus,
     queryFn: () => api.ra.status(),
   })
+  const groupsQ = useQuery({
+    queryKey: qk.groups,
+    queryFn: () => api.groups.list(),
+  })
 
   const networks: Network[] = useMemo(
     () => (Array.isArray(networksQ.data) ? networksQ.data : []),
@@ -170,6 +175,16 @@ export function NetworksView() {
   )
   const leases: Lease[] = useMemo(() => (Array.isArray(leasesQ.data) ? leasesQ.data : []), [leasesQ.data])
   const raStatus: RAInterfaceStatus[] = useMemo(() => (Array.isArray(raQ.data) ? raQ.data : []), [raQ.data])
+  const groups: DeviceGroup[] = useMemo(
+    () => (Array.isArray(groupsQ.data) ? groupsQ.data : []),
+    [groupsQ.data],
+  )
+
+  const knownClientClasses = useMemo(() => {
+    const set = new Set<string>(['any', 'known', 'unknown'])
+    for (const g of groups) set.add(`tag:${g.name}`)
+    return set
+  }, [groups])
 
   const refreshing = networksQ.isFetching || poolsQ.isFetching || leasesQ.isFetching || raQ.isFetching
 
@@ -292,6 +307,7 @@ export function NetworksView() {
   })
 
   const openAddDrawer = () => {
+    setError(null)
     const fresh = emptyNetwork()
     setEditNet(fresh)
     setDnsServersText('')
@@ -300,6 +316,7 @@ export function NetworksView() {
   }
 
   const openEditDrawer = (n: Network) => {
+    setError(null)
     const cloned: Network = {
       ...emptyNetwork(),
       ...n,
@@ -312,6 +329,11 @@ export function NetworksView() {
     setDnsServersText((cloned.dhcpv4_dns_servers || []).join(', '))
     setIsEditingExisting(true)
     setDrawerOpen(true)
+  }
+
+  const closeDrawer = () => {
+    setDrawerOpen(false)
+    setError(null)
   }
 
   const handleSaveNetwork = (e: React.FormEvent) => {
@@ -903,7 +925,8 @@ export function NetworksView() {
       {/* Right-Hand Network Inspector Drawer (Add / Edit) */}
       <InspectorDrawer
         open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+        onClose={closeDrawer}
+        error={error}
         widthClass="max-w-[540px]"
         title={isEditingExisting ? `Edit Network: ${editNet.name || editNet.id}` : 'Add Network'}
         subtitle={
@@ -918,7 +941,7 @@ export function NetworksView() {
         }
         footer={
           <div className="flex items-center justify-end gap-2">
-            <button type="button" onClick={() => setDrawerOpen(false)} className="btn-secondary text-xs">
+            <button type="button" onClick={closeDrawer} className="btn-secondary text-xs">
               Cancel
             </button>
             <button
@@ -1124,6 +1147,14 @@ export function NetworksView() {
                       <option value="any">any</option>
                       <option value="known">known</option>
                       <option value="unknown">unknown</option>
+                      {groups.map((g) => (
+                        <option key={g.name} value={`tag:${g.name}`}>
+                          tag:{g.name}
+                        </option>
+                      ))}
+                      {pool.client_class && !knownClientClasses.has(pool.client_class) && (
+                        <option value={pool.client_class}>{pool.client_class}</option>
+                      )}
                     </select>
                     <button
                       type="button"

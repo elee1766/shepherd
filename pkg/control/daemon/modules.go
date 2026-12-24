@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/fx"
@@ -111,13 +112,21 @@ func newStores(lc fx.Lifecycle, opts Options) (*store.Stores, error) {
 	return stores, nil
 }
 
-func newTSDBEngine(lc fx.Lifecycle, opts Options) (*tsdb.Engine, error) {
+func newTSDBEngine(lc fx.Lifecycle, opts Options, drainer *drainRegistry) (*tsdb.Engine, error) {
 	eng, err := tsdb.Open(filepath.Join(opts.DataDir, "tsdb"), tsdb.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("open tsdb: %w", err)
 	}
+	var handedOff atomic.Bool
+	drainer.Register(func(context.Context) error {
+		handedOff.Store(true)
+		return nil
+	})
 	lc.Append(fx.Hook{
 		OnStop: func(context.Context) error {
+			if handedOff.Load() {
+				return eng.CloseWithoutFlush()
+			}
 			return eng.Close()
 		},
 	})

@@ -472,7 +472,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 		if err != nil {
 			return nil
 		}
-		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known)
+		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known, true)
 		return resp
 
 	case dhcpv4.MessageTypeRequest:
@@ -521,6 +521,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 			hostname = dev.Hostname
 		}
 
+		var superseded []model.Lease
 		s.mu.Lock()
 		prev, existed := s.leases[ip.String()]
 		lease := model.Lease{
@@ -540,9 +541,24 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 		if existed && prev.MAC == mac {
 			lease.ID = prev.ID
 		}
+		for ipStr, l := range s.leases {
+			if l.MAC == mac && l.NetworkID == netCfg.ID && ipStr != lease.IP && l.State == "active" {
+				l.State = "released"
+				delete(s.leases, ipStr)
+				superseded = append(superseded, l)
+			}
+		}
 		s.leases[lease.IP] = lease
 		s.mu.Unlock()
 
+		for _, old := range superseded {
+			if s.stores != nil {
+				_ = s.stores.Telemetry.MarkLeaseState(ctx, old.IP, "released")
+			}
+			if s.bus != nil {
+				s.bus.Publish(bus.Event{Type: bus.EventLeaseReleased, Payload: old})
+			}
+		}
 		if s.stores != nil {
 			_ = s.stores.Telemetry.UpsertLease(ctx, lease)
 		}
@@ -565,7 +581,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 		if err != nil {
 			return nil
 		}
-		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known)
+		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known, true)
 		return resp
 
 	case dhcpv4.MessageTypeRelease:
@@ -617,7 +633,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface string, req *dhcpv4.DHC
 		if err != nil {
 			return nil
 		}
-		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known)
+		s.applyOptions(resp, st, netCfg, pfx, gwIP, dev, known, false)
 		return resp
 	}
 	return nil
@@ -814,16 +830,18 @@ func (s *Server) selectIP(netCfg model.Network, pfx netip.Prefix, mac string, de
 	return nil, "", false, false
 }
 
-func (s *Server) applyOptions(resp *dhcpv4.DHCPv4, st *model.DesiredState, netCfg model.Network, pfx netip.Prefix, gwIP net.IP, dev *model.Device, known bool) {
-	leaseDur := time.Duration(netCfg.LeaseDurationSec) * time.Second
-	if leaseDur <= 0 {
-		leaseDur = 24 * time.Hour
-	}
+func (s *Server) applyOptions(resp *dhcpv4.DHCPv4, st *model.DesiredState, netCfg model.Network, pfx netip.Prefix, gwIP net.IP, dev *model.Device, known bool, includeLeaseTime bool) {
 	mask := net.CIDRMask(pfx.Bits(), 32)
 	resp.UpdateOption(dhcpv4.OptServerIdentifier(gwIP))
 	resp.UpdateOption(dhcpv4.OptSubnetMask(mask))
 	resp.UpdateOption(dhcpv4.OptRouter(gwIP))
-	resp.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseDur))
+	if includeLeaseTime {
+		leaseDur := time.Duration(netCfg.LeaseDurationSec) * time.Second
+		if leaseDur <= 0 {
+			leaseDur = 24 * time.Hour
+		}
+		resp.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseDur))
+	}
 
 	var dnsIPs []net.IP
 	for _, raw := range netCfg.DHCPv4DNSServers {

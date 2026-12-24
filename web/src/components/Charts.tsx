@@ -41,11 +41,13 @@ export function TimeSeriesChart({
   height = 200,
   formatValue = (v) => v.toFixed(1),
   emptyText = 'Waiting for telemetry samples...',
+  resetKey,
 }: {
   series: ChartSeries[]
   height?: number
   formatValue?: (v: number) => string
   emptyText?: string
+  resetKey?: string | number
 }) {
   const theme = useAtomValue(themeAtom)
   const { ref: sizeRef, width } = useElementSize<HTMLDivElement>()
@@ -109,9 +111,12 @@ export function TimeSeriesChart({
         spanGaps: true,
         points: { show: false },
         fill: (u: uPlot) => {
-          const h = u.bbox.height / devicePixelRatio
-          if (!Number.isFinite(h) || h <= 0) return hexToRgba(s.color, 0.12)
-          const grad = u.ctx.createLinearGradient(0, 0, 0, Math.max(1, h))
+          const top = u.bbox.top
+          const heightPx = u.bbox.height
+          if (!Number.isFinite(top) || !Number.isFinite(heightPx) || heightPx <= 0) {
+            return hexToRgba(s.color, 0.12)
+          }
+          const grad = u.ctx.createLinearGradient(0, top, 0, top + Math.max(1, heightPx))
           grad.addColorStop(0, hexToRgba(s.color, isDark ? 0.24 : 0.18))
           grad.addColorStop(1, hexToRgba(s.color, 0.01))
           return grad
@@ -177,12 +182,17 @@ export function TimeSeriesChart({
     }
   }, [hasData, seriesKey, theme])
 
+  const prevResetKeyRef = useRef(resetKey)
+
   // Update uPlot data in place without recreating the chart (preserving drag-to-zoom)
   useEffect(() => {
+    const resetRequested = prevResetKeyRef.current !== resetKey
+    prevResetKeyRef.current = resetKey
+
     const plot = plotRef.current
     if (!plot || !aligned) return
     const nextData: uPlot.AlignedData = [aligned.xs, ...aligned.ys]
-    if (alignedDataEqual(plot.data, nextData)) return
+    if (!resetRequested && alignedDataEqual(plot.data, nextData)) return
 
     const prevX = plot.data[0]
     const prevMin = prevX.length > 0 ? prevX[0] : undefined
@@ -190,6 +200,7 @@ export function TimeSeriesChart({
     const curMin = plot.scales.x.min
     const curMax = plot.scales.x.max
     const isZoomed =
+      !resetRequested &&
       prevMin != null &&
       prevMax != null &&
       curMin != null &&
@@ -199,7 +210,7 @@ export function TimeSeriesChart({
       curMin <= aligned.xs[aligned.xs.length - 1]
 
     plot.setData(nextData, !isZoomed)
-  }, [aligned])
+  }, [aligned, resetKey])
 
   // Resize existing uPlot instance in place
   useEffect(() => {
@@ -353,9 +364,23 @@ export function ISPUptimeBar({
   )
 }
 
-export function ProgressBar({ percent, colorClass = 'bg-accent' }: { percent: number; colorClass?: string }) {
+export function ProgressBar({
+  percent,
+  colorClass = 'bg-accent',
+  thresholdColors = true,
+}: {
+  percent: number
+  colorClass?: string
+  thresholdColors?: boolean
+}) {
   const clamped = Math.max(0, Math.min(100, percent))
-  const barColor = clamped >= 85 ? 'bg-danger' : clamped >= 70 ? 'bg-warn' : colorClass
+  const barColor = thresholdColors
+    ? clamped >= 85
+      ? 'bg-danger'
+      : clamped >= 70
+        ? 'bg-warn'
+        : colorClass
+    : colorClass
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
       <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${clamped}%` }} />

@@ -340,15 +340,22 @@ func (b *importBuilder) reconcileAdGuardRewrite(idx int, rw adguardRewrite) {
 			}
 		}
 
-		// 2. Check router self-rewrite (e.g., jelly -> 192.168.0.1 matching a gateway IP)
+		// 2. Check router self-rewrite (e.g., jelly -> 192.168.0.1 matching a gateway IP).
+		// Only consume the first gateway-IP rewrite (or duplicates matching the chosen router
+		// hostname) into System.Hostname; additional gateway-IP rewrites (e.g. grafana.lan,
+		// dns.lan) fall through into DNS.CustomRecords.
 		if recType == "A" && answerIP.IsValid() {
 			if _, isGW := b.gatewayIPs[answer]; isGW && validDNSNameRe.MatchString(baseLabel) && !strings.Contains(baseLabel, ".") {
-				b.state.System.Hostname = baseLabel
-				return
+				if !b.routerHostnameSet || baseLabel == b.state.System.Hostname {
+					b.state.System.Hostname = baseLabel
+					b.routerHostnameSet = true
+					return
+				}
 			}
 			// Also handle router self-rewrite when no Kea gateway was imported yet,
 			// e.g. explicit "jelly" matching default system hostname.
 			if baseLabel == b.state.System.Hostname && len(b.gatewayIPs) == 0 {
+				b.routerHostnameSet = true
 				return
 			}
 		}

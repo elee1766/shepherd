@@ -158,7 +158,13 @@ func (c *Collector) SetInterfaces(ifaces []string) error {
 	if !c.started || c.objs == nil {
 		return nil
 	}
-	return c.syncInterfacesLocked(ifaces)
+	err := c.syncInterfacesLocked(ifaces)
+	if err != nil {
+		c.lastErr = err.Error()
+	} else {
+		c.lastErr = ""
+	}
+	return err
 }
 
 func (c *Collector) syncInterfacesLocked(ifaces []string) error {

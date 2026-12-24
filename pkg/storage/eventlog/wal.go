@@ -47,9 +47,16 @@ func (w *walFile[R]) appendBatch(rows []R) error {
 	copy(buf[0:8], hdr[:])
 	copy(buf[8:], payload)
 
+	prevSize := w.size
 	n, err := w.f.Write(buf)
+	if err != nil {
+		if n > 0 {
+			_ = w.f.Truncate(prevSize)
+		}
+		return err
+	}
 	w.size += int64(n)
-	return err
+	return nil
 }
 
 // reset atomically replaces the WAL with remaining rows via temp file + sync + rename.

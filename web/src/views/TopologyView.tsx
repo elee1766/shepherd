@@ -230,16 +230,24 @@ export function TopologyView() {
   }, [nodes, search])
 
   const handleSelectNode = useCallback((node: GraphNode | null) => {
+    setActionError(null)
     setSelectedId(node ? node.id : null)
   }, [])
 
+  const closeInspector = () => {
+    setSelectedId(null)
+    setActionError(null)
+  }
+
   const openAddInfraModal = () => {
+    setActionError(null)
     setInfraForm(emptyInfraForm())
     setPortDrafts([])
     setShowInfraModal(true)
   }
 
   const openEditInfraModal = (node: InfraNode) => {
+    setActionError(null)
     const merged: InfraNode = {
       ...emptyInfraForm(),
       ...node,
@@ -250,10 +258,22 @@ export function TopologyView() {
     setShowInfraModal(true)
   }
 
+  const closeInfraModal = () => {
+    setShowInfraModal(false)
+    setActionError(null)
+  }
+
   const openSettingsModal = () => {
-    setLldpDraft(topoConfig?.lldp_enabled ?? true)
-    setPollIntervalDraft(topoConfig?.poll_interval_sec ?? 60)
+    if (!topoConfig) return
+    setActionError(null)
+    setLldpDraft(topoConfig.lldp_enabled ?? true)
+    setPollIntervalDraft(topoConfig.poll_interval_sec ?? 60)
     setShowSettingsModal(true)
+  }
+
+  const closeSettingsModal = () => {
+    setShowSettingsModal(false)
+    setActionError(null)
   }
 
   const handleSaveInfra = (e: React.FormEvent) => {
@@ -270,11 +290,12 @@ export function TopologyView() {
 
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault()
+    if (!topoConfig) return
     const nextConfig: TopologyConfig = {
       lldp_enabled: lldpDraft,
       poll_interval_sec: Math.max(10, Number(pollIntervalDraft) || 60),
-      infra_nodes: topoConfig?.infra_nodes ?? [],
-      device_links: topoConfig?.device_links ?? [],
+      infra_nodes: topoConfig.infra_nodes ?? [],
+      device_links: topoConfig.device_links ?? [],
     }
     saveConfigMutation.mutate(nextConfig)
   }
@@ -350,6 +371,7 @@ export function TopologyView() {
                     key={m.id}
                     type="button"
                     onClick={() => {
+                      setActionError(null)
                       setSelectedId(m.id)
                       setSearch('')
                     }}
@@ -397,7 +419,12 @@ export function TopologyView() {
             {pollMutation.isPending ? 'Polling...' : 'Poll Now'}
           </button>
 
-          <button type="button" onClick={openSettingsModal} className="btn-secondary text-xs">
+          <button
+            type="button"
+            onClick={openSettingsModal}
+            disabled={!topoConfig}
+            className="btn-secondary text-xs"
+          >
             <Settings2 className="h-3.5 w-3.5" />
             LLDP / SNMP Settings
           </button>
@@ -451,7 +478,8 @@ export function TopologyView() {
       {/* UniFi Right-hand Node Inspector Drawer */}
       <InspectorDrawer
         open={Boolean(selectedNode)}
-        onClose={() => setSelectedId(null)}
+        onClose={closeInspector}
+        error={actionError}
         title={selectedNode?.name || selectedNode?.id || ''}
         subtitle={selectedNode?.ip || selectedNode?.mac || selectedNode?.id}
         badge={
@@ -717,7 +745,8 @@ export function TopologyView() {
       {/* Add / Edit Infrastructure Node Modal */}
       <ModalDialog
         open={showInfraModal}
-        onClose={() => setShowInfraModal(false)}
+        onClose={closeInfraModal}
+        error={actionError}
         title={infraForm.id ? 'Edit Infrastructure Node' : 'Add Infrastructure Node'}
         subtitle="Configure a managed switch or access point for SNMP / LLDP topology discovery"
       >
@@ -968,7 +997,7 @@ export function TopologyView() {
           </div>
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button type="button" onClick={() => setShowInfraModal(false)} className="btn-secondary">
+            <button type="button" onClick={closeInfraModal} className="btn-secondary">
               Cancel
             </button>
             <button type="submit" disabled={saveInfraMutation.isPending} className="btn-primary">
@@ -981,7 +1010,8 @@ export function TopologyView() {
       {/* LLDP & SNMP Topology Settings Modal */}
       <ModalDialog
         open={showSettingsModal}
-        onClose={() => setShowSettingsModal(false)}
+        onClose={closeSettingsModal}
+        error={actionError}
         title="Topology Discovery Settings"
         subtitle="Control LLDP neighbor discovery and background SNMP polling cadence"
       >
@@ -1053,10 +1083,14 @@ export function TopologyView() {
           )}
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button type="button" onClick={() => setShowSettingsModal(false)} className="btn-secondary">
+            <button type="button" onClick={closeSettingsModal} className="btn-secondary">
               Cancel
             </button>
-            <button type="submit" disabled={saveConfigMutation.isPending} className="btn-primary">
+            <button
+              type="submit"
+              disabled={!topoConfig || saveConfigMutation.isPending}
+              className="btn-primary"
+            >
               {saveConfigMutation.isPending ? 'Saving...' : 'Save Settings'}
             </button>
           </div>

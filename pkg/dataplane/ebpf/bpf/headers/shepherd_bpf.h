@@ -84,10 +84,15 @@ struct bpf_raw_tracepoint_args {
 #define ETH_P_8021Q  0x8100
 #define ETH_P_8021AD 0x88A8
 
-#define IPPROTO_ICMP   1
-#define IPPROTO_TCP    6
-#define IPPROTO_UDP    17
-#define IPPROTO_ICMPV6 58
+#define IPPROTO_HOPOPTS  0
+#define IPPROTO_ICMP     1
+#define IPPROTO_TCP      6
+#define IPPROTO_UDP      17
+#define IPPROTO_ROUTING  43
+#define IPPROTO_FRAGMENT 44
+#define IPPROTO_AH       51
+#define IPPROTO_ICMPV6   58
+#define IPPROTO_DSTOPTS  60
 
 struct ethhdr {
 	__u8   h_dest[6];
@@ -123,6 +128,18 @@ struct ipv6hdr {
 	__u8   hop_limit;
 	__u8   saddr[16];
 	__u8   daddr[16];
+} __attribute__((packed));
+
+struct ipv6_opt_hdr {
+	__u8 nexthdr;
+	__u8 hdrlen;
+} __attribute__((packed));
+
+struct ipv6_frag_hdr {
+	__u8   nexthdr;
+	__u8   reserved;
+	__be16 frag_off;
+	__be32 identification;
 } __attribute__((packed));
 
 /* First 4 bytes of TCP and UDP headers are identical: src port + dst port. */

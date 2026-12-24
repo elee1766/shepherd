@@ -334,7 +334,7 @@ func PollInfraNode(ctx context.Context, walker SNMPWalker, node model.InfraNode)
 	}
 
 	// 5. Zyxel NWA/WAX Enterprise WLAN Station Table (ZYXEL-ES-WIRELESS-MIB).
-	if strings.EqualFold(strings.TrimSpace(node.Kind), "ap") {
+	if normalizeInfraKind(node.Kind) == NodeKindAP {
 		if wVars, err := walker.Walk(ctx, node, OIDZyxelWLANStationTable); err == nil && len(wVars) > 0 {
 			res.WiFiClients = parseZyxelWLANStationTable(wVars)
 		}
@@ -667,15 +667,16 @@ func decodeSNMPChassisOrPort(subtype int, val any, isChassis bool) (string, stri
 	if isChassis {
 		macSubtype = 4
 	}
-	if subtype == macSubtype {
+	if subtype == macSubtype || subtype == 0 {
 		if mac := snmpValueToMAC(val); mac != "" {
 			return mac, mac
 		}
 	}
-	if mac := snmpValueToMAC(val); mac != "" && (isChassis || subtype == macSubtype) {
-		return mac, mac
-	}
 	if s := snmpValueToString(val); s != "" {
+		if hw, err := net.ParseMAC(strings.TrimSpace(s)); err == nil && len(hw) == 6 {
+			mac := strings.ToLower(hw.String())
+			return mac, mac
+		}
 		return s, ""
 	}
 	if b, ok := val.([]byte); ok {

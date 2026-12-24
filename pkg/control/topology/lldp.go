@@ -530,6 +530,11 @@ func (l *LLDPListener) Reconcile(ctx context.Context, interfaces []string) {
 	}
 
 	l.mu.Lock()
+	for k, n := range l.neighbors {
+		if _, keep := desired[n.Interface]; !keep {
+			delete(l.neighbors, k)
+		}
+	}
 	l.warnings = nextWarnings
 	l.mu.Unlock()
 }

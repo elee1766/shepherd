@@ -1053,3 +1053,113 @@ func TestRouterLocalAddrsExcludedFromPhantomLANDevices(t *testing.T) {
 		t.Errorf("expected non-local LAN IPv6 client 2001:db8:1::99 to be tracked in DeviceStats")
 	}
 }
+
+type blockingWANProber struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	res     monitor.WANProbeResult
+}
+
+func (b *blockingWANProber) Probe(ctx context.Context, wanIface string) monitor.WANProbeResult {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+		return b.res
+	case <-ctx.Done():
+		return monitor.WANProbeResult{Up: false, Err: ctx.Err().Error()}
+	}
+}
+
+func TestStartDoesNotBlockOnSlowWANProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st, reg, evBus := setupMonitorEnv(t)
+
+	wanProber := &blockingWANProber{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		res:     monitor.WANProbeResult{Up: true, LatencyMs: 12, IPv4: "203.0.113.55"},
+	}
+	svc := monitor.NewService(monitor.Options{
+		Registry:         reg,
+		Stores:           st,
+		Bus:              evBus,
+		Flows:            &scriptedFlows{},
+		Host:             &scriptedHost{},
+		WAN:              wanProber,
+		TrafficInterval:  time.Hour,
+		WANProbeInterval: time.Hour,
+	})
+
+	trafficCh, unsubTraffic := evBus.Subscribe(bus.EventTrafficSampled)
+	defer unsubTraffic()
+	wanCh, unsubWAN := evBus.Subscribe(bus.EventWANHealth)
+	defer unsubWAN()
+
+	startBegin := time.Now()
+	svc.Start(ctx)
+	if elapsed := time.Since(startBegin); elapsed > 200*time.Millisecond {
+		t.Fatalf("Service.Start blocked for %v on slow WAN probe", elapsed)
+	}
+
+	// Traffic sampling should still run immediately in the background while WAN probe is blocked.
+	select {
+	case <-trafficCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial EventTrafficSampled")
+	}
+
+	// Ensure the WAN probe goroutine actually started before releasing it.
+	select {
+	case <-wanProber.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial background WAN probe to start")
+	}
+
+	close(wanProber.release)
+
+	select {
+	case <-wanCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial EventWANHealth after releasing WAN probe")
+	}
+
+	if wh := svc.WANHealth(); !wh.Up || wh.IPv4 != "203.0.113.55" {
+		t.Fatalf("unexpected WANHealth after async probe: %+v", wh)
+	}
+
+	svc.Stop()
+
+	// Also verify Stop cancels an in-flight blocked WAN probe without cancelling the caller ctx.
+	wanProber2 := &blockingWANProber{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc2 := monitor.NewService(monitor.Options{
+		Registry:         reg,
+		Stores:           st,
+		Bus:              evBus,
+		Flows:            &scriptedFlows{},
+		Host:             &scriptedHost{},
+		WAN:              wanProber2,
+		TrafficInterval:  time.Hour,
+		WANProbeInterval: time.Hour,
+	})
+	svc2.Start(ctx)
+	select {
+	case <-wanProber2.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second WAN probe to start")
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		svc2.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("Service.Stop hung waiting on blocked WAN probe")
+	}
+}

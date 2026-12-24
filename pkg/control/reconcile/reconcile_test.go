@@ -3,6 +3,7 @@ package reconcile_test
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1059,4 +1060,137 @@ func TestEnrichedConflictKeysOnRenameUpsert(t *testing.T) {
 			t.Errorf("expected %s conflicted with %s, got status=%q conflicts=%v", pair[1], pair[0], b.Status, b.ConflictsWith)
 		}
 	}
+}
+
+func TestReconcileOnceFixedPointUnblocksConflictedWhenSiblingInvalidated(t *testing.T) {
+	for _, autoApplyDevices := range []bool{false, true} {
+		name := "require_approval"
+		if autoApplyDevices {
+			name = "auto_apply"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newTestHarness(t)
+
+			// Seed a temporary group and enable auto-apply for delete_group (and optionally upsert_device).
+			_, err := h.reg.Mutate(ctx, "admin", "seed temp-grp and reconcile policy", func(st *model.DesiredState) error {
+				st.Groups = append(st.Groups, model.DeviceGroup{Name: "temp-grp", Description: "Ephemeral group"})
+				st.Reconcile.Enabled = true
+				st.Reconcile.DefaultAction = model.ReconcileActionRequireApproval
+				st.Reconcile.MinAutoApplyConfidence = 0.5
+				st.Reconcile.KindPolicies[model.ProposalDeleteGroup] = model.ReconcileActionAutoApply
+				if autoApplyDevices {
+					st.Reconcile.KindPolicies[model.ProposalUpsertDevice] = model.ReconcileActionAutoApply
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("seed state: %v", err)
+			}
+
+			// P1 (evaluated first) and P2 (evaluated second) conflict on IPv4 192.168.0.50.
+			// P2 depends on group "temp-grp".
+			// P3 (evaluated third) deletes "temp-grp" and auto-applies, making P2 invalid!
+			// A single ReconcileOnce pass must converge so P1 is NOT left falsely conflicted against P2.
+			p1, err := h.eng.SubmitProposal(ctx, model.Proposal{
+				Kind: model.ProposalUpsertDevice,
+				Payload: mustJSON(t, model.Device{
+					Hostname: "alpha",
+					MACs:     []string{"aa:bb:cc:dd:ee:01"},
+					Groups:   []string{"trusted"},
+					Reservations: []model.Reservation{
+						{NetworkID: "lan", IPv4: "192.168.0.50"},
+					},
+				}),
+				Confidence: 0.9,
+			}, "agent-1")
+			if err != nil {
+				t.Fatalf("submit p1: %v", err)
+			}
+			p2, err := h.eng.SubmitProposal(ctx, model.Proposal{
+				Kind: model.ProposalUpsertDevice,
+				Payload: mustJSON(t, model.Device{
+					Hostname: "beta",
+					MACs:     []string{"aa:bb:cc:dd:ee:02"},
+					Groups:   []string{"temp-grp"},
+					Reservations: []model.Reservation{
+						{NetworkID: "lan", IPv4: "192.168.0.50"},
+					},
+				}),
+				Confidence: 0.9,
+			}, "agent-2")
+			if err != nil {
+				t.Fatalf("submit p2: %v", err)
+			}
+			p3, err := h.eng.SubmitProposal(ctx, model.Proposal{
+				Kind:       model.ProposalDeleteGroup,
+				Payload:    mustJSON(t, map[string]string{"name": "temp-grp"}),
+				Confidence: 0.9,
+			}, "agent-3")
+			if err != nil {
+				t.Fatalf("submit p3: %v", err)
+			}
+
+			s, err := h.eng.ReconcileOnce(ctx)
+			if err != nil {
+				t.Fatalf("ReconcileOnce: %v", err)
+			}
+
+			wantP1Status := model.ProposalStatusValidated
+			wantApplied := 1
+			wantValidated := 1
+			if autoApplyDevices {
+				wantP1Status = model.ProposalStatusApplied
+				wantApplied = 2
+				wantValidated = 0
+			}
+			if s.Checked != 3 || s.Conflicted != 0 || s.Invalid != 1 || s.Applied != wantApplied || s.Validated != wantValidated {
+				t.Fatalf("unexpected summary: %+v (want checked=3 conflicted=0 invalid=1 applied=%d validated=%d)", s, wantApplied, wantValidated)
+			}
+
+			got1, _ := h.stores.Config.GetProposal(ctx, p1.ID)
+			got2, _ := h.stores.Config.GetProposal(ctx, p2.ID)
+			got3, _ := h.stores.Config.GetProposal(ctx, p3.ID)
+
+			if got1.Status != wantP1Status || len(got1.ConflictsWith) != 0 {
+				t.Errorf("p1 = status:%q conflicts:%v, want status:%q with no conflicts", got1.Status, got1.ConflictsWith, wantP1Status)
+			}
+			if got2.Status != model.ProposalStatusInvalid || len(got2.ValidationErrors) == 0 {
+				t.Errorf("p2 = status:%q errs:%v, want invalid", got2.Status, got2.ValidationErrors)
+			}
+			if got3.Status != model.ProposalStatusApplied {
+				t.Errorf("p3 = status:%q, want applied", got3.Status)
+			}
+		})
+	}
+}
+
+func TestReconcileIntervalOverflowFallsBackWithoutPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	stores, err := store.OpenPaths(ctx, filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatalf("open stores: %v", err)
+	}
+	t.Cleanup(func() { _ = stores.Close() })
+
+	// Persist a legacy state with an IntervalSec large enough to overflow time.Duration to <= 0.
+	st := model.DefaultDesiredState()
+	st.Reconcile.IntervalSec = int(math.MaxInt64/int64(time.Second)) + 10
+	if _, err := stores.Config.SaveDesiredState(ctx, st, "legacy", "overflow interval", "overflow"); err != nil {
+		t.Fatalf("SaveDesiredState: %v", err)
+	}
+
+	evBus := bus.New(32)
+	reg, err := registry.NewManager(ctx, stores, evBus)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	eng := reconcile.NewEngine(reg, stores, evBus, nil)
+
+	// Start/Stop must fall back to defaultReconcileInterval instead of panicking in time.NewTicker.
+	eng.Start(ctx)
+	eng.Stop()
 }

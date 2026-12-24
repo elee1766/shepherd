@@ -163,7 +163,11 @@ func (e *Engine) runLoop(ctx context.Context, evCh <-chan bus.Event, unsub func(
 func (e *Engine) reconcileInterval() time.Duration {
 	if e.reg != nil {
 		if st, _ := e.reg.State(); st != nil && st.Reconcile.IntervalSec > 0 {
-			return time.Duration(st.Reconcile.IntervalSec) * time.Second
+			d := time.Duration(st.Reconcile.IntervalSec) * time.Second
+			if d <= 0 {
+				return defaultReconcileInterval
+			}
+			return d
 		}
 	}
 	return defaultReconcileInterval
@@ -361,7 +365,8 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 	liveInit, _ := e.reg.State()
 
 	before := make([]model.Proposal, len(proposals))
-	phase1Decided := make([]bool, len(proposals))
+	resolved := make([]bool, len(proposals))
+	resolvedInPass := make(map[string]bool)
 
 	// Phase 1: Validate all active proposals against liveInit and identify invalid / superseded ones
 	// so invalid or superseded proposals never block valid replacements as conflicted.
@@ -375,7 +380,8 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 			p.ValidationErrors = []string{applyErr.Error()}
 			p.ConflictsWith = nil
 			p.DiffSummary = ""
-			phase1Decided[i] = true
+			resolved[i] = true
+			resolvedInPass[p.ID] = true
 			continue
 		}
 		if valErrs := registry.NormalizeAndValidate(cand); len(valErrs) > 0 {
@@ -383,7 +389,8 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 			p.ValidationErrors = formatValidationErrors(valErrs)
 			p.ConflictsWith = nil
 			p.DiffSummary = ""
-			phase1Decided[i] = true
+			resolved[i] = true
+			resolvedInPass[p.ID] = true
 			continue
 		}
 		diff := registry.Diff(liveInit, cand)
@@ -396,29 +403,41 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 			if p.FlagID != "" {
 				e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
 			}
-			phase1Decided[i] = true
+			resolved[i] = true
+			resolvedInPass[p.ID] = true
 		}
 	}
 
-	// Phase 2: Build cross-proposal conflict map ONLY across valid, non-superseded proposals.
-	proposalKeys := make(map[string][]string)
-	keyToIDs := make(map[string][]string)
-	for i, p := range proposals {
-		if phase1Decided[i] {
-			continue
+	// Phase 2: Bounded fixed-point loop across remaining unresolved active proposals.
+	// If any proposal mutates live state or transitions to invalid/superseded, re-evaluate
+	// remaining unresolved proposals so no proposal is left falsely conflicted against a
+	// sibling that became invalid/superseded in the same pass.
+	for pass := 0; pass <= len(proposals); pass++ {
+		livePass, _ := e.reg.State()
+		proposalKeys := make(map[string][]string)
+		keyToIDs := make(map[string][]string)
+		unresolvedCount := 0
+		for i, p := range proposals {
+			if resolved[i] {
+				continue
+			}
+			unresolvedCount++
+			keys := enrichedConflictKeys(p, livePass)
+			proposalKeys[p.ID] = keys
+			for _, k := range keys {
+				keyToIDs[k] = append(keyToIDs[k], p.ID)
+			}
 		}
-		keys := enrichedConflictKeys(p, liveInit)
-		proposalKeys[p.ID] = keys
-		for _, k := range keys {
-			keyToIDs[k] = append(keyToIDs[k], p.ID)
+		if unresolvedCount == 0 {
+			break
 		}
-	}
 
-	resolvedInPass := make(map[string]bool)
-
-	for i := range proposals {
-		p := &proposals[i]
-		if !phase1Decided[i] {
+		progressed := false
+		for i := range proposals {
+			if resolved[i] {
+				continue
+			}
+			p := &proposals[i]
 			live, _ := e.reg.State()
 			cand := live.Clone()
 
@@ -428,13 +447,17 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 				p.ValidationErrors = []string{applyErr.Error()}
 				p.ConflictsWith = nil
 				p.DiffSummary = ""
+				resolved[i] = true
 				resolvedInPass[p.ID] = true
+				progressed = true
 			} else if valErrs := registry.NormalizeAndValidate(cand); len(valErrs) > 0 {
 				p.Status = model.ProposalStatusInvalid
 				p.ValidationErrors = formatValidationErrors(valErrs)
 				p.ConflictsWith = nil
 				p.DiffSummary = ""
+				resolved[i] = true
 				resolvedInPass[p.ID] = true
+				progressed = true
 			} else {
 				diff := registry.Diff(live, cand)
 				if !diff.Changed {
@@ -443,7 +466,9 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 					p.ConflictsWith = nil
 					p.DiffSummary = diff.Summary
 					p.ResolvedAt = &now
+					resolved[i] = true
 					resolvedInPass[p.ID] = true
+					progressed = true
 					if p.FlagID != "" {
 						e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
 					}
@@ -474,11 +499,15 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 									p.ValidationErrors = []string{mutErr.Error()}
 								}
 								p.DiffSummary = ""
+								resolved[i] = true
 								resolvedInPass[p.ID] = true
+								progressed = true
 							} else if rev == nil {
 								p.Status = model.ProposalStatusSuperseded
 								p.ResolvedAt = &now
+								resolved[i] = true
 								resolvedInPass[p.ID] = true
+								progressed = true
 								if p.FlagID != "" {
 									e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", "superseded: desired state already up to date", now)
 								}
@@ -488,7 +517,9 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 								p.DiffSummary = rev.DiffSummary
 								p.ReviewedBy = "reconciler"
 								p.ResolvedAt = &now
+								resolved[i] = true
 								resolvedInPass[p.ID] = true
+								progressed = true
 								if p.FlagID != "" {
 									e.resolveLinkedFlag(ctx, p.FlagID, p.ID, "reconciler", fmt.Sprintf("auto-applied via proposal %s", p.ID), now)
 								}
@@ -501,6 +532,13 @@ func (e *Engine) ReconcileOnce(ctx context.Context) (ReconcileSummary, error) {
 			}
 		}
 
+		if !progressed {
+			break
+		}
+	}
+
+	for i := range proposals {
+		p := &proposals[i]
 		summary.Checked++
 		switch p.Status {
 		case model.ProposalStatusValidated:

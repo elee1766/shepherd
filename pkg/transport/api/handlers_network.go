@@ -159,10 +159,11 @@ func (s *Server) registerNetworkRoutes() {
 	}, func(ctx context.Context, in *struct {
 		Name string `path:"name"`
 	}) (*struct{ Body DeletedResponse }, error) {
-		_, err := s.deps.Registry.Mutate(ctx, actorFromCtx(ctx), "delete group "+in.Name, func(st *model.DesiredState) error {
+		norm := strings.ToLower(strings.TrimSpace(in.Name))
+		_, err := s.deps.Registry.Mutate(ctx, actorFromCtx(ctx), "delete group "+norm, func(st *model.DesiredState) error {
 			idx := -1
 			for i, g := range st.Groups {
-				if g.Name == in.Name {
+				if g.Name == norm {
 					idx = i
 					break
 				}
@@ -176,7 +177,7 @@ func (s *Server) registerNetworkRoutes() {
 		if err != nil {
 			return nil, mutationErr(err)
 		}
-		return &struct{ Body DeletedResponse }{Body: DeletedResponse{Deleted: in.Name}}, nil
+		return &struct{ Body DeletedResponse }{Body: DeletedResponse{Deleted: norm}}, nil
 	})
 
 	// --- Devices & Discovered ---

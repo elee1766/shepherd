@@ -40,16 +40,14 @@ struct {
 } drop_reasons SEC(".maps");
 
 static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction) {
-	void *data = (void *)(long)skb->data;
-	void *data_end = (void *)(long)skb->data_end;
+	__u32 off = 0;
 
-	struct ethhdr *eth = data;
-	if ((void *)(eth + 1) > data_end) {
+	struct ethhdr eth = {};
+	if (bpf_skb_load_bytes(skb, off, &eth, sizeof(eth)) < 0) {
 		return TC_ACT_UNSPEC;
 	}
-
-	__u16 h_proto = bpf_ntohs(eth->h_proto);
-	void *l3 = (void *)(eth + 1);
+	__u16 h_proto = bpf_ntohs(eth.h_proto);
+	off += sizeof(eth);
 
 	/* Strip up to two 802.1Q / 802.1AD VLAN tags. */
 	#pragma unroll
@@ -57,59 +55,96 @@ static __always_inline int account_packet(struct __sk_buff *skb, __u8 direction)
 		if (h_proto != ETH_P_8021Q && h_proto != ETH_P_8021AD) {
 			break;
 		}
-		struct vlan_hdr *vh = l3;
-		if ((void *)(vh + 1) > data_end) {
+		struct vlan_hdr vh = {};
+		if (bpf_skb_load_bytes(skb, off, &vh, sizeof(vh)) < 0) {
 			return TC_ACT_UNSPEC;
 		}
-		h_proto = bpf_ntohs(vh->h_vlan_encapsulated_proto);
-		l3 = (void *)(vh + 1);
+		h_proto = bpf_ntohs(vh.h_vlan_encapsulated_proto);
+		off += sizeof(vh);
 	}
 
 	struct flow_key key = {};
 	key.direction = direction;
 
-	void *l4 = 0;
 	__u8 parse_ports = 1;
 	if (h_proto == ETH_P_IP) {
-		struct iphdr *ip = l3;
-		if ((void *)(ip + 1) > data_end) {
+		struct iphdr ip = {};
+		if (bpf_skb_load_bytes(skb, off, &ip, sizeof(ip)) < 0) {
 			return TC_ACT_UNSPEC;
 		}
-		__u32 ihl = ip->ihl;
+		__u32 ihl = ip.ihl;
 		if (ihl < 5) {
 			return TC_ACT_UNSPEC;
 		}
 		__u32 ip_hdr_len = ihl * 4;
-		if (l3 + ip_hdr_len > data_end) {
+		if (off + ip_hdr_len > skb->len) {
 			return TC_ACT_UNSPEC;
 		}
 		key.family = 4;
-		key.proto = ip->protocol;
-		__builtin_memcpy(key.src_ip, &ip->saddr, 4);
-		__builtin_memcpy(key.dst_ip, &ip->daddr, 4);
-		if ((bpf_ntohs(ip->frag_off) & 0x1fff) != 0) {
+		key.proto = ip.protocol;
+		__builtin_memcpy(key.src_ip, &ip.saddr, 4);
+		__builtin_memcpy(key.dst_ip, &ip.daddr, 4);
+		if ((bpf_ntohs(ip.frag_off) & 0x1fff) != 0) {
 			parse_ports = 0;
 		}
-		l4 = l3 + ip_hdr_len;
+		off += ip_hdr_len;
 	} else if (h_proto == ETH_P_IPV6) {
-		struct ipv6hdr *ip6 = l3;
-		if ((void *)(ip6 + 1) > data_end) {
+		struct ipv6hdr ip6 = {};
+		if (bpf_skb_load_bytes(skb, off, &ip6, sizeof(ip6)) < 0) {
 			return TC_ACT_UNSPEC;
 		}
 		key.family = 6;
-		key.proto = ip6->nexthdr;
-		__builtin_memcpy(key.src_ip, ip6->saddr, 16);
-		__builtin_memcpy(key.dst_ip, ip6->daddr, 16);
-		l4 = (void *)(ip6 + 1);
+		__u8 nexthdr = ip6.nexthdr;
+		__builtin_memcpy(key.src_ip, ip6.saddr, 16);
+		__builtin_memcpy(key.dst_ip, ip6.daddr, 16);
+		off += sizeof(ip6);
+
+		/* Walk up to 6 IPv6 extension headers so L4 ports are extracted cleanly. */
+		#pragma unroll
+		for (int i = 0; i < 6; i++) {
+			if (nexthdr == IPPROTO_HOPOPTS || nexthdr == IPPROTO_ROUTING || nexthdr == IPPROTO_DSTOPTS) {
+				struct ipv6_opt_hdr ext = {};
+				if (bpf_skb_load_bytes(skb, off, &ext, sizeof(ext)) < 0) {
+					parse_ports = 0;
+					break;
+				}
+				nexthdr = ext.nexthdr;
+				off += ((__u32)ext.hdrlen + 1) * 8;
+			} else if (nexthdr == IPPROTO_FRAGMENT) {
+				struct ipv6_frag_hdr frag = {};
+				if (bpf_skb_load_bytes(skb, off, &frag, sizeof(frag)) < 0) {
+					parse_ports = 0;
+					break;
+				}
+				nexthdr = frag.nexthdr;
+				off += sizeof(frag);
+				/* Only initial fragment (offset == 0) carries L4 ports. */
+				if ((bpf_ntohs(frag.frag_off) & 0xfff8) != 0) {
+					parse_ports = 0;
+					break;
+				}
+			} else if (nexthdr == IPPROTO_AH) {
+				struct ipv6_opt_hdr ah = {};
+				if (bpf_skb_load_bytes(skb, off, &ah, sizeof(ah)) < 0) {
+					parse_ports = 0;
+					break;
+				}
+				nexthdr = ah.nexthdr;
+				off += ((__u32)ah.hdrlen + 2) * 4;
+			} else {
+				break;
+			}
+		}
+		key.proto = nexthdr;
 	} else {
 		return TC_ACT_UNSPEC;
 	}
 
 	if (parse_ports && (key.proto == IPPROTO_TCP || key.proto == IPPROTO_UDP)) {
-		struct l4_ports *ports = l4;
-		if ((void *)(ports + 1) <= data_end) {
-			key.src_port = bpf_ntohs(ports->source);
-			key.dst_port = bpf_ntohs(ports->dest);
+		struct l4_ports ports = {};
+		if (bpf_skb_load_bytes(skb, off, &ports, sizeof(ports)) == 0) {
+			key.src_port = bpf_ntohs(ports.source);
+			key.dst_port = bpf_ntohs(ports.dest);
 		}
 	}
 

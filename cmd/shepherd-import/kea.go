@@ -346,23 +346,46 @@ func (b *importBuilder) importKea4Reservation(netID string, pfx netip.Prefix, id
 	// Check if hostname already exists on another device (multi-NIC / multi-subnet host)
 	if devIdx, exists := b.devByHostname[hostname]; exists {
 		dev := &b.state.Devices[devIdx]
-		dev.MACs = append(dev.MACs, normMAC)
-		b.devByMAC[normMAC] = devIdx
-		hasSameNet := false
+		hasNet := false
+		sameIPOnNet := false
+		var existingIP string
 		for _, existingRes := range dev.Reservations {
-			if existingRes.NetworkID == netID && existingRes.IPv4 == ipStr {
-				hasSameNet = true
+			if existingRes.NetworkID == netID {
+				hasNet = true
+				existingIP = existingRes.IPv4
+				if existingRes.IPv4 == ipStr {
+					sameIPOnNet = true
+				}
 				break
 			}
 		}
-		if !hasSameNet {
-			dev.Reservations = append(dev.Reservations, model.Reservation{
-				NetworkID: netID,
-				IPv4:      ipStr,
-			})
-			b.reservedIP4[ipStr] = hostname
+		if !hasNet || sameIPOnNet {
+			dev.MACs = append(dev.MACs, normMAC)
+			b.devByMAC[normMAC] = devIdx
+			if !hasNet {
+				dev.Reservations = append(dev.Reservations, model.Reservation{
+					NetworkID: netID,
+					IPv4:      ipStr,
+				})
+				b.reservedIP4[ipStr] = hostname
+			}
+			return
 		}
-		return
+
+		// Same hostname on the same subnet with a different IPv4: create a distinct
+		// device with a unique suffixed hostname so two NICs never collide on the same IPv4.
+		origHostname := hostname
+		hostname = b.uniqueHostname(origHostname)
+		b.conflict(Conflict{
+			Kind:       "duplicate_hostname",
+			Key:        origHostname,
+			SourceA:    "kea-dhcp4",
+			ValueA:     existingIP,
+			SourceB:    "kea-dhcp4",
+			ValueB:     ipStr,
+			Resolution: fmt.Sprintf("created distinct device %s for MAC %s (%s) on %s", hostname, normMAC, ipStr, netID),
+			Severity:   "medium",
+		})
 	}
 
 	// Create new device
@@ -483,8 +506,8 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 			}
 		}
 
-		// Reservations (attach IPv6 interface ID to matching device if present)
-		for _, r := range sub.Reservations {
+		// Reservations (attach IPv6 interface ID to matching device or create IPv6-only device)
+		for resIdx, r := range sub.Reservations {
 			if len(r.IPAddresses) == 0 {
 				continue
 			}
@@ -503,9 +526,11 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 			}
 
 			devIdx := -1
+			var normMAC string
 			if r.HWAddress != "" {
 				if hw, err := net.ParseMAC(strings.TrimSpace(r.HWAddress)); err == nil && len(hw) == 6 {
-					if idx, ok := b.devByMAC[strings.ToLower(hw.String())]; ok {
+					normMAC = strings.ToLower(hw.String())
+					if idx, ok := b.devByMAC[normMAC]; ok {
 						devIdx = idx
 					}
 				}
@@ -516,6 +541,39 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 				}
 			}
 			if devIdx == -1 {
+				if normMAC == "" {
+					b.warn("kea-dhcp6 %s reservation[%d] (%q, %s): no matching device and missing/invalid hw-address %q (duid %q), skipping",
+						netCfg.ID, resIdx, r.Hostname, ip6, r.HWAddress, r.DUID)
+					continue
+				}
+				hostname := sanitizeHostname(r.Hostname)
+				if hostname == "" {
+					hostname = fmt.Sprintf("host6-%x", iid)
+				}
+				hostname = b.uniqueHostname(hostname)
+				dev := model.Device{
+					ID:       b.uniqueDeviceID(hostname),
+					Hostname: hostname,
+					MACs:     []string{normMAC},
+					Reservations: []model.Reservation{
+						{
+							NetworkID:       netCfg.ID,
+							IPv6InterfaceID: iidStr,
+						},
+					},
+					Aliases: []string{},
+					Groups:  []string{},
+					DNSPolicy: model.DeviceDNSPolicy{
+						BlockingMode: "inherit",
+						CustomRules:  []string{},
+					},
+				}
+				devIdx = len(b.state.Devices)
+				b.state.Devices = append(b.state.Devices, dev)
+				b.devByHostname[hostname] = devIdx
+				b.devByMAC[normMAC] = devIdx
+				b.usedHostnames[hostname] = struct{}{}
+				b.reservedIP6[key] = hostname
 				continue
 			}
 

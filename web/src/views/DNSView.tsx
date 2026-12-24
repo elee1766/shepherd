@@ -226,7 +226,11 @@ function RankedListPanel({
                 </div>
               </div>
               <div className="mt-1.5">
-                <ProgressBar percent={(item.count / max) * 100} colorClass={barColorClass} />
+                <ProgressBar
+                  percent={(item.count / max) * 100}
+                  colorClass={barColorClass}
+                  thresholdColors={false}
+                />
               </div>
             </li>
           ))}
@@ -544,6 +548,7 @@ export function DNSView() {
 
   // --- Handlers ---
   const openAddBlocklist = () => {
+    setError(null)
     setEditingBlocklistId(null)
     setBlocklistForm({
       id: '',
@@ -556,6 +561,7 @@ export function DNSView() {
   }
 
   const openEditBlocklist = (bl: BlocklistInfo) => {
+    setError(null)
     setEditingBlocklistId(bl.id)
     setBlocklistForm({
       id: bl.id,
@@ -565,6 +571,11 @@ export function DNSView() {
       refresh_interval_hours: bl.refresh_interval_hours || 24,
     })
     setBlocklistModalOpen(true)
+  }
+
+  const closeBlocklistModal = () => {
+    setBlocklistModalOpen(false)
+    setError(null)
   }
 
   const handleSaveBlocklist = (e: React.FormEvent) => {
@@ -597,6 +608,7 @@ export function DNSView() {
   }
 
   const openAddRecord = () => {
+    setError(null)
     setEditingRecordId(null)
     setRecordForm({
       id: '',
@@ -611,6 +623,7 @@ export function DNSView() {
   }
 
   const openEditRecord = useCallback((rec: DNSRecord) => {
+    setError(null)
     setEditingRecordId(rec.id)
     setRecordForm({
       id: rec.id,
@@ -623,6 +636,11 @@ export function DNSView() {
     })
     setRecordModalOpen(true)
   }, [])
+
+  const closeRecordModal = () => {
+    setRecordModalOpen(false)
+    setError(null)
+  }
 
   const handleSaveRecord = (e: React.FormEvent) => {
     e.preventDefault()
@@ -2245,7 +2263,8 @@ export function DNSView() {
       {/* Modal: Add / Edit Blocklist */}
       <ModalDialog
         open={blocklistModalOpen}
-        onClose={() => setBlocklistModalOpen(false)}
+        onClose={closeBlocklistModal}
+        error={error}
         title={editingBlocklistId ? 'Edit Blocklist' : 'Add Blocklist'}
         subtitle="Subscribe to a remote Hosts or AdGuard/AdBlock filter list"
       >
@@ -2299,11 +2318,7 @@ export function DNSView() {
           </div>
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button
-              type="button"
-              onClick={() => setBlocklistModalOpen(false)}
-              className="btn-secondary text-xs"
-            >
+            <button type="button" onClick={closeBlocklistModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={saveBlocklistMutation.isPending} className="btn-primary text-xs">
@@ -2321,7 +2336,8 @@ export function DNSView() {
       {/* Modal: Add / Edit Custom DNS Record */}
       <ModalDialog
         open={recordModalOpen}
-        onClose={() => setRecordModalOpen(false)}
+        onClose={closeRecordModal}
+        error={error}
         title={editingRecordId ? 'Edit Local DNS Record' : 'Add Local DNS Record'}
         subtitle="Authoritative LAN override (supports wildcards like *.lab.lan)"
       >
@@ -2400,7 +2416,7 @@ export function DNSView() {
           </div>
 
           <div className="flex justify-end gap-2 border-t border-line pt-3">
-            <button type="button" onClick={() => setRecordModalOpen(false)} className="btn-secondary text-xs">
+            <button type="button" onClick={closeRecordModal} className="btn-secondary text-xs">
               Cancel
             </button>
             <button type="submit" disabled={saveRecordMutation.isPending} className="btn-primary text-xs">

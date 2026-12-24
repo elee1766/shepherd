@@ -216,16 +216,13 @@ func decodeValues(src []byte, count int) ([]float64, error) {
 	}
 	mode := src[0]
 	body := src[1:]
-	if (mode == valEncDecimalDelta || mode == valEncDecimalDoD) && count > len(body)-1 {
-		return nil, errors.New("tsdb: corrupt decimal value count")
-	}
-	out := make([]float64, count)
 
 	switch mode {
 	case valEncConst:
 		if len(body) < 8 {
 			return nil, errors.New("tsdb: truncated const value")
 		}
+		out := make([]float64, count)
 		v := math.Float64frombits(binary.LittleEndian.Uint64(body[:8]))
 		for i := range out {
 			out[i] = v
@@ -236,6 +233,10 @@ func decodeValues(src []byte, count int) ([]float64, error) {
 		if len(body) < 2 || int(body[0]) >= len(pow10) {
 			return nil, errors.New("tsdb: invalid decimal delta header")
 		}
+		if count > len(body)-1 {
+			return nil, errors.New("tsdb: corrupt decimal value count")
+		}
+		out := make([]float64, count)
 		div := pow10[body[0]]
 		off := 1
 		cur, n := binary.Varint(body[off:])
@@ -259,6 +260,10 @@ func decodeValues(src []byte, count int) ([]float64, error) {
 		if len(body) < 2 || int(body[0]) >= len(pow10) {
 			return nil, errors.New("tsdb: invalid decimal dod header")
 		}
+		if count > len(body)-1 {
+			return nil, errors.New("tsdb: corrupt decimal value count")
+		}
+		out := make([]float64, count)
 		div := pow10[body[0]]
 		off := 1
 		cur, n := binary.Varint(body[off:])
@@ -290,10 +295,10 @@ func decodeValues(src []byte, count int) ([]float64, error) {
 		return out, nil
 
 	case valEncFloatXOR:
-		need := 8 + (count-1)*8
-		if len(body) < need {
+		if len(body) < 8 || count-1 > (len(body)-8)/8 {
 			return nil, errors.New("tsdb: truncated xor value block")
 		}
+		out := make([]float64, count)
 		prev := binary.LittleEndian.Uint64(body[:8])
 		out[0] = math.Float64frombits(prev)
 		if count == 1 {

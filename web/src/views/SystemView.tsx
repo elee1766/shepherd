@@ -531,6 +531,7 @@ export function SystemView() {
   }
 
   const handleDownloadYAML = () => {
+    if (!yamlValue.trim() || (yamlDraft === null && !yamlQ.isSuccess)) return
     const blob = new Blob([yamlValue], { type: 'application/yaml;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -541,6 +542,7 @@ export function SystemView() {
   }
 
   const openRevisionDrawer = (id: number, mode: DrawerMode) => {
+    setErrorBanner(null)
     setSelectedRevId(id)
     setDrawerMode(mode)
     setConfirmRollbackId(null)
@@ -883,6 +885,7 @@ export function SystemView() {
   )
 
   const yamlBusy = yamlQ.isFetching || planYAMLMutation.isPending || applyYAMLMutation.isPending
+  const yamlUnavailable = !yamlValue.trim() || (yamlDraft === null && !yamlQ.isSuccess)
   const cpuPct = host?.cpu_pct ?? 0
   const memPct = host?.mem_pct ?? 0
   const diskPct = host?.disk_pct ?? 0
@@ -976,14 +979,21 @@ export function SystemView() {
                 <RefreshCw className={`h-3.5 w-3.5 ${yamlQ.isFetching ? 'animate-spin' : ''}`} />
                 Reload
               </button>
-              <button type="button" onClick={handleDownloadYAML} className="btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={handleDownloadYAML}
+                disabled={yamlUnavailable}
+                className="btn-secondary text-xs"
+              >
                 <Download className="h-3.5 w-3.5" />
                 Download YAML
               </button>
               <button
                 type="button"
-                onClick={() => planYAMLMutation.mutate(yamlValue)}
-                disabled={yamlBusy}
+                onClick={() => {
+                  if (!yamlUnavailable) planYAMLMutation.mutate(yamlValue)
+                }}
+                disabled={yamlBusy || yamlUnavailable}
                 className="btn-secondary text-xs"
               >
                 <GitCompareArrows className="h-3.5 w-3.5" />
@@ -991,13 +1001,15 @@ export function SystemView() {
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  applyYAMLMutation.mutate({
-                    text: yamlValue,
-                    summary: yamlSummary.trim() || undefined,
-                  })
-                }
-                disabled={yamlBusy}
+                onClick={() => {
+                  if (!yamlUnavailable) {
+                    applyYAMLMutation.mutate({
+                      text: yamlValue,
+                      summary: yamlSummary.trim() || undefined,
+                    })
+                  }
+                }}
+                disabled={yamlBusy || yamlUnavailable}
                 className="btn-primary text-xs"
               >
                 <Upload className="h-3.5 w-3.5" />
@@ -1482,7 +1494,9 @@ export function SystemView() {
         onClose={() => {
           setSelectedRevId(null)
           setConfirmRollbackId(null)
+          setErrorBanner(null)
         }}
+        error={errorBanner}
         widthClass="max-w-[780px]"
         title={
           selectedRevId !== null
@@ -1738,7 +1752,7 @@ export function SystemView() {
                           {computedDiff.sideRows.map((row, idx) => (
                             <div key={idx} className="grid grid-cols-2 border-b border-line/50">
                               <div
-                                className={`flex border-r border-line ${
+                                className={`flex min-w-0 overflow-x-auto border-r border-line ${
                                   row.left?.type === 'remove'
                                     ? 'bg-danger/10 text-danger'
                                     : row.left?.type === 'empty'
@@ -1755,7 +1769,7 @@ export function SystemView() {
                                 <span className="whitespace-pre pr-2">{row.left?.text ?? ''}</span>
                               </div>
                               <div
-                                className={`flex ${
+                                className={`flex min-w-0 overflow-x-auto ${
                                   row.right?.type === 'add'
                                     ? 'bg-ok/10 text-ok'
                                     : row.right?.type === 'empty'

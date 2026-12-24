@@ -185,6 +185,13 @@ func (s *Server) registerStateRoutes() {
 		if err != nil {
 			return nil, huma.Error500InternalServerError(err.Error())
 		}
+		if p, ok := auth.FromContext(ctx); !ok || !p.HasScope(auth.ScopeAdmin) {
+			if rev != nil {
+				cp := *rev
+				cp.StateJSON = ""
+				rev = &cp
+			}
+		}
 		return &struct{ Body RevisionDetailResponse }{
 			Body: RevisionDetailResponse{Revision: rev, State: redactStateForContext(ctx, st)},
 		}, nil

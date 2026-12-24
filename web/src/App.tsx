@@ -1,5 +1,5 @@
 import { useHotkeys } from '@mantine/hooks'
-import { useAtom, useAtomValue } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import {
   Bell,
   GitFork,
@@ -21,7 +21,13 @@ import React, { Suspense, useEffect, useMemo, useState } from 'react'
 import { Link, Route, Switch } from 'wouter'
 import { api, getErrorMessage } from './api'
 import { CommandPalette, type CommandItem } from './components/ui/UniFiPrimitives'
-import { commandPaletteOpenAtom, themeAtom, wsConnectedAtom } from './state/atoms'
+import {
+  commandPaletteOpenAtom,
+  lastWSEventAtom,
+  liveDNSStreamAtom,
+  themeAtom,
+  wsConnectedAtom,
+} from './state/atoms'
 import {
   qk,
   queryClient,
@@ -164,6 +170,8 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useAtom(commandPaletteOpenAtom)
   const pathname = useAtomValue(pathnameAtom)
   const wsConnected = useAtomValue(wsConnectedAtom)
+  const setLiveDNSStream = useSetAtom(liveDNSStreamAtom)
+  const setLastWSEvent = useSetAtom(lastWSEventAtom)
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [username, setUsername] = useState('')
@@ -261,6 +269,10 @@ export default function App() {
     } catch {
       // best-effort server logout
     } finally {
+      setMobileMenuOpen(false)
+      setPaletteOpen(false)
+      setLiveDNSStream([])
+      setLastWSEvent(null)
       queryClient.clear()
       queryClient.setQueryData(qk.authStatus, { needs_setup: false, authenticated: false })
     }

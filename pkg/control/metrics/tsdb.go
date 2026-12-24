@@ -306,21 +306,25 @@ func (t *TSDB) RunRollup(_ context.Context, now time.Time) error {
 	now = now.UTC()
 
 	// Seed high-water bucket watermarks lazily from existing 1m/1h data so restarts
-	// do not re-roll previously downsampled windows.
+	// do not re-roll previously downsampled windows. Ignore future timestamps written
+	// before NTP stepped the clock backward.
 	if t.lastRollup1m.IsZero() {
-		if maxTS, ok := t.engine.MaxTimestamp(Resolution1m); ok {
+		if maxTS, ok := t.engine.MaxTimestamp(Resolution1m); ok && !maxTS.After(now) {
 			t.lastRollup1m = maxTS.UTC().Truncate(time.Minute).Add(time.Minute)
 		}
 	}
 	if t.lastRollup1h.IsZero() {
-		if maxTS, ok := t.engine.MaxTimestamp(Resolution1h); ok {
+		if maxTS, ok := t.engine.MaxTimestamp(Resolution1h); ok && !maxTS.After(now) {
 			t.lastRollup1h = maxTS.UTC().Truncate(time.Hour).Add(time.Hour)
 		}
 	}
 
 	// Roll 10s -> 1m only for newly completed 1m buckets since lastRollup1m.
 	end1m := now.Truncate(time.Minute)
-	from1m := now.Add(-t.retention1m)
+	if !t.lastRollup1m.IsZero() && t.lastRollup1m.After(end1m) {
+		t.lastRollup1m = end1m.Add(-time.Minute)
+	}
+	from1m := now.Add(-t.retention1m).Truncate(time.Minute)
 	if !t.lastRollup1m.IsZero() && t.lastRollup1m.After(from1m) {
 		from1m = t.lastRollup1m
 	}
@@ -333,7 +337,10 @@ func (t *TSDB) RunRollup(_ context.Context, now time.Time) error {
 
 	// Roll 1m -> 1h only for newly completed 1h buckets since lastRollup1h.
 	end1h := now.Truncate(time.Hour)
-	from1h := now.Add(-t.retention1h)
+	if !t.lastRollup1h.IsZero() && t.lastRollup1h.After(end1h) {
+		t.lastRollup1h = end1h.Add(-time.Hour)
+	}
+	from1h := now.Add(-t.retention1h).Truncate(time.Hour)
 	if !t.lastRollup1h.IsZero() && t.lastRollup1h.After(from1h) {
 		from1h = t.lastRollup1h
 	}

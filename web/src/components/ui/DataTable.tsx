@@ -16,7 +16,7 @@ import {
   type SortingState,
 } from '@tanstack/react-table'
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, Search } from 'lucide-react'
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 
 export const unifiTableFeatures = tableFeatures({
   rowSortingFeature,
@@ -63,6 +63,7 @@ export function DataTable<TData extends RowData>({
     features: unifiTableFeatures,
     data,
     columns,
+    autoResetPageIndex: false,
     state: {
       sorting,
       globalFilter,
@@ -75,6 +76,12 @@ export function DataTable<TData extends RowData>({
   const rows = table.getRowModel().rows
   const totalFiltered = table.getFilteredRowModel().rows.length
   const pageCount = table.getPageCount()
+
+  useEffect(() => {
+    if (pageCount > 0 && pagination.pageIndex >= pageCount) {
+      table.setPageIndex(Math.max(0, pageCount - 1))
+    }
+  }, [table, pageCount, pagination.pageIndex])
 
   return (
     <div className="space-y-3">

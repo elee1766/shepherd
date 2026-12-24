@@ -269,6 +269,88 @@ func TestTSDBRunRollupRepeatedCallsDoNotDuplicate(t *testing.T) {
 	}
 }
 
+func TestTSDBRollupRecoversFromBackwardClockSkew(t *testing.T) {
+	ctx := context.Background()
+	eng := openTestTSDBEngine(t)
+	ts := metrics.NewTSDB(eng, metrics.TSDBConfig{})
+
+	// 1. Pre-NTP boot: clock is skewed 24h in the future.
+	futureNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	futureMin := futureNow.Add(-time.Minute)
+	if err := ts.Record(ctx, []model.MetricPoint{
+		{Timestamp: futureMin, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 900},
+		{Timestamp: futureMin.Add(10 * time.Second), Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 1100},
+	}); err != nil {
+		t.Fatalf("Record future 10s: %v", err)
+	}
+	if err := ts.RunRollup(ctx, futureNow); err != nil {
+		t.Fatalf("RunRollup future: %v", err)
+	}
+
+	// 2. NTP steps the clock backward 24h to real time.
+	realNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	if err := ts.Record(ctx, []model.MetricPoint{
+		{Timestamp: realNow, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 100},
+		{Timestamp: realNow.Add(10 * time.Second), Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 200},
+	}); err != nil {
+		t.Fatalf("Record real 10s: %v", err)
+	}
+	// RunRollup at 12:01:30Z (non-aligned seconds verify truncation of from1m/from1h too).
+	if err := ts.RunRollup(ctx, realNow.Add(time.Minute+30*time.Second)); err != nil {
+		t.Fatalf("RunRollup after NTP step (1m): %v", err)
+	}
+	got1m, err := ts.Query(ctx, metrics.Resolution1m, metrics.SeriesWANRxBps, "eth1", realNow, realNow)
+	if err != nil {
+		t.Fatalf("Query real 1m: %v", err)
+	}
+	if len(got1m) != 1 || math.Abs(got1m[0].Value-150) > 1e-6 {
+		t.Fatalf("expected 1m rollup avg=150 after backward NTP step, got %+v", got1m)
+	}
+
+	if err := ts.RunRollup(ctx, realNow.Add(time.Hour+15*time.Second)); err != nil {
+		t.Fatalf("RunRollup after NTP step (1h): %v", err)
+	}
+	got1h, err := ts.Query(ctx, metrics.Resolution1h, metrics.SeriesWANRxBps, "eth1", realNow, realNow)
+	if err != nil {
+		t.Fatalf("Query real 1h: %v", err)
+	}
+	if len(got1h) != 1 || math.Abs(got1h[0].Value-150) > 1e-6 {
+		t.Fatalf("expected 1h rollup avg=150 after backward NTP step, got %+v", got1h)
+	}
+
+	// 3. Restart over the same engine (which still contains the future 2026-12-25 samples):
+	// seeding watermarks from MaxTimestamp must ignore timestamps after now.
+	ts2 := metrics.NewTSDB(eng, metrics.TSDBConfig{})
+	nextHour := realNow.Add(time.Hour)
+	if err := ts2.Record(ctx, []model.MetricPoint{
+		{Timestamp: nextHour, Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 300},
+		{Timestamp: nextHour.Add(10 * time.Second), Series: metrics.SeriesWANRxBps, Label: "eth1", Value: 500},
+	}); err != nil {
+		t.Fatalf("Record post-restart 10s: %v", err)
+	}
+	if err := ts2.RunRollup(ctx, nextHour.Add(time.Minute)); err != nil {
+		t.Fatalf("post-restart RunRollup (1m): %v", err)
+	}
+	got1mNext, err := ts2.Query(ctx, metrics.Resolution1m, metrics.SeriesWANRxBps, "eth1", nextHour, nextHour)
+	if err != nil {
+		t.Fatalf("Query post-restart 1m: %v", err)
+	}
+	if len(got1mNext) != 1 || math.Abs(got1mNext[0].Value-400) > 1e-6 {
+		t.Fatalf("expected post-restart 1m rollup avg=400 despite future MaxTimestamp, got %+v", got1mNext)
+	}
+
+	if err := ts2.RunRollup(ctx, nextHour.Add(time.Hour)); err != nil {
+		t.Fatalf("post-restart RunRollup (1h): %v", err)
+	}
+	got1hNext, err := ts2.Query(ctx, metrics.Resolution1h, metrics.SeriesWANRxBps, "eth1", nextHour, nextHour)
+	if err != nil {
+		t.Fatalf("Query post-restart 1h: %v", err)
+	}
+	if len(got1hNext) != 1 || math.Abs(got1hNext[0].Value-400) > 1e-6 {
+		t.Fatalf("expected post-restart 1h rollup avg=400 despite future MaxTimestamp, got %+v", got1hNext)
+	}
+}
+
 func TestPrometheusHandlerFormat(t *testing.T) {
 	h := metrics.PrometheusHandler(metrics.PrometheusDeps{
 		DNS: func() *metrics.DNSMetrics {

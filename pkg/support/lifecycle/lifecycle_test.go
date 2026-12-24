@@ -734,21 +734,35 @@ func TestUpgradeManagerCloseUnregistersPidFileAndListenUDPOnInterface(t *testing
 	if err != nil {
 		t.Fatalf("ListenTCP: %v", err)
 	}
+	if _, ok := tcpLn.(*net.TCPListener); !ok {
+		t.Fatalf("ListenTCP returned %T, want raw *net.TCPListener", tcpLn)
+	}
 	udpPC, err := mgr.ListenUDPOnInterface(ctx, "udp4", "lo", "127.0.0.1:0", false)
 	if err != nil {
 		t.Fatalf("ListenUDPOnInterface: %v", err)
 	}
-
-	if got := len(mgr.Status().Listeners); got != 2 {
-		t.Fatalf("expected 2 registered listeners, got %d: %v", got, mgr.Status().Listeners)
+	if _, ok := udpPC.(*net.UDPConn); !ok {
+		t.Fatalf("ListenUDPOnInterface returned %T, want raw *net.UDPConn", udpPC)
+	}
+	udpPlain, err := mgr.ListenUDP(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	if _, ok := udpPlain.(*net.UDPConn); !ok {
+		t.Fatalf("ListenUDP returned %T, want raw *net.UDPConn", udpPlain)
 	}
 
-	// Closing wrapped sockets must automatically unregister them from mgr.listeners.
+	if got := len(mgr.Status().Listeners); got != 3 {
+		t.Fatalf("expected 3 registered listeners, got %d: %v", got, mgr.Status().Listeners)
+	}
+
+	// Closing raw sockets must lazily prune them in Status().
 	_ = tcpLn.Close()
-	if got := len(mgr.Status().Listeners); got != 1 {
-		t.Fatalf("expected 1 listener after tcp Close, got %d: %v", got, mgr.Status().Listeners)
+	if got := len(mgr.Status().Listeners); got != 2 {
+		t.Fatalf("expected 2 listeners after tcp Close, got %d: %v", got, mgr.Status().Listeners)
 	}
 	_ = udpPC.Close()
+	_ = udpPlain.Close()
 	if got := len(mgr.Status().Listeners); got != 0 {
 		t.Fatalf("expected 0 listeners after udp Close, got %d: %v", got, mgr.Status().Listeners)
 	}
@@ -795,4 +809,94 @@ func TestUpgradeManagerCloseUnregistersPidFileAndListenUDPOnInterface(t *testing
 		t.Fatalf("expected eth3 FD 5, got file=%v meta=%+v", fEth, metaEth)
 	}
 	_ = fEth.Close()
+}
+
+func TestIsEquivalentHostNoCrossFamilyMatch(t *testing.T) {
+	if isEquivalentHost("0.0.0.0", "::") || isEquivalentHost("::", "0.0.0.0") {
+		t.Fatal("0.0.0.0 and :: must never be considered equivalent hosts")
+	}
+	for _, tc := range [][2]string{
+		{"", "0.0.0.0"},
+		{"0.0.0.0", ""},
+		{"", "::"},
+		{"::", ""},
+		{"0.0.0.0", "0.0.0.0"},
+		{"::", "::"},
+		{"", ""},
+	} {
+		if !isEquivalentHost(tc[0], tc[1]) {
+			t.Errorf("isEquivalentHost(%q, %q) = false, want true", tc[0], tc[1])
+		}
+	}
+	if isEquivalentHost("127.0.0.1", "") || isEquivalentHost("127.0.0.1", "0.0.0.0") {
+		t.Fatal("specific host must not match wildcard")
+	}
+}
+
+func TestNewUpgradeManagerClosesInheritedFDsOnFailure(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// Dup the pipe read end so os.NewFile inside loadInherited owns an independent FD.
+	dupFD, err := syscall.Dup(int(r.Fd()))
+	if err != nil {
+		_ = r.Close()
+		t.Fatal(err)
+	}
+	_ = r.Close()
+
+	metaJSON, err := json.Marshal([]InheritedFDMeta{
+		{FD: dupFD, Network: "tcp", RequestedAddr: "127.0.0.1:8080", LocalAddr: "127.0.0.1:8080"},
+	})
+	if err != nil {
+		_ = syscall.Close(dupFD)
+		t.Fatal(err)
+	}
+
+	t.Setenv(EnvFDsMeta, string(metaJSON))
+	t.Setenv(EnvReadyFD, "not-an-fd")
+
+	if _, err := NewUpgradeManager(Options{Version: "test"}); err == nil {
+		t.Fatal("expected NewUpgradeManager to fail on invalid READY FD")
+	}
+
+	// Verify dupFD was closed by m.Close() instead of leaking.
+	var st syscall.Stat_t
+	if err := syscall.Fstat(dupFD, &st); !errors.Is(err, syscall.EBADF) {
+		_ = syscall.Close(dupFD)
+		t.Fatalf("expected inherited fd %d to be closed (EBADF), got err=%v", dupFD, err)
+	}
+}
+
+func TestTriggerUpgradeFailureRestoresParentPidFile(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "shepherd.pid")
+	// Simulate stale/child PID written before upgrade abort.
+	if err := os.WriteFile(pidFile, []byte("999999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewUpgradeManager(Options{
+		Version: "test",
+		PidFile: pidFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Trigger upgrade with a nonexistent binary -> aborts via fail() and restores parent PID.
+	if err := mgr.TriggerUpgrade(context.Background(), filepath.Join(t.TempDir(), "missing-bin")); err == nil {
+		t.Fatal("expected TriggerUpgrade to fail for missing binary")
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pidfile: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("pidfile = %q, want parent PID %d", strings.TrimSpace(string(raw)), os.Getpid())
+	}
 }

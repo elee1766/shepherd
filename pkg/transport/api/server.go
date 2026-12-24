@@ -105,10 +105,11 @@ type Deps struct {
 }
 
 type wsClient struct {
-	conn *websocket.Conn
-	send chan []byte
-	done chan struct{}
-	once sync.Once
+	conn    *websocket.Conn
+	send    chan []byte
+	done    chan struct{}
+	isAdmin bool
+	once    sync.Once
 }
 
 func (c *wsClient) close() {
@@ -202,7 +203,26 @@ func (s *Server) Close() {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.yamlStateMiddleware(s.mux)
+	return s.dohMiddleware(s.yamlStateMiddleware(s.mux))
+}
+
+func (s *Server) dohMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.deps.DNS != nil && s.deps.DNS.DoHHandler() != nil && s.deps.Registry != nil {
+			st, _ := s.deps.Registry.State()
+			if st.DNS.Enabled && st.DNS.DoHEnabled {
+				dohPath := st.DNS.DoHPath
+				if dohPath == "" {
+					dohPath = "/dns-query"
+				}
+				if r.URL.Path == dohPath {
+					s.deps.DNS.DoHHandler().ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) authAndMetaMiddleware(ctx huma.Context, next func(huma.Context)) {
@@ -210,7 +230,7 @@ func (s *Server) authAndMetaMiddleware(ctx huma.Context, next func(huma.Context)
 	reqCtx := context.WithValue(ctx.Context(), clientIPCtxKey{}, clientIP(r))
 	if s.deps.Auth != nil {
 		if p, ok := s.deps.Auth.Authenticate(r); ok {
-			if p.Method == "session" && isStateChangingMethod(r.Method) && !checkSameOriginCSRF(r) {
+			if (p.Method == "session" || p.Method == "proxy") && isStateChangingMethod(r.Method) && !checkSameOriginCSRF(r) {
 				_ = huma.WriteErr(s.humaAPI, ctx, http.StatusForbidden, "cross-origin session mutation rejected")
 				return
 			}
@@ -252,17 +272,7 @@ func (s *Server) routes() {
 		s.mux.Handle("GET /api/v1/ws", s.deps.Auth.RequireScope(auth.ScopeReadOnly, http.HandlerFunc(s.handleWS)))
 	}
 
-	// Optional DoH endpoint on the same HTTP server when enabled.
-	if s.deps.DNS != nil && s.deps.DNS.DoHHandler() != nil && s.deps.Registry != nil {
-		st, _ := s.deps.Registry.State()
-		dohPath := st.DNS.DoHPath
-		if dohPath == "" {
-			dohPath = "/dns-query"
-		}
-		s.mux.Handle(dohPath, s.deps.DNS.DoHHandler())
-	}
-
-	// Embedded Web UI SPA.
+	// Embedded Web UI SPA (DoH is dispatched dynamically via dohMiddleware).
 	if s.deps.WebFS != nil {
 		s.mux.Handle("/", spaHandler(s.deps.WebFS))
 	}
@@ -356,7 +366,7 @@ func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
 					writeErr(w, http.StatusUnauthorized, "authentication required")
 					return
 				}
-				if p.Method == "session" && !checkSameOriginCSRF(r) {
+				if (p.Method == "session" || p.Method == "proxy") && !checkSameOriginCSRF(r) {
 					writeErr(w, http.StatusForbidden, "cross-origin session mutation rejected")
 					return
 				}
@@ -374,6 +384,10 @@ func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
 			}
 			if int64(len(raw)) > maxStateBytes {
 				writeErr(w, http.StatusRequestEntityTooLarge, "state payload exceeds 8 MiB limit")
+				return
+			}
+			if len(bytes.TrimSpace(raw)) == 0 {
+				writeErr(w, http.StatusBadRequest, "state payload must not be empty")
 				return
 			}
 			if isYAMLRequest(r) {
@@ -418,10 +432,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	isAdmin := false
+	if p, ok := auth.FromContext(r.Context()); ok && p.HasScope(auth.ScopeAdmin) {
+		isAdmin = true
+	}
 	client := &wsClient{
-		conn: conn,
-		send: make(chan []byte, 64),
-		done: make(chan struct{}),
+		conn:    conn,
+		send:    make(chan []byte, 64),
+		done:    make(chan struct{}),
+		isAdmin: isAdmin,
 	}
 	s.wsMu.Lock()
 	s.wsConns[client] = struct{}{}
@@ -475,11 +494,21 @@ func (s *Server) broadcastLoop() {
 			if err != nil {
 				continue
 			}
+			rawNonAdmin := raw
+			if redEv, redacted := redactEventForNonAdmin(ev); redacted {
+				if b, err := json.Marshal(redEv); err == nil {
+					rawNonAdmin = b
+				}
+			}
 			var stalled []*wsClient
 			s.wsMu.RLock()
 			for client := range s.wsConns {
+				msg := raw
+				if !client.isAdmin {
+					msg = rawNonAdmin
+				}
 				select {
-				case client.send <- raw:
+				case client.send <- msg:
 				default:
 					stalled = append(stalled, client)
 				}
@@ -562,6 +591,58 @@ func redactStateForContext(ctx context.Context, st *model.DesiredState) *model.D
 	cp := st.Clone()
 	cp.Topology = redactTopologyForContext(ctx, cp.Topology)
 	return cp
+}
+
+func redactProposalPayload(kind string, raw json.RawMessage) json.RawMessage {
+	if kind != model.ProposalUpsertInfraNode || len(raw) == 0 {
+		return raw
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return raw
+	}
+	changed := false
+	for _, k := range []string{"snmp_community", "snmp_v3_auth_pass", "snmp_v3_priv_pass"} {
+		if _, ok := m[k]; ok {
+			delete(m, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(b)
+}
+
+func redactProposalForContext(ctx context.Context, p model.Proposal) model.Proposal {
+	if pr, ok := auth.FromContext(ctx); ok && pr.HasScope(auth.ScopeAdmin) {
+		return p
+	}
+	p.Payload = redactProposalPayload(p.Kind, p.Payload)
+	return p
+}
+
+func redactEventForNonAdmin(ev bus.Event) (bus.Event, bool) {
+	switch pl := ev.Payload.(type) {
+	case model.Proposal:
+		if pl.Kind == model.ProposalUpsertInfraNode {
+			pl.Payload = redactProposalPayload(pl.Kind, pl.Payload)
+			ev.Payload = pl
+			return ev, true
+		}
+	case *model.Proposal:
+		if pl != nil && pl.Kind == model.ProposalUpsertInfraNode {
+			cp := *pl
+			cp.Payload = redactProposalPayload(cp.Kind, cp.Payload)
+			ev.Payload = &cp
+			return ev, true
+		}
+	}
+	return ev, false
 }
 
 // --- HTTP Helpers for Non-Huma Handlers ---

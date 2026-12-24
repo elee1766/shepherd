@@ -233,6 +233,7 @@ export function TopologyCanvas({
   const themeRef = useRef(theme)
   const hasAutoFitRef = useRef(false)
   const prevOrientationRef = useRef(orientation)
+  const didDragRef = useRef(false)
 
   useEffect(() => {
     onSelectNodeRef.current = onSelectNode
@@ -376,18 +377,26 @@ export function TopologyCanvas({
 
       // Pointer drag pan + wheel zoom directly on the canvas
       let dragging = false
+      let startX = 0
+      let startY = 0
       let lastX = 0
       let lastY = 0
 
       const onDown = (e: PointerEvent) => {
         if (e.button !== 0) return
         dragging = true
+        didDragRef.current = false
+        startX = e.clientX
+        startY = e.clientY
         lastX = e.clientX
         lastY = e.clientY
         app.canvas.style.cursor = 'grabbing'
       }
       const onMove = (e: PointerEvent) => {
         if (!dragging) return
+        if (!didDragRef.current && Math.hypot(e.clientX - startX, e.clientY - startY) > 4) {
+          didDragRef.current = true
+        }
         const dx = e.clientX - lastX
         const dy = e.clientY - lastY
         lastX = e.clientX
@@ -417,12 +426,14 @@ export function TopologyCanvas({
       app.canvas.addEventListener('pointerdown', onDown)
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onUp)
       app.canvas.addEventListener('wheel', onWheel, { passive: false })
 
       cleanupEvents = () => {
         app.canvas.removeEventListener('pointerdown', onDown)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onUp)
         app.canvas.removeEventListener('wheel', onWheel)
       }
 
@@ -617,6 +628,7 @@ export function TopologyCanvas({
       card.on('pointerout', () => drawCard(false))
       card.on('pointertap', (e) => {
         e.stopPropagation()
+        if (didDragRef.current) return
         onSelectNodeRef.current(node)
       })
 

@@ -145,10 +145,11 @@ type Service struct {
 
 	promHandler http.Handler
 
-	runMu   sync.Mutex
-	started bool
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	runMu     sync.Mutex
+	started   bool
+	runCancel context.CancelFunc
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
 }
 
 // NewService constructs a monitor Service with sensible Linux defaults for any nil collector.
@@ -220,32 +221,40 @@ func (s *Service) Start(ctx context.Context) {
 		s.runMu.Unlock()
 		return
 	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	stopCh := make(chan struct{})
 	s.started = true
-	s.stopCh = make(chan struct{})
-	stopCh := s.stopCh
+	s.runCancel = runCancel
+	s.stopCh = stopCh
 	s.runMu.Unlock()
 
 	if s.tsdb != nil {
 		s.tsdb.Start(ctx)
 	}
 
-	// Perform initial samples promptly so Overview/WAN/Host are populated right away.
-	_ = s.SampleTraffic(ctx, time.Now().UTC())
-	s.ProbeWAN(ctx, time.Now().UTC())
-
 	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
+		select {
+		case <-stopCh:
+			return
+		case <-runCtx.Done():
+			return
+		default:
+		}
+		if err := s.SampleTraffic(runCtx, time.Now().UTC()); err != nil && runCtx.Err() == nil {
+			s.logger.Debug("traffic sample error", "err", err)
+		}
 		ticker := time.NewTicker(s.trafficInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case now := <-ticker.C:
-				if err := s.SampleTraffic(ctx, now.UTC()); err != nil && ctx.Err() == nil {
+				if err := s.SampleTraffic(runCtx, now.UTC()); err != nil && runCtx.Err() == nil {
 					s.logger.Debug("traffic sample error", "err", err)
 				}
 			}
@@ -254,16 +263,24 @@ func (s *Service) Start(ctx context.Context) {
 
 	go func() {
 		defer s.wg.Done()
+		select {
+		case <-stopCh:
+			return
+		case <-runCtx.Done():
+			return
+		default:
+		}
+		s.ProbeWAN(runCtx, time.Now().UTC())
 		ticker := time.NewTicker(s.wanProbeInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case now := <-ticker.C:
-				s.ProbeWAN(ctx, now.UTC())
+				s.ProbeWAN(runCtx, now.UTC())
 			}
 		}
 	}()
@@ -277,9 +294,14 @@ func (s *Service) Stop() {
 		return
 	}
 	s.started = false
+	cancel := s.runCancel
+	s.runCancel = nil
 	close(s.stopCh)
 	s.runMu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	s.wg.Wait()
 	if s.tsdb != nil {
 		s.tsdb.Stop()

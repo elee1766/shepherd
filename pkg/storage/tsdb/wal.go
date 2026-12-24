@@ -53,9 +53,16 @@ func (w *walFile) appendBatch(points []model.MetricPoint) error {
 	_ = binary.Write(&frame, binary.LittleEndian, uint32(len(raw)))
 	frame.Write(raw)
 
+	prevSize := w.size
 	n, err := w.f.Write(frame.Bytes())
+	if err != nil {
+		if n > 0 {
+			_ = w.f.Truncate(prevSize)
+		}
+		return err
+	}
 	w.size += int64(n)
-	return err
+	return nil
 }
 
 // replayWAL reads every intact CRC-verified batch from the WAL, ignoring any torn tail record,

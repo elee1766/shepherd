@@ -438,3 +438,91 @@ func TestDHCPv6ProtocolHardeningReservedIIDOverflowClientAndServerID(t *testing.
 		t.Fatalf("spoofed Release from another DUID deleted %s lease", got1)
 	}
 }
+
+func TestDHCPv6CommitReleasesSupersededLeaseForSameDUID(t *testing.T) {
+	eth3Net := model.Network{
+		ID:               "lan",
+		Name:             "LAN",
+		Interface:        "eth3",
+		Enabled:          true,
+		IPv4CIDR:         "192.168.0.0/24",
+		IPv4Gateway:      "192.168.0.1",
+		IPv6Mode:         "static",
+		IPv6Prefix:       "2001:db8:77::/64",
+		DHCPv6Enabled:    true,
+		DHCPv6PoolStart:  "::1000",
+		DHCPv6PoolEnd:    "::10ff",
+		LeaseDurationSec: 3600,
+	}
+
+	ctx, reg, stores, evBus, srv := newDHCP6TestEnv(t, []model.Network{eth3Net})
+	srv.SetActivePrefix("lan", "eth3", netip.MustParsePrefix("2001:db8:77::/64"))
+
+	mac, _ := net.ParseMAC("02:66:77:88:99:aa")
+
+	// 1. Acquire initial dynamic lease 2001:db8:77::1000.
+	sol1, _ := dhcpv6.NewSolicit(mac)
+	adv1 := srv.HandlePacket(ctx, "eth3", "fe80::1", sol1)
+	adv1Inner, _ := adv1.GetInnerMessage()
+	req1, _ := dhcpv6.NewRequestFromAdvertise(adv1Inner)
+	rep1 := srv.HandlePacket(ctx, "eth3", "fe80::1", req1)
+	rep1Inner, _ := rep1.GetInnerMessage()
+	oldIP := rep1Inner.Options.OneIANA().Options.Addresses()[0].IPv6Addr.String()
+	if oldIP != "2001:db8:77::1000" {
+		t.Fatalf("expected initial lease 2001:db8:77::1000, got %s", oldIP)
+	}
+
+	// 2. Add static IPv6 IID reservation ::200 for this device -> next commit supersedes oldIP.
+	st, _ := reg.State()
+	st.Devices = []model.Device{
+		{
+			ID:           "dev-v6-moved",
+			Hostname:     "v6moved",
+			MACs:         []string{mac.String()},
+			Reservations: []model.Reservation{{NetworkID: "lan", IPv6InterfaceID: "::200"}},
+		},
+	}
+	if _, _, _, err := reg.Apply(ctx, st, "test", "add static v6 reservation"); err != nil {
+		t.Fatal(err)
+	}
+
+	relCh, unsub := evBus.Subscribe(bus.EventLeaseReleased)
+	defer unsub()
+
+	sol2, _ := dhcpv6.NewSolicit(mac)
+	adv2 := srv.HandlePacket(ctx, "eth3", "fe80::1", sol2)
+	adv2Inner, _ := adv2.GetInnerMessage()
+	req2, _ := dhcpv6.NewRequestFromAdvertise(adv2Inner)
+	rep2 := srv.HandlePacket(ctx, "eth3", "fe80::1", req2)
+	rep2Inner, _ := rep2.GetInnerMessage()
+	newIP := rep2Inner.Options.OneIANA().Options.Addresses()[0].IPv6Addr.String()
+	if newIP != "2001:db8:77::200" {
+		t.Fatalf("expected new lease 2001:db8:77::200, got %s", newIP)
+	}
+
+	select {
+	case ev := <-relCh:
+		l, ok := ev.Payload.(model.Lease)
+		if !ok || l.IP != oldIP || l.State != "released" {
+			t.Fatalf("unexpected EventLeaseReleased payload: %+v", ev.Payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventLeaseReleased for superseded IPv6 lease")
+	}
+
+	srv.mu.Lock()
+	_, oldInMem := srv.leases[oldIP]
+	_, newInMem := srv.leases[newIP]
+	srv.mu.Unlock()
+	if oldInMem || !newInMem {
+		t.Fatalf("in-memory leases mismatch: oldInMem=%v newInMem=%v", oldInMem, newInMem)
+	}
+
+	active, err := stores.Telemetry.ListLeases(ctx, 6, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].IP != newIP {
+		t.Fatalf("expected only %s active in telemetry.db, got %+v", newIP, active)
+	}
+}

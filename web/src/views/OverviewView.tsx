@@ -688,6 +688,7 @@ export function OverviewView() {
         >
           <TimeSeriesChart
             height={236}
+            resetKey={range}
             formatValue={(v) => formatBps(v)}
             series={[
               {
@@ -740,6 +741,7 @@ export function OverviewView() {
             <div className="space-y-3">
               <TimeSeriesChart
                 height={102}
+                resetKey={range}
                 formatValue={(v) => `${v.toFixed(1)} ms`}
                 emptyText="Waiting for WAN latency samples..."
                 series={[
@@ -753,6 +755,7 @@ export function OverviewView() {
               <div className="border-t border-line pt-2.5">
                 <TimeSeriesChart
                   height={102}
+                  resetKey={range}
                   formatValue={(v) => `${v.toFixed(1)} q/s`}
                   emptyText="Waiting for DNS QPS samples..."
                   series={[
@@ -768,6 +771,7 @@ export function OverviewView() {
           ) : telemetryMode === 'latency' ? (
             <TimeSeriesChart
               height={236}
+              resetKey={range}
               formatValue={(v) => `${v.toFixed(1)} ms`}
               emptyText="Waiting for WAN latency samples..."
               series={[
@@ -781,6 +785,7 @@ export function OverviewView() {
           ) : (
             <TimeSeriesChart
               height={236}
+              resetKey={range}
               formatValue={(v) => `${v.toFixed(1)} q/s`}
               emptyText="Waiting for DNS QPS samples..."
               series={[
@@ -841,7 +846,7 @@ export function OverviewView() {
                         {totalRate > 0 ? formatBps(totalRate) : formatBytes(totalBytes)}
                       </span>
                     </div>
-                    <ProgressBar percent={pct} colorClass="bg-accent" />
+                    <ProgressBar percent={pct} colorClass="bg-accent" thresholdColors={false} />
                   </button>
                 )
               })}
@@ -886,7 +891,11 @@ export function OverviewView() {
                             {item.count.toLocaleString()}
                           </span>
                         </div>
-                        <ProgressBar percent={(item.count / maxCount) * 100} colorClass="bg-danger" />
+                        <ProgressBar
+                          percent={(item.count / maxCount) * 100}
+                          colorClass="bg-danger"
+                          thresholdColors={false}
+                        />
                       </div>
                     )
                   })}

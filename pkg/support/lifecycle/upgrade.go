@@ -107,48 +107,19 @@ type managedSocket struct {
 	sock          any // net.Listener or net.PacketConn
 }
 
-type managedTCPListener struct {
-	*net.TCPListener
-	once    sync.Once
-	onClose func()
-}
-
-func (l *managedTCPListener) Close() error {
-	l.once.Do(l.onClose)
-	return l.TCPListener.Close()
-}
-
-type managedGenericListener struct {
-	net.Listener
-	once    sync.Once
-	onClose func()
-}
-
-func (l *managedGenericListener) Close() error {
-	l.once.Do(l.onClose)
-	return l.Listener.Close()
-}
-
-type managedUDPConn struct {
-	*net.UDPConn
-	once    sync.Once
-	onClose func()
-}
-
-func (c *managedUDPConn) Close() error {
-	c.once.Do(c.onClose)
-	return c.UDPConn.Close()
-}
-
-type managedGenericPacketConn struct {
-	net.PacketConn
-	once    sync.Once
-	onClose func()
-}
-
-func (c *managedGenericPacketConn) Close() error {
-	c.once.Do(c.onClose)
-	return c.PacketConn.Close()
+func isSocketClosed(sock any) bool {
+	sc, ok := sock.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
+	}
+	if err := rc.Control(func(uintptr) {}); err != nil {
+		return errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
+	}
+	return false
 }
 
 type inheritedEntry struct {
@@ -205,6 +176,7 @@ func NewUpgradeManager(opts Options) (*UpgradeManager, error) {
 	}
 
 	if err := m.loadInherited(); err != nil {
+		m.Close()
 		return nil, err
 	}
 	return m, nil
@@ -319,6 +291,7 @@ func (m *UpgradeManager) Done() <-chan struct{} {
 func (m *UpgradeManager) Status() UpgradeStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.pruneClosedLocked()
 	listeners := make([]string, 0, len(m.listeners))
 	for _, l := range m.listeners {
 		if l.iface != "" {
@@ -356,15 +329,15 @@ func (m *UpgradeManager) ListenTCP(ctx context.Context, addr string) (net.Listen
 		if err != nil {
 			return nil, fmt.Errorf("inherit tcp listener %s: %w", addr, err)
 		}
-		id := m.recordSocket("tcp", "", meta.RequestedAddr, ln.Addr().String(), ln)
-		return m.wrapListener(id, ln), nil
+		m.recordSocket("tcp", "", meta.RequestedAddr, ln.Addr().String(), ln)
+		return ln, nil
 	}
 	ln, err := ListenTCPWithReusePort(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	id := m.recordSocket("tcp", "", addr, ln.Addr().String(), ln)
-	return m.wrapListener(id, ln), nil
+	m.recordSocket("tcp", "", addr, ln.Addr().String(), ln)
+	return ln, nil
 }
 
 // ListenUDP inherits a matching UDP PacketConn from the parent if available, or binds a fresh
@@ -376,15 +349,15 @@ func (m *UpgradeManager) ListenUDP(ctx context.Context, addr string) (net.Packet
 		if err != nil {
 			return nil, fmt.Errorf("inherit udp listener %s: %w", addr, err)
 		}
-		id := m.recordSocket("udp", "", meta.RequestedAddr, pc.LocalAddr().String(), pc)
-		return m.wrapPacketConn(id, pc), nil
+		m.recordSocket("udp", "", meta.RequestedAddr, pc.LocalAddr().String(), pc)
+		return pc, nil
 	}
 	pc, err := ListenUDPWithReusePort(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	id := m.recordSocket("udp", "", addr, pc.LocalAddr().String(), pc)
-	return m.wrapPacketConn(id, pc), nil
+	m.recordSocket("udp", "", addr, pc.LocalAddr().String(), pc)
+	return pc, nil
 }
 
 // ListenUDPOnInterface inherits a matching interface-scoped UDP PacketConn from the parent if
@@ -400,31 +373,28 @@ func (m *UpgradeManager) ListenUDPOnInterface(ctx context.Context, network, ifac
 		if err != nil {
 			return nil, fmt.Errorf("inherit %s listener %s (iface %s): %w", network, addr, iface, err)
 		}
-		id := m.recordSocket(network, iface, meta.RequestedAddr, pc.LocalAddr().String(), pc)
-		return m.wrapPacketConn(id, pc), nil
+		m.recordSocket(network, iface, meta.RequestedAddr, pc.LocalAddr().String(), pc)
+		return pc, nil
 	}
 	pc, err := ListenUDPOnInterfaceWithReusePort(ctx, network, iface, addr, v6Only)
 	if err != nil {
 		return nil, err
 	}
-	id := m.recordSocket(network, iface, addr, pc.LocalAddr().String(), pc)
-	return m.wrapPacketConn(id, pc), nil
+	m.recordSocket(network, iface, addr, pc.LocalAddr().String(), pc)
+	return pc, nil
 }
 
-func (m *UpgradeManager) wrapListener(id uint64, ln net.Listener) net.Listener {
-	onClose := func() { m.unregisterSocket(id) }
-	if tcpLn, ok := ln.(*net.TCPListener); ok {
-		return &managedTCPListener{TCPListener: tcpLn, onClose: onClose}
+func (m *UpgradeManager) pruneClosedLocked() {
+	kept := m.listeners[:0]
+	for _, s := range m.listeners {
+		if !isSocketClosed(s.sock) {
+			kept = append(kept, s)
+		}
 	}
-	return &managedGenericListener{Listener: ln, onClose: onClose}
-}
-
-func (m *UpgradeManager) wrapPacketConn(id uint64, pc net.PacketConn) net.PacketConn {
-	onClose := func() { m.unregisterSocket(id) }
-	if udpConn, ok := pc.(*net.UDPConn); ok {
-		return &managedUDPConn{UDPConn: udpConn, onClose: onClose}
+	for i := len(kept); i < len(m.listeners); i++ {
+		m.listeners[i] = managedSocket{}
 	}
-	return &managedGenericPacketConn{PacketConn: pc, onClose: onClose}
+	m.listeners = kept
 }
 
 func (m *UpgradeManager) recordSocket(network, iface, requestedAddr, localAddr string, sock any) uint64 {
@@ -491,10 +461,13 @@ func isEquivalentHost(a, b string) bool {
 	if a == b {
 		return true
 	}
-	isWildcard := func(h string) bool {
-		return h == "" || h == "0.0.0.0" || h == "::"
+	if a == "" {
+		return b == "0.0.0.0" || b == "::"
 	}
-	return isWildcard(a) && isWildcard(b)
+	if b == "" {
+		return a == "0.0.0.0" || a == "::"
+	}
+	return false
 }
 
 func (m *UpgradeManager) takeReadyAndUnused() (*os.File, []*os.File) {
@@ -624,10 +597,16 @@ func (m *UpgradeManager) TriggerUpgrade(ctx context.Context, binaryPath string) 
 	}
 	m.state = "spawning"
 	m.lastError = ""
+	m.pruneClosedLocked()
 	sockets := append([]managedSocket(nil), m.listeners...)
 	m.mu.Unlock()
 
 	fail := func(err error) error {
+		if pidFile := strings.TrimSpace(m.opts.PidFile); pidFile != "" {
+			if werr := writePidFileAtomic(pidFile, os.Getpid()); werr != nil {
+				m.opts.Logger.Warn("failed to restore parent pidfile after upgrade abort", "pidfile", pidFile, "err", werr)
+			}
+		}
 		m.mu.Lock()
 		m.state = "failed"
 		m.lastError = err.Error()

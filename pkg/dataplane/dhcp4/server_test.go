@@ -605,3 +605,103 @@ func TestDHCPv4ProtocolHardeningNAKBroadcastServerIDDeclineAndSelectIP(t *testin
 		t.Fatalf("expected MAC lease reuse to skip newly reserved 192.168.0.11, got %+v", offer3)
 	}
 }
+
+func TestDHCPv4InformOmitsLeaseTimeAndCommitReleasesSupersededLease(t *testing.T) {
+	lanNet := model.Network{
+		ID:               "lan",
+		Name:             "LAN",
+		Interface:        "eth3",
+		Enabled:          true,
+		IPv4CIDR:         "192.168.0.0/24",
+		IPv4Gateway:      "192.168.0.1",
+		DHCPv4Enabled:    true,
+		LeaseDurationSec: 3600,
+		Authoritative:    true,
+		DHCPv4Pools: []model.IPv4Pool{
+			{Name: "lan-pool", Start: "192.168.0.10", End: "192.168.0.20", ClientClass: "any"},
+		},
+		IPv6Mode: "disabled",
+	}
+
+	ctx, reg, stores, evBus, srv := newDHCP4TestEnv(t, []model.Network{lanNet})
+	mac, _ := net.ParseMAC("02:44:55:66:77:88")
+
+	// 1. DHCPINFORM ACK must NOT carry Option 51 (IP Address Lease Time) per RFC 2131 §4.3.5.
+	inform, _ := dhcpv4.New(
+		dhcpv4.WithHwAddr(mac),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeInform),
+		dhcpv4.WithClientIP(net.ParseIP("192.168.0.55")),
+	)
+	informAck := srv.HandlePacket(ctx, "eth3", inform)
+	if informAck == nil || informAck.MessageType() != dhcpv4.MessageTypeAck {
+		t.Fatalf("expected ACK for DHCPINFORM, got %+v", informAck)
+	}
+	if informAck.Options.Has(dhcpv4.OptionIPAddressLeaseTime) {
+		t.Fatalf("DHCPINFORM ACK must omit Option 51 (lease time), got %v", informAck.IPAddressLeaseTime(0))
+	}
+
+	// 2. Acquire lease on 192.168.0.10 (OFFER & ACK MUST include Option 51).
+	disc, _ := dhcpv4.NewDiscovery(mac)
+	offer := srv.HandlePacket(ctx, "eth3", disc)
+	if offer == nil || !offer.Options.Has(dhcpv4.OptionIPAddressLeaseTime) {
+		t.Fatalf("OFFER must include Option 51 lease time: %+v", offer)
+	}
+	req1, _ := dhcpv4.NewRequestFromOffer(offer)
+	ack1 := srv.HandlePacket(ctx, "eth3", req1)
+	if ack1 == nil || !ack1.Options.Has(dhcpv4.OptionIPAddressLeaseTime) || ack1.YourIPAddr.String() != "192.168.0.10" {
+		t.Fatalf("expected ACK for 192.168.0.10 with lease time, got %+v", ack1)
+	}
+
+	// 3. Assign static reservation 192.168.0.50 to this MAC; committing the new lease must release 192.168.0.10.
+	st, _ := reg.State()
+	st.Devices = []model.Device{
+		{
+			ID:           "dev-moved",
+			Hostname:     "moved",
+			MACs:         []string{mac.String()},
+			Reservations: []model.Reservation{{NetworkID: "lan", IPv4: "192.168.0.50"}},
+		},
+	}
+	if _, _, _, err := reg.Apply(ctx, st, "test", "add static reservation"); err != nil {
+		t.Fatal(err)
+	}
+
+	relCh, unsub := evBus.Subscribe(bus.EventLeaseReleased)
+	defer unsub()
+
+	req2, _ := dhcpv4.New(
+		dhcpv4.WithHwAddr(mac),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.ParseIP("192.168.0.50"))),
+	)
+	ack2 := srv.HandlePacket(ctx, "eth3", req2)
+	if ack2 == nil || ack2.MessageType() != dhcpv4.MessageTypeAck || ack2.YourIPAddr.String() != "192.168.0.50" {
+		t.Fatalf("expected ACK for 192.168.0.50, got %+v", ack2)
+	}
+
+	select {
+	case ev := <-relCh:
+		l, ok := ev.Payload.(model.Lease)
+		if !ok || l.IP != "192.168.0.10" || l.State != "released" {
+			t.Fatalf("unexpected EventLeaseReleased payload: %+v", ev.Payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventLeaseReleased for superseded IPv4 lease 192.168.0.10")
+	}
+
+	srv.mu.Lock()
+	_, oldInMem := srv.leases["192.168.0.10"]
+	_, newInMem := srv.leases["192.168.0.50"]
+	srv.mu.Unlock()
+	if oldInMem || !newInMem {
+		t.Fatalf("in-memory leases mismatch: oldInMem=%v newInMem=%v", oldInMem, newInMem)
+	}
+
+	active, err := stores.Telemetry.ListLeases(ctx, 4, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].IP != "192.168.0.50" {
+		t.Fatalf("expected only 192.168.0.50 active in telemetry.db, got %+v", active)
+	}
+}

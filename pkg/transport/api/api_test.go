@@ -1149,8 +1149,10 @@ func TestSecurityCSWSHCSRFSNMPRedactionLastAdminAndYAMLAuth(t *testing.T) {
 		t.Fatalf("seed snmp node: %v", err)
 	}
 
-	// 1. SNMP credentials must be redacted for readonly scope (JSON, YAML, and topology config), visible to admin.
-	for _, ep := range []string{"/api/v1/state", "/api/v1/state?format=yaml", "/api/v1/topology/config"} {
+	// 1. SNMP credentials must be redacted for readonly scope (JSON, YAML, topology config, and revision state_json), visible to admin.
+	_, curRev := reg.State()
+	revEP := fmt.Sprintf("/api/v1/revisions/%d", curRev)
+	for _, ep := range []string{"/api/v1/state", "/api/v1/state?format=yaml", "/api/v1/topology/config", revEP} {
 		roResp := doReq(t, "GET", ts.URL+ep, roTok, "", nil)
 		roBody, _ := io.ReadAll(roResp.Body)
 		_ = roResp.Body.Close()
@@ -1169,6 +1171,35 @@ func TestSecurityCSWSHCSRFSNMPRedactionLastAdminAndYAMLAuth(t *testing.T) {
 		if admResp.StatusCode != http.StatusOK || !strings.Contains(string(admBody), "topsecret-comm") {
 			t.Errorf("admin GET %s missing expected SNMP field (status=%d)", ep, admResp.StatusCode)
 		}
+	}
+
+	// 1b. Empty YAML/JSON state apply must be rejected with 400 (never wipe router state).
+	emptyResp := doReq(t, "PUT", ts.URL+"/api/v1/state?format=yaml", adminTok, "application/yaml", []byte("   \n"))
+	_ = emptyResp.Body.Close()
+	if emptyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty YAML PUT /api/v1/state status=%d, want 400", emptyResp.StatusCode)
+	}
+
+	// 1c. Token expires_in_days bounds (negative & overflow rejected with 400).
+	for _, days := range []int{-5, 999999} {
+		tokResp := doReq(t, "POST", ts.URL+"/api/v1/auth/tokens", adminTok, "application/json",
+			[]byte(fmt.Sprintf(`{"name":"bad-%d","scope":"readonly","expires_in_days":%d}`, days, days)))
+		_ = tokResp.Body.Close()
+		if tokResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /api/v1/auth/tokens expires_in_days=%d status=%d, want 400", days, tokResp.StatusCode)
+		}
+	}
+
+	// 1d. DELETE /api/v1/groups/{name} is case-insensitive.
+	grpResp := doReq(t, "PUT", ts.URL+"/api/v1/groups/Cameras", adminTok, "application/json", []byte(`{"name":"Cameras"}`))
+	_ = grpResp.Body.Close()
+	if grpResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/v1/groups/Cameras status=%d", grpResp.StatusCode)
+	}
+	delGrpResp := doReq(t, "DELETE", ts.URL+"/api/v1/groups/Cameras", adminTok, "", nil)
+	_ = delGrpResp.Body.Close()
+	if delGrpResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/groups/Cameras status=%d, want 200", delGrpResp.StatusCode)
 	}
 
 	// 2. Unauthenticated malformed PUT /api/v1/state must return 401 before parsing YAML/JSON.

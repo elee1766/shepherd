@@ -109,16 +109,17 @@ type importBuilder struct {
 	state *model.DesiredState
 	res   *ImportResult
 
-	netByIface    map[string]int
-	netByID       map[string]int
-	devByHostname map[string]int
-	devByMAC      map[string]int
-	reservedIP4   map[string]string // ip -> hostname
-	reservedIP6   map[string]string // networkID/iidHex -> hostname
-	gatewayIPs    map[string]string // gateway IPv4 -> networkID
-	customRecSeen map[string]struct{}
-	usedDeviceIDs map[string]struct{}
-	usedHostnames map[string]struct{}
+	netByIface        map[string]int
+	netByID           map[string]int
+	devByHostname     map[string]int
+	devByMAC          map[string]int
+	reservedIP4       map[string]string // ip -> hostname
+	reservedIP6       map[string]string // networkID/iidHex -> hostname
+	gatewayIPs        map[string]string // gateway IPv4 -> networkID
+	routerHostnameSet bool
+	customRecSeen     map[string]struct{}
+	usedDeviceIDs     map[string]struct{}
+	usedHostnames     map[string]struct{}
 }
 
 func (b *importBuilder) warn(format string, args ...any) {
@@ -178,6 +179,28 @@ func (b *importBuilder) uniqueDeviceID(hostname string) string {
 			return id
 		}
 		id = fmt.Sprintf("%s-%d", base, n)
+	}
+}
+
+func (b *importBuilder) uniqueHostname(base string) string {
+	if base == "" {
+		base = "host"
+	}
+	if _, exists := b.usedHostnames[base]; !exists {
+		b.usedHostnames[base] = struct{}{}
+		return base
+	}
+	for n := 2; ; n++ {
+		suffix := fmt.Sprintf("-%d", n)
+		prefix := base
+		if len(prefix)+len(suffix) > 63 {
+			prefix = strings.TrimRight(prefix[:63-len(suffix)], "-")
+		}
+		cand := prefix + suffix
+		if _, exists := b.usedHostnames[cand]; !exists {
+			b.usedHostnames[cand] = struct{}{}
+			return cand
+		}
 	}
 }
 

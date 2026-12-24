@@ -131,6 +131,19 @@ func NewDaemon(reg *registry.Manager, evBus *bus.Bus, logger *slog.Logger) *Daem
 	}
 }
 
+type ndpMulticastConn interface {
+	JoinGroup(group netip.Addr) error
+	Close() error
+}
+
+func joinAllRoutersGroup(conn ndpMulticastConn) error {
+	if err := conn.JoinGroup(netip.IPv6LinkLocalAllRouters()); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	return nil
+}
+
 func defaultListenNDP(iface string) (raConn, net.HardwareAddr, error) {
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
@@ -138,6 +151,9 @@ func defaultListenNDP(iface string) (raConn, net.HardwareAddr, error) {
 	}
 	conn, _, err := ndp.Listen(ifi, ndp.LinkLocal)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := joinAllRoutersGroup(conn); err != nil {
 		return nil, nil, err
 	}
 	return conn, ifi.HardwareAddr, nil

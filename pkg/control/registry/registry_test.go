@@ -477,3 +477,179 @@ func TestValidationDNSIDsDoHPathAndAlertsBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestValidationReconcileIntervalAndBlocklistURLs(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*model.DesiredState)
+		wantErr bool
+	}{
+		{
+			name:    "reconcile interval 0 allowed and defaults",
+			mutate:  func(s *model.DesiredState) { s.Reconcile.IntervalSec = 0 },
+			wantErr: false,
+		},
+		{
+			name:    "reconcile interval max 86400 allowed",
+			mutate:  func(s *model.DesiredState) { s.Reconcile.IntervalSec = 86400 },
+			wantErr: false,
+		},
+		{
+			name:    "reconcile interval negative rejected",
+			mutate:  func(s *model.DesiredState) { s.Reconcile.IntervalSec = -1 },
+			wantErr: true,
+		},
+		{
+			name:    "reconcile interval above 86400 rejected",
+			mutate:  func(s *model.DesiredState) { s.Reconcile.IntervalSec = 86401 },
+			wantErr: true,
+		},
+		{
+			name:    "reconcile interval duration overflow rejected",
+			mutate:  func(s *model.DesiredState) { s.Reconcile.IntervalSec = 1 << 40 },
+			wantErr: true,
+		},
+		{
+			name: "blocklist http, https, and file URLs valid",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{
+					{ID: "b1", Name: "HTTP", URL: "http://example.com/list.txt", RefreshIntervalHours: 0},
+					{ID: "b2", Name: "HTTPS", URL: "https://example.com/list.txt", RefreshIntervalHours: 24},
+					{ID: "b3", Name: "Local", URL: "file:///etc/shepherd/list.txt", RefreshIntervalHours: 1},
+				}
+			},
+			wantErr: false,
+		},
+		{
+			name: "blocklist empty URL rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{ID: "b1", Name: "Empty", URL: ""}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "blocklist http without host rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{ID: "b1", Name: "NoHost", URL: "https:///list.txt"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "blocklist file without path rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{ID: "b1", Name: "NoPath", URL: "file://"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "blocklist bare filesystem path rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{ID: "b1", Name: "Bare", URL: "/etc/hosts"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "blocklist unsupported scheme rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{ID: "b1", Name: "FTP", URL: "ftp://example.com/list.txt"}}
+			},
+			wantErr: true,
+		},
+		{
+			name: "blocklist negative refresh_interval_hours rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.Blocklists = []model.Blocklist{{ID: "b1", Name: "NegRefresh", URL: "https://example.com/list.txt", RefreshIntervalHours: -1}}
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := validJellyLikeState()
+			tc.mutate(st)
+			errs := registry.NormalizeAndValidate(st)
+			if tc.wantErr && len(errs) == 0 {
+				t.Fatalf("expected validation error, got nil")
+			}
+			if !tc.wantErr && len(errs) > 0 {
+				t.Fatalf("unexpected validation errors: %v", errs)
+			}
+		})
+	}
+}
+
+func TestLinkCurrentDevicesOnApplyMutateAndRollback(t *testing.T) {
+	mgr, stores, _ := openTestManager(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed unlinked discovered_devices rows before any devices exist in DesiredState.
+	for _, d := range []model.DiscoveredDevice{
+		{MAC: "98:b7:85:21:e1:b3", LastIPv4: "192.168.0.67", FirstSeen: now, LastSeen: now, Online: true},
+		{MAC: "30:e3:d6:01:2d:d6", LastIPv4: "192.168.128.10", FirstSeen: now, LastSeen: now, Online: true},
+		{MAC: "aa:bb:cc:dd:ee:01", LastIPv4: "192.168.0.70", FirstSeen: now, LastSeen: now, Online: true},
+		{MAC: "aa:bb:cc:dd:ee:02", LastIPv4: "192.168.0.71", FirstSeen: now, LastSeen: now, Online: true},
+	} {
+		if err := stores.Telemetry.UpsertDiscovered(ctx, d); err != nil {
+			t.Fatalf("UpsertDiscovered(%s): %v", d.MAC, err)
+		}
+	}
+
+	// 1. Declarative Apply automatically links discovered rows for newly added devices.
+	st1 := validJellyLikeState()
+	rev1, _, changed, err := mgr.Apply(ctx, st1, "alice", "initial apply")
+	if err != nil || !changed {
+		t.Fatalf("Apply failed: changed=%v err=%v", changed, err)
+	}
+	discDog, err := stores.Telemetry.GetDiscovered(ctx, "98:b7:85:21:e1:b3")
+	if err != nil || discDog.DeviceID != "dev-dog" {
+		t.Fatalf("expected dog MAC linked after Apply, got %+v err=%v", discDog, err)
+	}
+	discCar, err := stores.Telemetry.GetDiscovered(ctx, "30:e3:d6:01:2d:d6")
+	if err != nil || discCar.DeviceID != "dev-carthing" {
+		t.Fatalf("expected carthing MAC linked after Apply, got %+v err=%v", discCar, err)
+	}
+
+	// 2. Mutate (as used by upsert_device proposals) links newly added device & newly added MAC on updated device.
+	if _, err := mgr.Mutate(ctx, "reconciler", "add dev and extra mac", func(st *model.DesiredState) error {
+		st.Devices[0].MACs = append(st.Devices[0].MACs, "AA:BB:CC:DD:EE:01")
+		st.Devices = append(st.Devices, model.Device{
+			ID:       "dev-new",
+			Hostname: "newbox",
+			MACs:     []string{"AA:BB:CC:DD:EE:02"},
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("Mutate failed: %v", err)
+	}
+	discExtra, err := stores.Telemetry.GetDiscovered(ctx, "aa:bb:cc:dd:ee:01")
+	if err != nil || discExtra.DeviceID != "dev-dog" {
+		t.Fatalf("expected updated device extra MAC linked after Mutate, got %+v err=%v", discExtra, err)
+	}
+	discNew, err := stores.Telemetry.GetDiscovered(ctx, "aa:bb:cc:dd:ee:02")
+	if err != nil || discNew.DeviceID != "dev-new" {
+		t.Fatalf("expected new device MAC linked after Mutate, got %+v err=%v", discNew, err)
+	}
+
+	// 3. Delete dev-dog -> unlinked; Rollback to rev1 -> automatically re-linked!
+	if err := mgr.DeleteDevice(ctx, "dev-dog", "alice"); err != nil {
+		t.Fatalf("DeleteDevice failed: %v", err)
+	}
+	discDog, err = stores.Telemetry.GetDiscovered(ctx, "98:b7:85:21:e1:b3")
+	if err != nil || discDog.DeviceID != "" {
+		t.Fatalf("expected dog MAC unlinked after DeleteDevice, got %+v err=%v", discDog, err)
+	}
+
+	if _, _, err := mgr.Rollback(ctx, rev1.ID, "alice"); err != nil {
+		t.Fatalf("Rollback failed: %v", err)
+	}
+	discDog, err = stores.Telemetry.GetDiscovered(ctx, "98:b7:85:21:e1:b3")
+	if err != nil || discDog.DeviceID != "dev-dog" {
+		t.Fatalf("expected dog MAC re-linked after Rollback, got %+v err=%v", discDog, err)
+	}
+	discNew, err = stores.Telemetry.GetDiscovered(ctx, "aa:bb:cc:dd:ee:02")
+	if err != nil || discNew.DeviceID != "" {
+		t.Fatalf("expected dev-new MAC unlinked after Rollback to rev1, got %+v err=%v", discNew, err)
+	}
+}

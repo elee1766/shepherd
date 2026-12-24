@@ -494,6 +494,23 @@ func newBootstrapNetDialer(bootstrap []string, timeout time.Duration) *net.Diale
 	return d
 }
 
+func cleanBootstrapDNS(bootstrap []string) []string {
+	if len(bootstrap) == 0 {
+		return nil
+	}
+	cleaned := make([]string, 0, len(bootstrap))
+	for _, b := range bootstrap {
+		b = strings.TrimSpace(b)
+		if b != "" {
+			cleaned = append(cleaned, b)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
+}
+
 func newDoTUpstream(spec string, bootstrap []string, timeout time.Duration) (*dotUpstream, error) {
 	hostport := strings.TrimPrefix(spec, "tls://")
 	host, port, err := net.SplitHostPort(hostport)
@@ -501,7 +518,7 @@ func newDoTUpstream(spec string, bootstrap []string, timeout time.Duration) (*do
 		host = hostport
 		port = "853"
 	}
-	bs := append([]string(nil), bootstrap...)
+	bs := cleanBootstrapDNS(bootstrap)
 	return &dotUpstream{
 		raw:        spec,
 		host:       host,
@@ -547,7 +564,7 @@ func newDoHUpstream(spec string, bootstrap []string, timeout time.Duration) (*do
 	if _, err := url.Parse(spec); err != nil {
 		return nil, err
 	}
-	bs := append([]string(nil), bootstrap...)
+	bs := cleanBootstrapDNS(bootstrap)
 	dialer := newBootstrapNetDialer(bs, timeout)
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,

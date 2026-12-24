@@ -359,12 +359,19 @@ func (s *Server) StartWithListeners(ctx context.Context, l Listeners) error {
 	}
 
 	s.rebindMu.Lock()
+	defer s.rebindMu.Unlock()
+
 	s.srvMu.Lock()
+	if s.stopped {
+		s.srvMu.Unlock()
+		for _, ml := range added {
+			ml.closeRaw()
+		}
+		return errors.New("dns server already stopped")
+	}
 	s.selfBound = false
 	s.srvMu.Unlock()
-	err := s.activateManagedListeners(added)
-	s.rebindMu.Unlock()
-	if err != nil {
+	if err := s.activateManagedListeners(added); err != nil {
 		return err
 	}
 
@@ -482,6 +489,7 @@ func (s *Server) activateManagedListeners(added []*managedListener) error {
 
 		select {
 		case <-started:
+		case <-s.stopCh:
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
@@ -571,7 +579,9 @@ func (s *Server) reconcileListeners(ctx context.Context, cfg model.DNSConfig) er
 		defer cancel()
 		for _, ml := range list {
 			if ml.srv != nil {
-				_ = ml.srv.ShutdownContext(shutCtx)
+				if err := ml.srv.ShutdownContext(shutCtx); err != nil {
+					ml.closeRaw()
+				}
 			} else {
 				ml.closeRaw()
 			}
@@ -637,25 +647,30 @@ func (s *Server) reconcileListeners(ctx context.Context, cfg model.DNSConfig) er
 }
 
 func (s *Server) Stop(ctx context.Context) error {
-	s.srvMu.Lock()
-	s.stopped = true
-	listeners := append([]*managedListener(nil), s.listeners...)
-	s.listeners = nil
-	s.srvMu.Unlock()
-
-	for _, ml := range listeners {
-		if ml.srv != nil {
-			_ = ml.srv.ShutdownContext(ctx)
-		} else {
-			ml.closeRaw()
-		}
-	}
-
 	select {
 	case <-s.stopCh:
 	default:
 		close(s.stopCh)
 	}
+
+	s.rebindMu.Lock()
+	s.srvMu.Lock()
+	s.stopped = true
+	listeners := append([]*managedListener(nil), s.listeners...)
+	s.listeners = nil
+	s.srvMu.Unlock()
+	s.rebindMu.Unlock()
+
+	for _, ml := range listeners {
+		if ml.srv != nil {
+			if err := ml.srv.ShutdownContext(ctx); err != nil {
+				ml.closeRaw()
+			}
+		} else {
+			ml.closeRaw()
+		}
+	}
+
 	s.wg.Wait()
 	if prev := s.forwarder.Load(); prev != nil {
 		prev.Close()
@@ -743,7 +758,8 @@ func (s *Server) startBackgroundLoops(ctx context.Context) {
 
 			batch := make([]model.DNSQueryEntry, 0, 128)
 			flush := func() {
-				if len(batch) == 0 || s.stores == nil {
+				if len(batch) == 0 || s.stores == nil || s.stores.Telemetry == nil {
+					batch = batch[:0]
 					return
 				}
 				_ = s.stores.Telemetry.InsertDNSQueries(context.Background(), batch)
@@ -751,6 +767,9 @@ func (s *Server) startBackgroundLoops(ctx context.Context) {
 			}
 			for {
 				select {
+				case <-ctx.Done():
+					flush()
+					return
 				case <-s.stopCh:
 					for {
 						select {
@@ -772,9 +791,11 @@ func (s *Server) startBackgroundLoops(ctx context.Context) {
 				case <-flushTicker.C:
 					flush()
 				case <-pruneTicker.C:
-					st, _ := s.reg.State()
-					age := time.Duration(st.System.QueryLogRetentionDays) * 24 * time.Hour
-					_ = s.stores.Telemetry.PruneDNSLog(context.Background(), age, st.System.QueryLogMaxRows)
+					if s.stores != nil && s.stores.Telemetry != nil {
+						st, _ := s.reg.State()
+						age := time.Duration(st.System.QueryLogRetentionDays) * 24 * time.Hour
+						_ = s.stores.Telemetry.PruneDNSLog(context.Background(), age, st.System.QueryLogMaxRows)
+					}
 				}
 			}
 		}()
@@ -1004,6 +1025,15 @@ func (s *Server) handleQuery(ctx context.Context, req *mdns.Msg, clientIP, proto
 					}
 					res.Upstream = upAddr
 					s.learnIPDomains(domain, upMsg.Answer)
+				} else {
+					resp.Authoritative = false
+					res.Action = "error"
+					res.Upstream = upAddr
+					if upMsg != nil {
+						resp.Rcode = upMsg.Rcode
+					} else {
+						resp.Rcode = mdns.RcodeServerFailure
+					}
 				}
 			}
 		}
@@ -1426,6 +1456,29 @@ func (s *Server) updateDeviceStatLocked(deviceID, clientIP, hostname, action str
 	}
 	ds, ok := s.deviceStats[key]
 	if !ok {
+		if len(s.deviceStats) >= maxTrackedCounter {
+			oldestIPKey := ""
+			var oldestIPTime time.Time
+			oldestAnyKey := ""
+			var oldestAnyTime time.Time
+			for k, v := range s.deviceStats {
+				if strings.HasPrefix(k, "ip:") {
+					if oldestIPKey == "" || v.LastQueryAt.Before(oldestIPTime) {
+						oldestIPKey = k
+						oldestIPTime = v.LastQueryAt
+					}
+				}
+				if oldestAnyKey == "" || v.LastQueryAt.Before(oldestAnyTime) {
+					oldestAnyKey = k
+					oldestAnyTime = v.LastQueryAt
+				}
+			}
+			if oldestIPKey != "" {
+				delete(s.deviceStats, oldestIPKey)
+			} else if oldestAnyKey != "" {
+				delete(s.deviceStats, oldestAnyKey)
+			}
+		}
 		ds = &DeviceDNSStats{
 			DeviceID: deviceID,
 			ClientIP: clientIP,

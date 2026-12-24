@@ -148,3 +148,70 @@ func TestDiscoveryPublishedPresenceDeepCopiesIPv6Addrs(t *testing.T) {
 		t.Fatalf("internal IPv6Addrs aliased published event slice: got %v want %v", snap[0].IPv6Addrs, want)
 	}
 }
+
+func TestDiscoveryMultiNICDeviceUnionsObservedIPv6AcrossMACs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	stores, err := store.OpenPaths(ctx, filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stores.Close() })
+
+	evBus := bus.New(64)
+	reg, err := registry.NewManager(ctx, stores, evBus)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := model.DefaultDesiredState()
+	st.DNS.Upstreams = nil
+	st.DNS.FallbackUpstreams = nil
+	st.Devices = []model.Device{
+		{
+			ID:       "dev-laptop",
+			Hostname: "laptop",
+			MACs:     []string{"aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"},
+		},
+	}
+	if _, _, _, err := reg.Apply(ctx, st, "test", "seed multi-nic"); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(reg, stores, evBus, nil)
+	var (
+		mu       sync.Mutex
+		notified []string
+	)
+	svc.SetIPv6Observer(func(_ context.Context, deviceID string, addrs []string) {
+		if deviceID != "dev-laptop" {
+			return
+		}
+		mu.Lock()
+		notified = append([]string(nil), addrs...)
+		mu.Unlock()
+	})
+
+	// NIC 1 gets IPv6 A and shared IPv6 S.
+	svc.Observe(ctx, "aa:bb:cc:00:00:01", "2001:db8::a", "laptop", "", "lan", "eth3")
+	svc.Observe(ctx, "aa:bb:cc:00:00:01", "2001:db8::99", "laptop", "", "lan", "eth3")
+	// NIC 2 gets IPv6 B and the same shared IPv6 S -> observer MUST receive deduplicated union {B, 99, A}.
+	svc.Observe(ctx, "aa:bb:cc:00:00:02", "2001:db8::99", "laptop", "", "lan", "eth3")
+	svc.Observe(ctx, "aa:bb:cc:00:00:02", "2001:db8::b", "laptop", "", "lan", "eth3")
+
+	mu.Lock()
+	got := append([]string(nil), notified...)
+	mu.Unlock()
+
+	wantSet := map[string]bool{"2001:db8::a": true, "2001:db8::b": true, "2001:db8::99": true}
+	if len(got) != len(wantSet) {
+		t.Fatalf("multi-NIC IPv6 union = %v, want 3 unique addresses %v", got, wantSet)
+	}
+	seen := make(map[string]bool, len(got))
+	for _, ip := range got {
+		if !wantSet[ip] || seen[ip] {
+			t.Fatalf("unexpected or duplicate IPv6 %q in union %v", ip, got)
+		}
+		seen[ip] = true
+	}
+}

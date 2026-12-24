@@ -210,8 +210,12 @@ export function useShepherdLiveSync(enabled: boolean) {
           } else if (ev.type.startsWith('config.') || ev.type.startsWith('state.')) {
             scheduleInvalidate([
               'devices',
+              'discovered',
               'networks',
               'groups',
+              'dhcp',
+              'ra',
+              'leases',
               'dns',
               'topology',
               'alerts',

@@ -487,3 +487,214 @@ func TestJellyImporter_InvalidSyntaxReturnsError(t *testing.T) {
 		t.Errorf("expected error for malformed radvd.conf")
 	}
 }
+
+func TestJellyImporter_MultipleGatewayRewritesPreserveCustomRecords(t *testing.T) {
+	kea4 := `{
+	  "Dhcp4": {
+	    "option-data": [{ "name": "domain-name", "data": "lan" }],
+	    "subnet4": [
+	      {
+	        "id": 1,
+	        "subnet": "192.168.0.0/24",
+	        "interface": "eth3",
+	        "option-data": [{ "name": "routers", "data": "192.168.0.1" }]
+	      }
+	    ]
+	  }
+	}`
+	adguard := `
+filtering:
+  rewrites:
+    - domain: jelly
+      answer: 192.168.0.1
+    - domain: jelly.lan
+      answer: 192.168.0.1
+    - domain: grafana.lan
+      answer: 192.168.0.1
+    - domain: dns.lan
+      answer: 192.168.0.1
+    - domain: metrics
+      answer: 192.168.0.1
+`
+
+	imp := NewJellyImporter()
+	res, err := imp.Import([]byte(kea4), nil, []byte(adguard), nil)
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if errs := registry.NormalizeAndValidate(res.State.Clone()); len(errs) > 0 {
+		t.Fatalf("NormalizeAndValidate failed: %v", errs)
+	}
+	if res.State.System.Hostname != "jelly" {
+		t.Fatalf("System.Hostname = %q, want %q", res.State.System.Hostname, "jelly")
+	}
+
+	got := make(map[string]model.DNSRecord, len(res.State.DNS.CustomRecords))
+	for _, r := range res.State.DNS.CustomRecords {
+		got[r.Domain] = r
+	}
+	for _, excluded := range []string{"jelly", "jelly.lan"} {
+		if _, found := got[excluded]; found {
+			t.Errorf("router hostname rewrite %q should not be duplicated in CustomRecords", excluded)
+		}
+	}
+	for _, wantDom := range []string{"grafana.lan", "dns.lan", "metrics"} {
+		rec, ok := got[wantDom]
+		if !ok || rec.Type != "A" || rec.Value != "192.168.0.1" {
+			t.Errorf("missing or wrong gateway CustomRecord %q: got %+v", wantDom, rec)
+		}
+	}
+	if len(res.State.DNS.CustomRecords) != 3 {
+		t.Fatalf("CustomRecords count = %d, want 3: %+v", len(res.State.DNS.CustomRecords), res.State.DNS.CustomRecords)
+	}
+}
+
+func TestJellyImporter_SameHostnameSameSubnetCreatesDistinctDevices(t *testing.T) {
+	kea4 := `{
+	  "Dhcp4": {
+	    "subnet4": [
+	      {
+	        "id": 1,
+	        "subnet": "192.168.0.0/24",
+	        "interface": "eth3",
+	        "reservations": [
+	          { "hw-address": "aa:bb:cc:dd:ee:01", "ip-address": "192.168.0.20", "hostname": "laptop" },
+	          { "hw-address": "aa:bb:cc:dd:ee:02", "ip-address": "192.168.0.21", "hostname": "laptop" },
+	          { "hw-address": "aa:bb:cc:dd:ee:03", "ip-address": "192.168.0.22", "hostname": "laptop" },
+	          { "hw-address": "aa:bb:cc:dd:ee:10", "ip-address": "192.168.0.10", "hostname": "nas" },
+	          { "hw-address": "aa:bb:cc:dd:ee:11", "ip-address": "192.168.0.10", "hostname": "nas" }
+	        ]
+	      },
+	      {
+	        "id": 2,
+	        "subnet": "192.168.128.0/24",
+	        "interface": "br-pan",
+	        "reservations": [
+	          { "hw-address": "aa:bb:cc:dd:ee:04", "ip-address": "192.168.128.20", "hostname": "laptop" }
+	        ]
+	      }
+	    ]
+	  }
+	}`
+
+	imp := NewJellyImporter()
+	res, err := imp.Import([]byte(kea4), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if errs := registry.NormalizeAndValidate(res.State.Clone()); len(errs) > 0 {
+		t.Fatalf("NormalizeAndValidate failed: %v", errs)
+	}
+
+	devByHost := make(map[string]model.Device, len(res.State.Devices))
+	for _, d := range res.State.Devices {
+		devByHost[d.Hostname] = d
+	}
+
+	// laptop merged across eth3 + br-pan (different subnets)
+	laptop, ok := devByHost["laptop"]
+	if !ok {
+		t.Fatalf("missing laptop device")
+	}
+	if len(laptop.MACs) != 2 || len(laptop.Reservations) != 2 {
+		t.Errorf("laptop should merge multi-subnet NICs only: macs=%v res=%+v", laptop.MACs, laptop.Reservations)
+	}
+
+	// laptop-2 and laptop-3 created as distinct devices on eth3 with distinct IPs
+	laptop2, ok := devByHost["laptop-2"]
+	if !ok || len(laptop2.Reservations) != 1 || laptop2.Reservations[0].IPv4 != "192.168.0.21" ||
+		len(laptop2.MACs) != 1 || laptop2.MACs[0] != "aa:bb:cc:dd:ee:02" {
+		t.Errorf("unexpected laptop-2 device: %+v", laptop2)
+	}
+	laptop3, ok := devByHost["laptop-3"]
+	if !ok || len(laptop3.Reservations) != 1 || laptop3.Reservations[0].IPv4 != "192.168.0.22" ||
+		len(laptop3.MACs) != 1 || laptop3.MACs[0] != "aa:bb:cc:dd:ee:03" {
+		t.Errorf("unexpected laptop-3 device: %+v", laptop3)
+	}
+
+	// nas with two NICs sharing the identical IPv4 on eth3 still merges cleanly
+	nas, ok := devByHost["nas"]
+	if !ok || len(nas.MACs) != 2 || len(nas.Reservations) != 1 || nas.Reservations[0].IPv4 != "192.168.0.10" {
+		t.Errorf("unexpected nas device: %+v", nas)
+	}
+
+	// Conflicts recorded for the two same-subnet duplicate hostnames
+	dupHostConflicts := 0
+	for _, c := range res.Conflicts {
+		if c.Kind == "duplicate_hostname" && c.Key == "laptop" {
+			dupHostConflicts++
+		}
+	}
+	if dupHostConflicts != 2 {
+		t.Errorf("expected 2 duplicate_hostname conflicts for laptop, got %d: %+v", dupHostConflicts, res.Conflicts)
+	}
+}
+
+func TestJellyImporter_Kea6StandaloneAndUnmatchedReservations(t *testing.T) {
+	kea6 := `{
+	  "Dhcp6": {
+	    "subnet6": [
+	      {
+	        "id": 1,
+	        "subnet": "2601:db8:abcd:1::/64",
+	        "interface": "eth3",
+	        "reservations": [
+	          {
+	            "hw-address": "aa:bb:cc:dd:ee:77",
+	            "ip-addresses": ["2601:db8:abcd:1::200"],
+	            "hostname": "ipv6only"
+	          },
+	          {
+	            "hw-address": "aa:bb:cc:dd:ee:78",
+	            "ip-addresses": ["2601:db8:abcd:1::201"]
+	          },
+	          {
+	            "duid": "00:01:00:01:2a:bc:de:f0:11:22:33:44:55:66",
+	            "ip-addresses": ["2601:db8:abcd:1::202"],
+	            "hostname": "duid-only"
+	          }
+	        ]
+	      }
+	    ]
+	  }
+	}`
+
+	imp := NewJellyImporter()
+	res, err := imp.Import(nil, []byte(kea6), nil, nil)
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if errs := registry.NormalizeAndValidate(res.State.Clone()); len(errs) > 0 {
+		t.Fatalf("NormalizeAndValidate failed: %v", errs)
+	}
+
+	devByHost := make(map[string]model.Device, len(res.State.Devices))
+	for _, d := range res.State.Devices {
+		devByHost[d.Hostname] = d
+	}
+
+	v6, ok := devByHost["ipv6only"]
+	if !ok {
+		t.Fatalf("expected new device for IPv6-only reservation with MAC, got devices: %+v", res.State.Devices)
+	}
+	if len(v6.MACs) != 1 || v6.MACs[0] != "aa:bb:cc:dd:ee:77" ||
+		len(v6.Reservations) != 1 || v6.Reservations[0].IPv6InterfaceID != "::200" {
+		t.Errorf("unexpected ipv6only device: %+v", v6)
+	}
+
+	v6Anon, ok := devByHost["host6-201"]
+	if !ok {
+		t.Fatalf("expected generated hostname host6-201 for unnamed IPv6-only MAC reservation, got: %+v", res.State.Devices)
+	}
+	if len(v6Anon.MACs) != 1 || v6Anon.MACs[0] != "aa:bb:cc:dd:ee:78" ||
+		len(v6Anon.Reservations) != 1 || v6Anon.Reservations[0].IPv6InterfaceID != "::201" {
+		t.Errorf("unexpected host6-201 device: %+v", v6Anon)
+	}
+
+	if _, found := devByHost["duid-only"]; found {
+		t.Errorf("duid-only reservation without MAC should not create a device")
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("expected warning for unmatched DUID-only IPv6 reservation, got none")
+	}
+}

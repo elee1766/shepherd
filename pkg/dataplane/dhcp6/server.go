@@ -639,6 +639,7 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 			hostname = dev.Hostname
 			devID = dev.ID
 		}
+		var superseded []model.Lease
 		s.mu.Lock()
 		prev, existed := s.leases[addr.String()]
 		lease := model.Lease{
@@ -658,8 +659,24 @@ func (s *Server) HandlePacket(ctx context.Context, iface, peerIP string, req dhc
 		if existed && prev.DUID == duidHex {
 			lease.ID = prev.ID
 		}
+		for ipStr, l := range s.leases {
+			if l.DUID == duidHex && l.NetworkID == netCfg.ID && ipStr != lease.IP && l.State == "active" {
+				l.State = "released"
+				delete(s.leases, ipStr)
+				superseded = append(superseded, l)
+			}
+		}
 		s.leases[lease.IP] = lease
 		s.mu.Unlock()
+
+		for _, old := range superseded {
+			if s.stores != nil {
+				_ = s.stores.Telemetry.MarkLeaseState(ctx, old.IP, "released")
+			}
+			if s.bus != nil {
+				s.bus.Publish(bus.Event{Type: bus.EventLeaseReleased, Payload: old})
+			}
+		}
 
 		if s.stores != nil {
 			_ = s.stores.Telemetry.UpsertLease(ctx, lease)

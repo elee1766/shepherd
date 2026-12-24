@@ -2,6 +2,7 @@ package ra
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -230,5 +231,43 @@ func TestRADynamicConfigAppliedReconciliation(t *testing.T) {
 	case <-eth3Conn.closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected eth3 RA connection to close cleanly when RA disabled")
+	}
+}
+
+type fakeMulticastNDPConn struct {
+	joined  []netip.Addr
+	joinErr error
+	closed  bool
+}
+
+func (f *fakeMulticastNDPConn) JoinGroup(group netip.Addr) error {
+	f.joined = append(f.joined, group)
+	return f.joinErr
+}
+
+func (f *fakeMulticastNDPConn) Close() error {
+	f.closed = true
+	return nil
+}
+
+func TestJoinAllRoutersGroup(t *testing.T) {
+	okConn := &fakeMulticastNDPConn{}
+	if err := joinAllRoutersGroup(okConn); err != nil {
+		t.Fatalf("joinAllRoutersGroup unexpected error: %v", err)
+	}
+	if len(okConn.joined) != 1 || okConn.joined[0] != netip.IPv6LinkLocalAllRouters() {
+		t.Fatalf("joined groups = %v, want [%s]", okConn.joined, netip.IPv6LinkLocalAllRouters())
+	}
+	if okConn.closed {
+		t.Fatal("expected connection to remain open on JoinGroup success")
+	}
+
+	wantErr := errors.New("multicast join failed")
+	failConn := &fakeMulticastNDPConn{joinErr: wantErr}
+	if err := joinAllRoutersGroup(failConn); !errors.Is(err, wantErr) {
+		t.Fatalf("joinAllRoutersGroup err = %v, want %v", err, wantErr)
+	}
+	if !failConn.closed {
+		t.Fatal("expected connection to be closed when JoinGroup fails")
 	}
 }

@@ -1358,13 +1358,23 @@ func TestACMEDNS01ProvidersCloudflareAndExec(t *testing.T) {
 
 func reserveFreePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for i := 0; i < 32; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			_ = ln.Close()
+			continue
+		}
+		_ = pc.Close()
+		_ = ln.Close()
+		return port
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	t.Fatal("failed to reserve free TCP+UDP port")
+	return 0
 }
 
 func TestDynamicDNSListenerReconciliation(t *testing.T) {
@@ -2157,5 +2167,63 @@ func TestDNSDoTBootstrapDNSResolution(t *testing.T) {
 	}
 	if !dialed.Load() {
 		t.Fatal("expected DoT upstream to dial the IP returned by BootstrapDNS")
+	}
+}
+
+func TestDNSExternalCNAMEChaseErrorHandling(t *testing.T) {
+	upAddr := startRcodeStubUpstream(t, func(w mdns.ResponseWriter, r *mdns.Msg) {
+		m := new(mdns.Msg)
+		m.SetReply(r)
+		switch r.Question[0].Name {
+		case "refused-target.example.":
+			m.Rcode = mdns.RcodeRefused
+		case "servfail-target.example.":
+			m.Rcode = mdns.RcodeServerFailure
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{testLANNetwork()}
+	st.DNS.Upstreams = []string{upAddr}
+	st.DNS.FallbackUpstreams = nil
+	st.DNS.CustomRecords = []model.DNSRecord{
+		{ID: "c1", Domain: "ref.a", Type: "CNAME", Value: "refused-target.example", TTL: 60, Enabled: true},
+		{ID: "c2", Domain: "sf.a", Type: "CNAME", Value: "servfail-target.example", TTL: 60, Enabled: true},
+	}
+
+	srv, _, _, udpAddr, _, _ := startTestDNSServer(t, st)
+	c := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
+
+	// 1. Upstream REFUSED during external CNAME chase preserves REFUSED, clears AA, records action=error.
+	qRef := new(mdns.Msg)
+	qRef.SetQuestion("ref.a.", mdns.TypeA)
+	respRef, _, err := c.Exchange(qRef, udpAddr)
+	if err != nil {
+		t.Fatalf("query ref.a: %v", err)
+	}
+	if respRef.Authoritative {
+		t.Fatal("expected Authoritative=false on external CNAME chase error")
+	}
+	if respRef.Rcode != mdns.RcodeRefused {
+		t.Fatalf("expected REFUSED on external CNAME chase, got %s", mdns.RcodeToString[respRef.Rcode])
+	}
+	testRes, err := srv.TestDomain(context.Background(), "ref.a", "A", "192.168.0.10")
+	if err != nil {
+		t.Fatalf("TestDomain ref.a: %v", err)
+	}
+	if testRes.Action != "error" || testRes.RCode != "REFUSED" || testRes.Upstream != upAddr {
+		t.Fatalf("unexpected TestDomain result for ref.a: %+v", testRes)
+	}
+
+	// 2. Upstream SERVFAIL during external CNAME chase preserves SERVFAIL, clears AA, records action=error.
+	qSF := new(mdns.Msg)
+	qSF.SetQuestion("sf.a.", mdns.TypeA)
+	respSF, _, err := c.Exchange(qSF, udpAddr)
+	if err != nil {
+		t.Fatalf("query sf.a: %v", err)
+	}
+	if respSF.Authoritative || respSF.Rcode != mdns.RcodeServerFailure {
+		t.Fatalf("expected AA=false SERVFAIL for sf.a, got AA=%v rcode=%s", respSF.Authoritative, mdns.RcodeToString[respSF.Rcode])
 	}
 }

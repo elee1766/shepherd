@@ -446,8 +446,8 @@ func (e *Engine) TriggerPoll(ctx context.Context) error {
 
 	// Update poll snapshots and compute port traffic rates.
 	e.mu.Lock()
-	activeIDs := make(map[string]struct{}, len(st.Topology.InfraNodes))
-	for _, n := range st.Topology.InfraNodes {
+	activeIDs := make(map[string]struct{}, len(targets))
+	for _, n := range targets {
 		activeIDs[n.ID] = struct{}{}
 	}
 	for id := range e.pollResults {
@@ -459,6 +459,13 @@ func (e *Engine) TriggerPoll(ctx context.Context) error {
 		if nodeID, _, ok := strings.Cut(key, ":"); ok {
 			if _, active := activeIDs[nodeID]; !active {
 				delete(e.prevCounts, key)
+				delete(e.portRates, key)
+			}
+		}
+	}
+	for key := range e.portRates {
+		if nodeID, _, ok := strings.Cut(key, ":"); ok {
+			if _, active := activeIDs[nodeID]; !active {
 				delete(e.portRates, key)
 			}
 		}

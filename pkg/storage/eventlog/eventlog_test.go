@@ -420,3 +420,48 @@ func TestSeqSeededOnReopenAndPartialFlushDoesNotDuplicate(t *testing.T) {
 		t.Fatalf("expected exactly 2 alerts (no day-1 duplication), got %d: %+v", len(alerts), alerts)
 	}
 }
+
+func TestWALAppendBatchWriteErrorDoesNotAdvanceSize(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "head.wal")
+	w, err := openWAL[dnsRow](walPath)
+	if err != nil {
+		t.Fatalf("openWAL: %v", err)
+	}
+	row1 := dnsRow{ID: 1, TS: 1700000000000000, ClientIP: "10.0.0.1", Domain: "ok.test"}
+	if err := w.appendBatch([]dnsRow{row1}); err != nil {
+		t.Fatalf("first appendBatch: %v", err)
+	}
+	prevSize := w.size
+
+	// Swap in a read-only fd so Write fails deterministically.
+	_ = w.f.Close()
+	ro, err := os.Open(walPath)
+	if err != nil {
+		t.Fatalf("open read-only: %v", err)
+	}
+	w.f = ro
+	defer func() { _ = w.f.Close() }()
+
+	if err := w.appendBatch([]dnsRow{
+		{ID: 2, TS: 1700000001000000, ClientIP: "10.0.0.1", Domain: "fail.test"},
+	}); err == nil {
+		t.Fatalf("expected appendBatch error on read-only fd")
+	}
+	if w.size != prevSize {
+		t.Fatalf("w.size changed after failed write: got %d, want %d", w.size, prevSize)
+	}
+	fi, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal: %v", err)
+	}
+	if fi.Size() != prevSize {
+		t.Fatalf("wal file size changed after failed write: got %d, want %d", fi.Size(), prevSize)
+	}
+	rows, validOff, err := replayWAL[dnsRow](walPath)
+	if err != nil {
+		t.Fatalf("replayWAL: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Domain != "ok.test" || validOff != prevSize {
+		t.Fatalf("unexpected replay after failed write: rows=%+v validOff=%d wantOff=%d", rows, validOff, prevSize)
+	}
+}
