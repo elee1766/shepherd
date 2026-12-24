@@ -78,8 +78,12 @@ export function DataTable<TData extends RowData>({
   const pageCount = table.getPageCount()
 
   useEffect(() => {
-    if (pageCount > 0 && pagination.pageIndex >= pageCount) {
-      table.setPageIndex(Math.max(0, pageCount - 1))
+    if (pageCount === 0) {
+      if (pagination.pageIndex !== 0) {
+        table.setPageIndex(0)
+      }
+    } else if (pagination.pageIndex >= pageCount) {
+      table.setPageIndex(pageCount - 1)
     }
   }, [table, pageCount, pagination.pageIndex])
 

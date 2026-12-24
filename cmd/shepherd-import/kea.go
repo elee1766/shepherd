@@ -521,23 +521,50 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 			}
 			iidStr := formatIPv6IID(ip6)
 			key := fmt.Sprintf("%s/%x", netCfg.ID, iid)
-			if _, dup := b.reservedIP6[key]; dup {
+			sanHost := sanitizeHostname(r.Hostname)
+			if prevHost, dup := b.reservedIP6[key]; dup && (sanHost == "" || prevHost != sanHost) {
 				continue
 			}
 
 			devIdx := -1
+			matchedByMAC := false
 			var normMAC string
 			if r.HWAddress != "" {
 				if hw, err := net.ParseMAC(strings.TrimSpace(r.HWAddress)); err == nil && len(hw) == 6 {
 					normMAC = strings.ToLower(hw.String())
 					if idx, ok := b.devByMAC[normMAC]; ok {
 						devIdx = idx
+						matchedByMAC = true
 					}
 				}
 			}
 			if devIdx == -1 && r.Hostname != "" {
 				if idx, ok := b.devByHostname[sanitizeHostname(r.Hostname)]; ok {
-					devIdx = idx
+					existing := &b.state.Devices[idx]
+					var existingIID string
+					hasConflictingIP6 := false
+					for _, resv := range existing.Reservations {
+						if resv.NetworkID == netCfg.ID && resv.IPv6InterfaceID != "" && resv.IPv6InterfaceID != iidStr {
+							hasConflictingIP6 = true
+							existingIID = resv.IPv6InterfaceID
+							break
+						}
+					}
+					if hasConflictingIP6 && normMAC != "" {
+						origHost := sanitizeHostname(r.Hostname)
+						b.conflict(Conflict{
+							Kind:       "duplicate_hostname",
+							Key:        origHost,
+							SourceA:    "kea-dhcp6",
+							ValueA:     existingIID,
+							SourceB:    "kea-dhcp6",
+							ValueB:     iidStr,
+							Resolution: fmt.Sprintf("split distinct device for MAC %s (%s) on %s", normMAC, iidStr, netCfg.ID),
+							Severity:   "medium",
+						})
+					} else {
+						devIdx = idx
+					}
 				}
 			}
 			if devIdx == -1 {
@@ -578,6 +605,19 @@ func (b *importBuilder) parseKea6(raw []byte) error {
 			}
 
 			dev := &b.state.Devices[devIdx]
+			if !matchedByMAC && normMAC != "" {
+				hasMAC := false
+				for _, m := range dev.MACs {
+					if m == normMAC {
+						hasMAC = true
+						break
+					}
+				}
+				if !hasMAC {
+					dev.MACs = append(dev.MACs, normMAC)
+				}
+				b.devByMAC[normMAC] = devIdx
+			}
 			attached := false
 			for j := range dev.Reservations {
 				if dev.Reservations[j].NetworkID == netCfg.ID {

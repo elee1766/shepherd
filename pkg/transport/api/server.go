@@ -391,6 +391,15 @@ func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			if isYAMLRequest(r) {
+				var rawDoc any
+				if err := yaml.Unmarshal(raw, &rawDoc); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				if _, ok := rawDoc.(map[string]any); !ok {
+					writeErr(w, http.StatusBadRequest, "YAML state payload must be a mapping object")
+					return
+				}
 				var st model.DesiredState
 				if err := yaml.Unmarshal(raw, &st); err != nil {
 					writeErr(w, http.StatusBadRequest, err.Error())
@@ -405,10 +414,12 @@ func (s *Server) yamlStateMiddleware(next http.Handler) http.Handler {
 				r.ContentLength = int64(len(jsonBytes))
 				r.Header.Set("Content-Type", "application/json")
 			} else {
-				if !json.Valid(raw) {
-					writeErr(w, http.StatusBadRequest, "invalid JSON state payload")
+				trimmed := bytes.TrimSpace(raw)
+				if !json.Valid(trimmed) || len(trimmed) == 0 || trimmed[0] != '{' {
+					writeErr(w, http.StatusBadRequest, "JSON state payload must be a JSON object")
 					return
 				}
+				raw = trimmed
 				// Accept optional {"state": DesiredState} JSON envelope alongside direct DesiredState.
 				var envelope struct {
 					State json.RawMessage `json:"state"`
@@ -602,8 +613,12 @@ func redactProposalPayload(kind string, raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	changed := false
-	for _, k := range []string{"snmp_community", "snmp_v3_auth_pass", "snmp_v3_priv_pass"} {
-		if _, ok := m[k]; ok {
+	for k := range m {
+		if strings.EqualFold(k, "snmp_community") ||
+			strings.EqualFold(k, "snmpv3_auth_pass") ||
+			strings.EqualFold(k, "snmpv3_priv_pass") ||
+			strings.EqualFold(k, "snmp_v3_auth_pass") ||
+			strings.EqualFold(k, "snmp_v3_priv_pass") {
 			delete(m, k)
 			changed = true
 		}

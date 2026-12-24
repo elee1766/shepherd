@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -192,8 +193,31 @@ func (b *importBuilder) parseAdGuard(raw []byte) error {
 		lists := make([]model.Blocklist, 0, len(ag.Filters))
 		seenID := make(map[string]struct{}, len(ag.Filters))
 		for i, f := range ag.Filters {
-			url := strings.TrimSpace(f.URL)
-			if url == "" {
+			rawURL := strings.TrimSpace(f.URL)
+			if rawURL == "" {
+				continue
+			}
+			if strings.HasPrefix(rawURL, "/") {
+				rawURL = (&url.URL{Scheme: "file", Path: rawURL}).String()
+			}
+			parsedURL, uErr := url.Parse(rawURL)
+			if uErr != nil {
+				b.warn("adguardhome filter[%d] (%q): invalid url %q, skipping", i, f.Name, f.URL)
+				continue
+			}
+			switch strings.ToLower(parsedURL.Scheme) {
+			case "http", "https":
+				if parsedURL.Host == "" {
+					b.warn("adguardhome filter[%d] (%q): url %q missing host, skipping", i, f.Name, f.URL)
+					continue
+				}
+			case "file":
+				if parsedURL.Path == "" {
+					b.warn("adguardhome filter[%d] (%q): file url %q missing path, skipping", i, f.Name, f.URL)
+					continue
+				}
+			default:
+				b.warn("adguardhome filter[%d] (%q): unsupported url scheme %q in %q, skipping", i, f.Name, parsedURL.Scheme, f.URL)
 				continue
 			}
 			id := fmt.Sprintf("ag-%d", f.ID)
@@ -211,7 +235,7 @@ func (b *importBuilder) parseAdGuard(raw []byte) error {
 			lists = append(lists, model.Blocklist{
 				ID:                   id,
 				Name:                 name,
-				URL:                  url,
+				URL:                  rawURL,
 				Enabled:              f.Enabled,
 				RefreshIntervalHours: 24,
 			})

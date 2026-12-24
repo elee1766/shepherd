@@ -92,16 +92,32 @@ func ListenUDPOnInterfaceWithReusePort(ctx context.Context, network, iface, addr
 	return lc.ListenPacket(ctx, network, addr)
 }
 
-type filer interface {
-	File() (*os.File, error)
-}
-
+// dupSocketFile duplicates a live net.Listener or net.PacketConn FD via
+// F_DUPFD_CLOEXEC without calling net.(*Conn).File(). Using File() marks the
+// returned *os.File as kindSock so os.StartProcess/Fd() clears O_NONBLOCK on
+// the shared kernel open file description, which puts the parent's live socket
+// into blocking mode and breaks SetReadDeadline/drain. Wrapping a dup'd
+// non-blocking FD with os.NewFile keeps O_NONBLOCK intact across Fd().
 func dupSocketFile(v any) (*os.File, error) {
-	f, ok := v.(filer)
+	sc, ok := v.(syscall.Conn)
 	if !ok {
-		return nil, fmt.Errorf("socket %T does not support File()", v)
+		return nil, fmt.Errorf("socket %T does not implement syscall.Conn", v)
 	}
-	return f.File()
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var dupFD int
+	var dupErr error
+	if err := rc.Control(func(fd uintptr) {
+		dupFD, dupErr = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
+	}); err != nil {
+		return nil, err
+	}
+	if dupErr != nil {
+		return nil, fmt.Errorf("F_DUPFD_CLOEXEC: %w", dupErr)
+	}
+	return os.NewFile(uintptr(dupFD), "dup-socket"), nil
 }
 
 // SendFDs transfers open file descriptors alongside metadata bytes over a Unix domain socket

@@ -226,13 +226,11 @@ func (s *Service) Start(ctx context.Context) {
 	s.started = true
 	s.runCancel = runCancel
 	s.stopCh = stopCh
-	s.runMu.Unlock()
-
 	if s.tsdb != nil {
-		s.tsdb.Start(ctx)
+		s.tsdb.Start(runCtx)
 	}
-
 	s.wg.Add(2)
+	s.runMu.Unlock()
 	go func() {
 		defer s.wg.Done()
 		select {

@@ -477,7 +477,7 @@ export function TopologyView() {
 
       {/* UniFi Right-hand Node Inspector Drawer */}
       <InspectorDrawer
-        open={Boolean(selectedNode)}
+        open={Boolean(selectedNode) && !showInfraModal && !showSettingsModal}
         onClose={closeInspector}
         error={actionError}
         title={selectedNode?.name || selectedNode?.id || ''}

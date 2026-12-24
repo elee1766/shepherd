@@ -603,8 +603,11 @@ func TestZeroDowntimeUpgrade_SIGUSR2(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	var after helperInfoResp
+	var lastCur helperInfoResp
+	var lastErr error
 	for time.Now().Before(deadline) {
 		cur, err := queryHelperInfo(httpClient, info.HTTPAddr)
+		lastCur, lastErr = cur, err
 		if err == nil && cur.PID != parentPID {
 			after = cur
 			break
@@ -612,7 +615,7 @@ func TestZeroDowntimeUpgrade_SIGUSR2(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	if after.PID == 0 || after.PID == parentPID {
-		t.Fatalf("SIGUSR2 did not hand off to child; stderr:\n%s", stderrBuf.String())
+		t.Fatalf("SIGUSR2 did not hand off to child; lastCur=%+v lastErr=%v stderr:\n%s", lastCur, lastErr, stderrBuf.String())
 	}
 	if after.Version != "v2-sigusr2" || !after.Inherited || len(after.Pauses) != 1 || after.Pauses[0].Scope != "group:iot" {
 		t.Errorf("unexpected child state after SIGUSR2: %+v", after)

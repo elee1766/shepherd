@@ -1115,7 +1115,7 @@ func TestOpenAPISpecAndDocsEndpoints(t *testing.T) {
 
 func TestSecurityCSWSHCSRFSNMPRedactionLastAdminAndYAMLAuth(t *testing.T) {
 	ctx := context.Background()
-	ts, _, reg, authSvc, _ := newTestAPI(t)
+	ts, stores, reg, authSvc, _ := newTestAPI(t)
 
 	adminUser, err := authSvc.BootstrapAdmin(ctx, "admin", "supersecretpassword")
 	if err != nil {
@@ -1173,11 +1173,45 @@ func TestSecurityCSWSHCSRFSNMPRedactionLastAdminAndYAMLAuth(t *testing.T) {
 		}
 	}
 
-	// 1b. Empty YAML/JSON state apply must be rejected with 400 (never wipe router state).
-	emptyResp := doReq(t, "PUT", ts.URL+"/api/v1/state?format=yaml", adminTok, "application/yaml", []byte("   \n"))
-	_ = emptyResp.Body.Close()
-	if emptyResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("empty YAML PUT /api/v1/state status=%d, want 400", emptyResp.StatusCode)
+	// 1b. Empty/null/comment-only YAML or null JSON state apply must be rejected with 400 (never wipe router state).
+	for _, tc := range []struct {
+		url, ct, body string
+	}{
+		{ts.URL + "/api/v1/state?format=yaml", "application/yaml", "   \n"},
+		{ts.URL + "/api/v1/state?format=yaml", "application/yaml", "# comment only\n---\n"},
+		{ts.URL + "/api/v1/state?format=yaml", "application/yaml", "null\n"},
+		{ts.URL + "/api/v1/state", "application/json", "null"},
+	} {
+		emptyResp := doReq(t, "PUT", tc.url, adminTok, tc.ct, []byte(tc.body))
+		_ = emptyResp.Body.Close()
+		if emptyResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PUT %s body=%q status=%d, want 400", tc.url, tc.body, emptyResp.StatusCode)
+		}
+	}
+
+	// 1b2. upsert_infra_node proposal SNMPv3 + mixed-case secrets must be redacted for readonly.
+	if err := stores.Config.CreateProposal(ctx, model.Proposal{
+		ID:         "prop-snmp-secret",
+		Kind:       model.ProposalUpsertInfraNode,
+		TargetKey:  "infra:sw-2",
+		Payload:    json.RawMessage(`{"id":"sw-2","name":"SW2","kind":"switch","management_ip":"192.168.1.3","SNMP_Community":"mixed-comm","snmpv3_auth_pass":"v3-auth-secret","snmpv3_priv_pass":"v3-priv-secret"}`),
+		ProposedBy: "agent",
+		Status:     model.ProposalStatusPending,
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("create snmp proposal: %v", err)
+	}
+	propResp := doReq(t, "GET", ts.URL+"/api/v1/proposals/prop-snmp-secret", roTok, "", nil)
+	propBody, _ := io.ReadAll(propResp.Body)
+	_ = propResp.Body.Close()
+	if propResp.StatusCode != http.StatusOK {
+		t.Fatalf("readonly GET proposal status=%d", propResp.StatusCode)
+	}
+	for _, secret := range []string{"mixed-comm", "v3-auth-secret", "v3-priv-secret"} {
+		if strings.Contains(string(propBody), secret) {
+			t.Errorf("readonly GET proposal leaked secret %q: %s", secret, string(propBody))
+		}
 	}
 
 	// 1c. Token expires_in_days bounds (negative & overflow rejected with 400).

@@ -179,6 +179,13 @@ func (m *Manager) linkCurrentDevices(ctx context.Context, prev, next *model.Desi
 			prevDevs[d.ID] = d
 		}
 	}
+	// First unlink devices whose MAC list changed so removed MACs do not stay bound to the old device ID.
+	for _, d := range next.Devices {
+		if old, existed := prevDevs[d.ID]; existed && !jsonEqual(old.MACs, d.MACs) {
+			_ = m.stores.Telemetry.UnlinkDiscoveredDevice(ctx, d.ID)
+		}
+	}
+	// Second pass links all current MACs for created or modified devices (preserving MAC transfers between devices).
 	for _, d := range next.Devices {
 		old, existed := prevDevs[d.ID]
 		if !existed || !jsonEqual(old, d) {

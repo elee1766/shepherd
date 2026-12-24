@@ -632,6 +632,22 @@ func TestLinkCurrentDevicesOnApplyMutateAndRollback(t *testing.T) {
 		t.Fatalf("expected new device MAC linked after Mutate, got %+v err=%v", discNew, err)
 	}
 
+	// 2b. Removing a MAC from an existing device unlinks only the removed MAC.
+	if _, err := mgr.Mutate(ctx, "alice", "remove extra mac from dev-dog", func(st *model.DesiredState) error {
+		st.Devices[0].MACs = []string{"98:b7:85:21:e1:b3"}
+		return nil
+	}); err != nil {
+		t.Fatalf("Mutate (remove MAC) failed: %v", err)
+	}
+	discExtra, err = stores.Telemetry.GetDiscovered(ctx, "aa:bb:cc:dd:ee:01")
+	if err != nil || discExtra.DeviceID != "" {
+		t.Fatalf("expected removed MAC unlinked after Mutate, got %+v err=%v", discExtra, err)
+	}
+	discDog, err = stores.Telemetry.GetDiscovered(ctx, "98:b7:85:21:e1:b3")
+	if err != nil || discDog.DeviceID != "dev-dog" {
+		t.Fatalf("expected remaining dog MAC to stay linked, got %+v err=%v", discDog, err)
+	}
+
 	// 3. Delete dev-dog -> unlinked; Rollback to rev1 -> automatically re-linked!
 	if err := mgr.DeleteDevice(ctx, "dev-dog", "alice"); err != nil {
 		t.Fatalf("DeleteDevice failed: %v", err)

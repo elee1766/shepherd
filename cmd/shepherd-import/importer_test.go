@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/elee1766/shepherd/pkg/model"
@@ -696,5 +697,113 @@ func TestJellyImporter_Kea6StandaloneAndUnmatchedReservations(t *testing.T) {
 	}
 	if len(res.Warnings) == 0 {
 		t.Fatalf("expected warning for unmatched DUID-only IPv6 reservation, got none")
+	}
+}
+
+func TestJellyImporter_Kea6DuplicateHostnameSplitsAndAdGuardFilterSchemes(t *testing.T) {
+	kea6 := `{
+	  "Dhcp6": {
+	    "subnet6": [
+	      {
+	        "id": 1,
+	        "subnet": "2601:db8:abcd:1::/64",
+	        "interface": "eth3",
+	        "reservations": [
+	          {
+	            "hw-address": "aa:bb:cc:dd:ee:81",
+	            "ip-addresses": ["2601:db8:abcd:1::301"],
+	            "hostname": "printer"
+	          },
+	          {
+	            "hw-address": "aa:bb:cc:dd:ee:82",
+	            "ip-addresses": ["2601:db8:abcd:1::302"],
+	            "hostname": "printer"
+	          },
+	          {
+	            "hw-address": "aa:bb:cc:dd:ee:83",
+	            "ip-addresses": ["2601:db8:abcd:1::301"],
+	            "hostname": "printer"
+	          }
+	        ]
+	      }
+	    ]
+	  }
+	}`
+	adguard := `
+filters:
+  - enabled: true
+    url: /etc/adguard/local-blocklist.txt
+    name: Local List
+    id: 1
+  - enabled: true
+    url: ftp://example.com/unsupported.txt
+    name: Unsupported FTP
+    id: 2
+  - enabled: true
+    url: https://example.com/valid.txt
+    name: Valid HTTPS
+    id: 3
+`
+
+	imp := NewJellyImporter()
+	res, err := imp.Import(nil, []byte(kea6), []byte(adguard), nil)
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if errs := registry.NormalizeAndValidate(res.State.Clone()); len(errs) > 0 {
+		t.Fatalf("NormalizeAndValidate failed: %v", errs)
+	}
+
+	devByHost := make(map[string]model.Device, len(res.State.Devices))
+	for _, d := range res.State.Devices {
+		devByHost[d.Hostname] = d
+	}
+
+	p1, ok := devByHost["printer"]
+	if !ok {
+		t.Fatalf("missing printer device: %+v", res.State.Devices)
+	}
+	if len(p1.MACs) != 2 || len(p1.Reservations) != 1 || p1.Reservations[0].IPv6InterfaceID != "::301" {
+		t.Errorf("printer should merge non-conflicting MACs sharing ::301: %+v", p1)
+	}
+
+	p2, ok := devByHost["printer-2"]
+	if !ok {
+		t.Fatalf("missing split printer-2 device: %+v", res.State.Devices)
+	}
+	if len(p2.MACs) != 1 || p2.MACs[0] != "aa:bb:cc:dd:ee:82" ||
+		len(p2.Reservations) != 1 || p2.Reservations[0].IPv6InterfaceID != "::302" {
+		t.Errorf("unexpected printer-2 device: %+v", p2)
+	}
+
+	foundConflict := false
+	for _, c := range res.Conflicts {
+		if c.Kind == "duplicate_hostname" && c.Key == "printer" {
+			foundConflict = true
+		}
+	}
+	if !foundConflict {
+		t.Errorf("expected duplicate_hostname conflict for Kea6 printer, got %+v", res.Conflicts)
+	}
+
+	// AdGuard bare path should normalize to file://, FTP should be skipped with a warning
+	if len(res.State.DNS.Blocklists) != 2 {
+		t.Fatalf("expected 2 valid blocklists, got %+v", res.State.DNS.Blocklists)
+	}
+	urls := map[string]bool{}
+	for _, b := range res.State.DNS.Blocklists {
+		urls[b.URL] = true
+	}
+	if !urls["file:///etc/adguard/local-blocklist.txt"] || !urls["https://example.com/valid.txt"] {
+		t.Errorf("unexpected normalized blocklist URLs: %+v", res.State.DNS.Blocklists)
+	}
+	foundFTPWarning := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "ftp://example.com/unsupported.txt") {
+			foundFTPWarning = true
+		}
+	}
+	if !foundFTPWarning {
+		t.Errorf("expected warning for unsupported ftp blocklist URL, got %+v", res.Warnings)
 	}
 }

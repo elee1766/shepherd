@@ -484,7 +484,10 @@ export function AlertsView() {
           pageSize={25}
           searchPlaceholder="Search alert title, message, rule, entity..."
           emptyText={onlyUnacked ? 'No unacknowledged alerts.' : 'No alerts match the current filter.'}
-          onRowClick={(row) => setSelectedAlert(row)}
+          onRowClick={(row) => {
+            setError(null)
+            setSelectedAlert(row)
+          }}
           getRowActive={(row) => inspectedAlert?.id === row.id}
           toolbarRight={
             <>
@@ -659,7 +662,11 @@ export function AlertsView() {
       {/* Right-Hand Alert Inspector Drawer */}
       <InspectorDrawer
         open={inspectedAlert !== null}
-        onClose={() => setSelectedAlert(null)}
+        onClose={() => {
+          setSelectedAlert(null)
+          setError(null)
+        }}
+        error={error}
         title={inspectedAlert?.title ?? ''}
         subtitle={inspectedAlert?.id}
         badge={
@@ -672,7 +679,14 @@ export function AlertsView() {
         footer={
           inspectedAlert && (
             <div className="flex items-center justify-between gap-2">
-              <button type="button" onClick={() => setSelectedAlert(null)} className="btn-secondary text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedAlert(null)
+                  setError(null)
+                }}
+                className="btn-secondary text-xs"
+              >
                 Close
               </button>
               {!inspectedAlert.acknowledged_at ? (

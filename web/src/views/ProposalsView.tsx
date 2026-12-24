@@ -19,7 +19,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useParams } from 'wouter'
 import {
   api,
@@ -685,7 +685,29 @@ export function ProposalsView() {
     })
   }
 
+  const syncedFlagIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!selectedFlag) {
+      syncedFlagIdRef.current = null
+      return
+    }
+    if (syncedFlagIdRef.current !== selectedFlag.id) {
+      syncedFlagIdRef.current = selectedFlag.id
+      setFlagResolutionStatus(
+        selectedFlag.status === 'dismissed'
+          ? 'dismissed'
+          : selectedFlag.status === 'in_review'
+            ? 'in_review'
+            : selectedFlag.status === 'open'
+              ? 'open'
+              : 'resolved',
+      )
+      setFlagResolutionNote(selectedFlag.resolution_note || '')
+    }
+  }, [selectedFlag])
+
   const jumpToFlag = (flagId: string) => {
+    setErrorBanner(null)
     setSelectedProposalId(null)
     setTab('flags')
     setFlagFilter('all')
@@ -693,6 +715,7 @@ export function ProposalsView() {
     if (existing) {
       openFlag(existing)
     } else {
+      syncedFlagIdRef.current = null
       setSelectedFlagId(flagId)
       setFlagResolutionStatus('resolved')
       setFlagResolutionNote('')
@@ -1694,7 +1717,11 @@ export function ProposalsView() {
         }
       >
         {!selectedFlag ? (
-          <div className="py-12 text-center text-xs text-ink-muted">Flag not found in current list.</div>
+          <div className="py-12 text-center text-xs text-ink-muted">
+            {flagsQ.isLoading || flagsQ.isFetching
+              ? 'Loading flag details...'
+              : 'Flag not found in current list.'}
+          </div>
         ) : (
           <div className="space-y-4">
             <dl className="grid grid-cols-2 gap-3 rounded-lg border border-line bg-surface-subtle/50 p-3.5 text-xs">

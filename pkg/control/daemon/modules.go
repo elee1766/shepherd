@@ -39,8 +39,9 @@ import (
 )
 
 type drainRegistry struct {
-	mu    sync.Mutex
-	hooks []func(context.Context) error
+	mu      sync.Mutex
+	hooks   []func(context.Context) error
+	drained atomic.Bool
 }
 
 func newDrainRegistry() *drainRegistry {
@@ -56,7 +57,12 @@ func (r *drainRegistry) Register(fn func(context.Context) error) {
 	r.hooks = append(r.hooks, fn)
 }
 
+func (r *drainRegistry) Drained() bool {
+	return r.drained.Load()
+}
+
 func (r *drainRegistry) Drain(ctx context.Context) error {
+	r.drained.Store(true)
 	r.mu.Lock()
 	hooks := append([]func(context.Context) error(nil), r.hooks...)
 	r.mu.Unlock()
@@ -117,14 +123,9 @@ func newTSDBEngine(lc fx.Lifecycle, opts Options, drainer *drainRegistry) (*tsdb
 	if err != nil {
 		return nil, fmt.Errorf("open tsdb: %w", err)
 	}
-	var handedOff atomic.Bool
-	drainer.Register(func(context.Context) error {
-		handedOff.Store(true)
-		return nil
-	})
 	lc.Append(fx.Hook{
 		OnStop: func(context.Context) error {
-			if handedOff.Load() {
+			if drainer.Drained() {
 				return eng.CloseWithoutFlush()
 			}
 			return eng.Close()
@@ -512,21 +513,37 @@ var telemetryModule = fx.Module("telemetry",
 	fx.Invoke(func(*alerts.Engine) {}),
 )
 
-func newTSDB(lc fx.Lifecycle, engine *tsdb.Engine, logger *slog.Logger) *metrics.TSDB {
+func newTSDB(lc fx.Lifecycle, engine *tsdb.Engine, drainer *drainRegistry, logger *slog.Logger) *metrics.TSDB {
 	t := metrics.NewTSDB(engine, metrics.TSDBConfig{Logger: logger})
-	var cancel context.CancelFunc
+	var (
+		mu     sync.Mutex
+		cancel context.CancelFunc
+	)
+	stopTSDB := func() {
+		mu.Lock()
+		c := cancel
+		cancel = nil
+		mu.Unlock()
+		if c != nil {
+			c()
+		}
+		t.Stop()
+	}
+	drainer.Register(func(context.Context) error {
+		stopTSDB()
+		return nil
+	})
 	lc.Append(fx.Hook{
 		OnStart: func(context.Context) error {
-			var runCtx context.Context
-			runCtx, cancel = context.WithCancel(context.Background())
+			runCtx, c := context.WithCancel(context.Background())
+			mu.Lock()
+			cancel = c
+			mu.Unlock()
 			t.Start(runCtx)
 			return nil
 		},
 		OnStop: func(context.Context) error {
-			if cancel != nil {
-				cancel()
-			}
-			t.Stop()
+			stopTSDB()
 			return nil
 		},
 	})
@@ -585,6 +602,7 @@ func newMonitorService(
 	dnsSrv *sdns.Server,
 	d4 *dhcp4.Server,
 	disc *discovery.Service,
+	drainer *drainRegistry,
 	logger *slog.Logger,
 ) *monitor.Service {
 	ebpfAdapter := ebpfMonitorAdapter{col: ebpfCol}
@@ -646,19 +664,35 @@ func newMonitorService(
 		IsDeviceOnline: disc.IsDeviceOnline,
 	})
 
-	var cancel context.CancelFunc
+	var (
+		mu     sync.Mutex
+		cancel context.CancelFunc
+	)
+	stopMon := func() {
+		mu.Lock()
+		c := cancel
+		cancel = nil
+		mu.Unlock()
+		if c != nil {
+			c()
+		}
+		monSvc.Stop()
+	}
+	drainer.Register(func(context.Context) error {
+		stopMon()
+		return nil
+	})
 	lc.Append(fx.Hook{
 		OnStart: func(context.Context) error {
-			var runCtx context.Context
-			runCtx, cancel = context.WithCancel(context.Background())
+			runCtx, c := context.WithCancel(context.Background())
+			mu.Lock()
+			cancel = c
+			mu.Unlock()
 			monSvc.Start(runCtx)
 			return nil
 		},
 		OnStop: func(context.Context) error {
-			if cancel != nil {
-				cancel()
-			}
-			monSvc.Stop()
+			stopMon()
 			return nil
 		},
 	})
