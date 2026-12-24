@@ -1,0 +1,292 @@
+package registry_test
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/elee1766/shepherd/pkg/support/bus"
+	"github.com/elee1766/shepherd/pkg/model"
+	"github.com/elee1766/shepherd/pkg/control/registry"
+	"github.com/elee1766/shepherd/pkg/storage/store"
+)
+
+func openTestManager(t *testing.T) (*registry.Manager, *store.Stores, *bus.Bus) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	stores, err := store.OpenPaths(ctx, filepath.Join(dir, "config.db"), filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatalf("open stores: %v", err)
+	}
+	t.Cleanup(func() { _ = stores.Close() })
+	evBus := bus.New(64)
+	mgr, err := registry.NewManager(ctx, stores, evBus)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	return mgr, stores, evBus
+}
+
+func validJellyLikeState() *model.DesiredState {
+	st := model.DefaultDesiredState()
+	st.Networks = []model.Network{
+		{
+			ID:                  "lan",
+			Name:                "LAN",
+			Interface:           "eth3",
+			Enabled:             true,
+			IPv4CIDR:            "192.168.0.0/17",
+			IPv4Gateway:         "192.168.0.1",
+			DHCPv4Enabled:       true,
+			LeaseDurationSec:    240000,
+			MaxLeaseDurationSec: 7200000,
+			Authoritative:       true,
+			DHCPv4Pools: []model.IPv4Pool{
+				{Name: "known", Start: "192.168.2.1", End: "192.168.63.255", ClientClass: "known"},
+				{Name: "unknown", Start: "192.168.64.0", End: "192.168.127.255", ClientClass: "unknown"},
+			},
+			IPv6Mode:          "pd-auto",
+			DHCPv6Enabled:     true,
+			DHCPv6PoolStart:   "::1000",
+			DHCPv6PoolEnd:     "::ffff",
+			RAEnabled:         true,
+			RAManagedFlag:     true,
+			RAOtherConfigFlag: true,
+			RAAutonomousFlag:  true,
+			RAMTU:             1500,
+			RAMaxIntervalSec:  15,
+			RAAdvertiseDNS:    true,
+		},
+		{
+			ID:            "pan",
+			Name:          "Bluetooth PAN",
+			Interface:     "br-pan",
+			Enabled:       true,
+			IPv4CIDR:      "192.168.128.0/24",
+			IPv4Gateway:   "192.168.128.1",
+			DHCPv4Enabled: true,
+			DHCPv4Pools: []model.IPv4Pool{
+				{Name: "pan-pool", Start: "192.168.128.100", End: "192.168.128.199", ClientClass: "any"},
+			},
+			IPv6Mode: "disabled",
+		},
+	}
+	st.Devices = []model.Device{
+		{
+			ID:       "dev-dog",
+			Hostname: "dog",
+			MACs:     []string{"98:B7:85:21:E1:B3"},
+			Reservations: []model.Reservation{
+				{NetworkID: "lan", IPv4: "192.168.0.67", IPv6InterfaceID: "::67"},
+			},
+			Groups: []string{"trusted"},
+		},
+		{
+			ID:       "dev-carthing",
+			Hostname: "carthing",
+			MACs:     []string{"30:e3:d6:01:2d:d6"},
+			Reservations: []model.Reservation{
+				{NetworkID: "pan", IPv4: "192.168.128.10"},
+			},
+			Groups: []string{"iot"},
+		},
+	}
+	return st
+}
+
+func TestValidationRejectsConflictsAndPreservesState(t *testing.T) {
+	mgr, _, _ := openTestManager(t)
+	ctx := context.Background()
+
+	base := validJellyLikeState()
+	if _, _, changed, err := mgr.Apply(ctx, base, "tester", "seed"); err != nil || !changed {
+		t.Fatalf("seed apply failed: changed=%v err=%v", changed, err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*model.DesiredState)
+	}{
+		{
+			name: "overlapping subnets",
+			mutate: func(s *model.DesiredState) {
+				s.Networks[1].IPv4CIDR = "192.168.64.0/24"
+				s.Networks[1].IPv4Gateway = "192.168.64.1"
+			},
+		},
+		{
+			name: "overlapping dhcp4 pools",
+			mutate: func(s *model.DesiredState) {
+				s.Networks[0].DHCPv4Pools[1].Start = "192.168.60.1"
+			},
+		},
+		{
+			name: "reserved low ipv6 pool start ::1",
+			mutate: func(s *model.DesiredState) {
+				s.Networks[0].DHCPv6PoolStart = "::1"
+			},
+		},
+		{
+			name: "duplicate MAC across devices",
+			mutate: func(s *model.DesiredState) {
+				s.Devices[1].MACs = []string{"98:b7:85:21:e1:b3"}
+			},
+		},
+		{
+			name: "reservation outside subnet",
+			mutate: func(s *model.DesiredState) {
+				s.Devices[0].Reservations[0].IPv4 = "10.0.0.5"
+			},
+		},
+		{
+			name: "unknown group reference",
+			mutate: func(s *model.DesiredState) {
+				s.Devices[0].Groups = []string{"nonexistent"}
+			},
+		},
+		{
+			name: "cyclic topology parent",
+			mutate: func(s *model.DesiredState) {
+				s.Topology.InfraNodes = []model.InfraNode{
+					{ID: "sw1", Name: "Switch", Kind: "switch", ParentNodeID: "ap1"},
+					{ID: "ap1", Name: "AP", Kind: "ap", ParentNodeID: "sw1"},
+				}
+			},
+		},
+		{
+			name: "legacy auto tls mode rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.TLS.Mode = "auto"
+			},
+		},
+		{
+			name: "file tls mode without cert and key rejected",
+			mutate: func(s *model.DesiredState) {
+				s.DNS.TLS.Mode = "file"
+				s.DNS.TLS.CertFile = ""
+				s.DNS.TLS.KeyFile = ""
+			},
+		},
+	}
+
+	_, revBefore := mgr.State()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad, _ := mgr.State()
+			tc.mutate(bad)
+			if _, _, _, err := mgr.Apply(ctx, bad, "tester", "bad"); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+			_, revAfter := mgr.State()
+			if revAfter != revBefore {
+				t.Fatalf("failed apply mutated revision: %d -> %d", revBefore, revAfter)
+			}
+		})
+	}
+}
+
+func TestDeclarativeIdempotencyRollbackAndSnapshotIsolation(t *testing.T) {
+	mgr, _, evBus := openTestManager(t)
+	ctx := context.Background()
+
+	evCh, unsub := evBus.Subscribe(bus.EventDeviceUpserted, bus.EventConfigRolledBack)
+	defer unsub()
+
+	st1 := validJellyLikeState()
+	rev1, diff1, changed1, err := mgr.Apply(ctx, st1, "alice", "initial network")
+	if err != nil || !changed1 || !diff1.Changed {
+		t.Fatalf("first apply failed: changed=%v err=%v", changed1, err)
+	}
+
+	// Re-applying identical state must be a no-op with zero new revisions.
+	_, diff2, changed2, err := mgr.Apply(ctx, st1, "alice", "noop")
+	if err != nil || changed2 || diff2.Changed {
+		t.Fatalf("expected idempotent no-op, got changed=%v diff=%+v err=%v", changed2, diff2, err)
+	}
+
+	// Verify MAC normalization happened and snapshot clones are isolated under concurrency.
+	snapA, _ := mgr.State()
+	if snapA.Devices[0].MACs[0] != "98:b7:85:21:e1:b3" {
+		t.Fatalf("expected lowercase MAC, got %q", snapA.Devices[0].MACs[0])
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, _ := mgr.State()
+			s.Devices[0].Hostname = "mutated-by-caller"
+			s.Devices[0].MACs[0] = "00:00:00:00:00:00"
+		}()
+	}
+	wg.Wait()
+	snapB, _ := mgr.State()
+	if snapB.Devices[0].Hostname != "dog" || snapB.Devices[0].MACs[0] != "98:b7:85:21:e1:b3" {
+		t.Fatalf("caller mutation leaked into manager state: %+v", snapB.Devices[0])
+	}
+
+	// Update device and then rollback to rev1.
+	st2 := snapB.Clone()
+	st2.Devices = append(st2.Devices, model.Device{
+		ID:       "dev-camel",
+		Hostname: "camel",
+		MACs:     []string{"e4:54:e8:b3:f9:cf"},
+		Reservations: []model.Reservation{
+			{NetworkID: "lan", IPv4: "192.168.0.86"},
+		},
+	})
+	if _, _, changed, err := mgr.Apply(ctx, st2, "bob", "add camel"); err != nil || !changed {
+		t.Fatalf("second apply failed: %v", err)
+	}
+
+	rbRev, rbDiff, err := mgr.Rollback(ctx, rev1.ID, "alice")
+	if err != nil || !rbDiff.Changed || rbRev.ID <= rev1.ID {
+		t.Fatalf("rollback failed: rev=%+v diff=%+v err=%v", rbRev, rbDiff, err)
+	}
+	afterRB, _ := mgr.State()
+	if len(afterRB.Devices) != 2 {
+		t.Fatalf("expected 2 devices after rollback, got %d", len(afterRB.Devices))
+	}
+
+	// Verify rollback event emitted.
+	sawRollback := false
+	deadline := time.After(200 * time.Millisecond)
+	for !sawRollback {
+		select {
+		case ev := <-evCh:
+			if ev.Type == bus.EventConfigRolledBack {
+				sawRollback = true
+			}
+		case <-deadline:
+			t.Fatal("did not observe EventConfigRolledBack")
+		}
+	}
+}
+
+func TestEphemeralDNSPauseTTLAndHandoff(t *testing.T) {
+	mgr, _, _ := openTestManager(t)
+	eph := mgr.Ephemeral()
+
+	eph.SetDNSPause("device:dev-dog", 80*time.Millisecond, "testing", "alice")
+	if !eph.IsBlockingPaused("dev-dog", []string{"trusted"}) {
+		t.Fatal("expected dev-dog blocking to be paused")
+	}
+	if eph.IsBlockingPaused("dev-other", []string{"trusted"}) {
+		t.Fatal("unrelated device should not be paused")
+	}
+
+	exported := eph.ExportPauses()
+	eph2 := registry.NewEphemeralStore(nil)
+	eph2.ImportPauses(exported)
+	if !eph2.IsBlockingPaused("dev-dog", nil) {
+		t.Fatal("imported pause should remain active after handoff")
+	}
+
+	time.Sleep(110 * time.Millisecond)
+	if eph.IsBlockingPaused("dev-dog", nil) {
+		t.Fatal("pause should have expired after TTL")
+	}
+}

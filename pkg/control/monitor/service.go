@@ -1,0 +1,1247 @@
+package monitor
+
+import (
+	"context"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/elee1766/shepherd/pkg/support/bus"
+	"github.com/elee1766/shepherd/pkg/control/metrics"
+	"github.com/elee1766/shepherd/pkg/model"
+	"github.com/elee1766/shepherd/pkg/control/registry"
+	"github.com/elee1766/shepherd/pkg/storage/store"
+)
+
+const (
+	defaultTrafficInterval  = 10 * time.Second
+	defaultWANProbeInterval = 15 * time.Second
+	wanHistoryWindow        = 60
+	conntrackAcctWarning    = "net.netfilter.nf_conntrack_acct is 0 — per-device traffic byte counters require running 'sysctl -w net.netfilter.nf_conntrack_acct=1' (and persisting in /etc/sysctl.d/99-shepherd.conf)"
+)
+
+// Options configures the traffic & health monitoring Service.
+type Options struct {
+	Registry *registry.Manager
+	Stores   *store.Stores
+	Bus      *bus.Bus
+	TSDB     *metrics.TSDB
+	Logger   *slog.Logger
+
+	Conntrack ConntrackReader
+	Host      HostReader
+	WAN       WANProber
+
+	// Optional integration hooks wired from DNS, DHCP, and Discovery subsystems.
+	DomainLookup   func(ip string) string
+	DNSSummaryFunc func() DNSSummary
+	DHCPPoolsFunc  func() []DHCPPoolSummary
+	IsDeviceOnline func(deviceID string) bool
+
+	TrafficInterval  time.Duration
+	WANProbeInterval time.Duration
+}
+
+type flowKey struct {
+	family   uint8
+	proto    uint8
+	origSrc  string
+	origSP   uint16
+	origDst  string
+	origDP   uint16
+}
+
+type flowPrev struct {
+	origBytes  uint64
+	replyBytes uint64
+}
+
+type ifacePrev struct {
+	rxBytes uint64
+	txBytes uint64
+}
+
+type devTotals struct {
+	rxBytes uint64
+	txBytes uint64
+}
+
+type wanProbeSample struct {
+	up        bool
+	latencyMs float64
+}
+
+// Service collects per-device conntrack bandwidth & flows, interface/host telemetry,
+// WAN health probes, writes 10s samples to TSDB, and serves api.MonitorProvider.
+type Service struct {
+	reg    *registry.Manager
+	stores *store.Stores
+	bus    *bus.Bus
+	tsdb   *metrics.TSDB
+	logger *slog.Logger
+
+	conntrack ConntrackReader
+	host      HostReader
+	wan       WANProber
+
+	domainLookup   func(ip string) string
+	dnsSummaryFn   func() DNSSummary
+	dhcpPoolsFn    func() []DHCPPoolSummary
+	isDeviceOnline func(deviceID string) bool
+
+	trafficInterval  time.Duration
+	wanProbeInterval time.Duration
+
+	mu sync.RWMutex
+
+	// Previous sample baselines for delta calculation
+	hasTrafficSample bool
+	lastTrafficAt    time.Time
+	prevFlows        map[flowKey]flowPrev
+	devTotals        map[string]*devTotals
+	prevIface        map[string]ifacePrev
+	hasCPU           bool
+	prevCPU          RawCPUStats
+	hasDNS           bool
+	prevDNSTotal     uint64
+
+	// Latest snapshots served via API & Prometheus
+	overview    OverviewSnapshot
+	deviceStats []DeviceTrafficStats
+	deviceFlows map[string][]FlowRecord
+	hostHealth  HostHealthSnapshot
+	wanHealth   WANHealthSnapshot
+	wanHistory  []wanProbeSample
+	lastWANIPv4 string
+	lastWANIPv6 string
+
+	promHandler http.Handler
+
+	runMu   sync.Mutex
+	started bool
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+}
+
+// NewService constructs a monitor Service with sensible Linux defaults for any nil collector.
+func NewService(opts Options) *Service {
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	if opts.Conntrack == nil {
+		opts.Conntrack = NewLinuxConntrackReader()
+	}
+	if opts.Host == nil {
+		opts.Host = NewLinuxHostReader()
+	}
+	if opts.WAN == nil {
+		opts.WAN = NewDefaultWANProber(nil, 3*time.Second)
+	}
+	if opts.TSDB == nil && opts.Stores != nil && opts.Stores.Telemetry != nil {
+		opts.TSDB = metrics.NewTSDB(opts.Stores.Telemetry, metrics.TSDBConfig{Logger: opts.Logger})
+	}
+	if opts.TrafficInterval <= 0 {
+		opts.TrafficInterval = defaultTrafficInterval
+	}
+	if opts.WANProbeInterval <= 0 {
+		opts.WANProbeInterval = defaultWANProbeInterval
+	}
+
+	s := &Service{
+		reg:              opts.Registry,
+		stores:           opts.Stores,
+		bus:              opts.Bus,
+		tsdb:             opts.TSDB,
+		logger:           opts.Logger,
+		conntrack:        opts.Conntrack,
+		host:             opts.Host,
+		wan:              opts.WAN,
+		domainLookup:     opts.DomainLookup,
+		dnsSummaryFn:     opts.DNSSummaryFunc,
+		dhcpPoolsFn:      opts.DHCPPoolsFunc,
+		isDeviceOnline:   opts.IsDeviceOnline,
+		trafficInterval:  opts.TrafficInterval,
+		wanProbeInterval: opts.WANProbeInterval,
+		prevFlows:        make(map[flowKey]flowPrev),
+		devTotals:        make(map[string]*devTotals),
+		prevIface:        make(map[string]ifacePrev),
+		deviceStats:      []DeviceTrafficStats{},
+		deviceFlows:      make(map[string][]FlowRecord),
+		hostHealth:       HostHealthSnapshot{Interfaces: []InterfaceStats{}},
+		overview:         OverviewSnapshot{Host: HostHealthSnapshot{Interfaces: []InterfaceStats{}}},
+	}
+	s.promHandler = metrics.PrometheusHandler(s.prometheusDeps())
+	return s
+}
+
+// Start begins background traffic sampling, WAN probing, and TSDB rollups.
+func (s *Service) Start(ctx context.Context) {
+	s.runMu.Lock()
+	if s.started {
+		s.runMu.Unlock()
+		return
+	}
+	s.started = true
+	s.stopCh = make(chan struct{})
+	stopCh := s.stopCh
+	s.runMu.Unlock()
+
+	if s.tsdb != nil {
+		s.tsdb.Start(ctx)
+	}
+
+	// Perform initial samples promptly so Overview/WAN/Host are populated right away.
+	_ = s.SampleTraffic(ctx, time.Now().UTC())
+	s.ProbeWAN(ctx, time.Now().UTC())
+
+	s.wg.Add(2)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(s.trafficInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if err := s.SampleTraffic(ctx, now.UTC()); err != nil && ctx.Err() == nil {
+					s.logger.Debug("traffic sample error", "err", err)
+				}
+			}
+		}
+	}()
+
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(s.wanProbeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				s.ProbeWAN(ctx, now.UTC())
+			}
+		}
+	}()
+}
+
+// Stop halts background loops and TSDB rollups.
+func (s *Service) Stop() {
+	s.runMu.Lock()
+	if !s.started {
+		s.runMu.Unlock()
+		return
+	}
+	s.started = false
+	close(s.stopCh)
+	s.runMu.Unlock()
+
+	s.wg.Wait()
+	if s.tsdb != nil {
+		s.tsdb.Stop()
+	}
+}
+
+// --- api.MonitorProvider implementation ---
+
+func (s *Service) Overview() OverviewSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ov := s.overview
+	if len(s.overview.Host.Interfaces) > 0 {
+		ov.Host.Interfaces = append([]InterfaceStats(nil), s.overview.Host.Interfaces...)
+	} else {
+		ov.Host.Interfaces = []InterfaceStats{}
+	}
+	ov.Host.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.Host.ConntrackAccountingEnabled)
+	ov.Host.Warnings = cloneStrings(s.overview.Host.Warnings)
+	ov.ConntrackAccountingEnabled = cloneBoolPtr(s.overview.ConntrackAccountingEnabled)
+	ov.Warnings = cloneStrings(s.overview.Warnings)
+	if s.stores != nil && s.stores.Telemetry != nil {
+		ov.DBSizeBytes = s.stores.Telemetry.SizeBytes()
+	}
+	return ov
+}
+
+func (s *Service) DeviceStats() []DeviceTrafficStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]DeviceTrafficStats, len(s.deviceStats))
+	for i, d := range s.deviceStats {
+		cp := d
+		cp.Groups = append([]string{}, d.Groups...)
+		out[i] = cp
+	}
+	return out
+}
+
+func (s *Service) DeviceFlows(deviceID string) []FlowRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	flows := s.deviceFlows[deviceID]
+	if len(flows) == 0 {
+		return []FlowRecord{}
+	}
+	out := make([]FlowRecord, len(flows))
+	copy(out, flows)
+	return out
+}
+
+func (s *Service) WANHealth() WANHealthSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.wanHealth
+}
+
+func (s *Service) HostHealth() HostHealthSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := s.hostHealth
+	if len(s.hostHealth.Interfaces) > 0 {
+		cp.Interfaces = append([]InterfaceStats(nil), s.hostHealth.Interfaces...)
+	} else {
+		cp.Interfaces = []InterfaceStats{}
+	}
+	cp.ConntrackAccountingEnabled = cloneBoolPtr(s.hostHealth.ConntrackAccountingEnabled)
+	cp.Warnings = cloneStrings(s.hostHealth.Warnings)
+	return cp
+}
+
+func (s *Service) QuerySeries(ctx context.Context, resolution, series, label string, from, to time.Time) ([]model.MetricPoint, error) {
+	if s.tsdb == nil {
+		return []model.MetricPoint{}, nil
+	}
+	return s.tsdb.Query(ctx, resolution, series, label, from, to)
+}
+
+func (s *Service) PrometheusHandler() http.Handler {
+	return s.promHandler
+}
+
+// --- Sampling & Probing ---
+
+type deviceMeta struct {
+	id          string
+	hostname    string
+	displayName string
+	mac         string
+	ipv4        string
+	ipv6        string
+	groups      []string
+	online      bool
+	lastSeen    time.Time
+}
+
+// SampleTraffic runs one deterministic sampling pass at timestamp now:
+// reads conntrack + host/interface stats + optional DNS/DHCP summaries,
+// attributes per-device deltas, updates live snapshots, writes 10s TSDB points,
+// and emits EventTrafficSampled.
+func (s *Service) SampleTraffic(ctx context.Context, now time.Time) error {
+	now = now.UTC()
+
+	var st *model.DesiredState
+	if s.reg != nil {
+		st, _ = s.reg.State()
+	}
+	if st == nil {
+		st = model.DefaultDesiredState()
+	}
+
+	var leases []model.Lease
+	var discovered []model.DiscoveredDevice
+	if s.stores != nil && s.stores.Telemetry != nil {
+		leases, _ = s.stores.Telemetry.ListLeases(ctx, 0, true)
+		discovered, _ = s.stores.Telemetry.ListDiscovered(ctx)
+	}
+
+	// Build IP -> device metadata index and known device directory.
+	ipToDevID, devIndex := s.buildDeviceIndex(st, leases, discovered)
+	lanPrefixes, gatewayIPs := extractLANPrefixes(st)
+
+	// Read raw conntrack & host telemetry outside the lock.
+	var ctEntries []ConntrackEntry
+	if s.conntrack != nil {
+		if entries, err := s.conntrack.ReadFlows(ctx); err == nil {
+			ctEntries = entries
+		} else {
+			s.logger.Debug("conntrack read failed", "err", err)
+		}
+	}
+
+	var rawHost RawHostStats
+	var haveHost bool
+	if s.host != nil {
+		if h, err := s.host.ReadHost(ctx); err == nil {
+			rawHost = h
+			haveHost = true
+		} else {
+			s.logger.Debug("host stats read failed", "err", err)
+		}
+	}
+
+	var dnsSum DNSSummary
+	hasDNSSum := false
+	if s.dnsSummaryFn != nil {
+		dnsSum = s.dnsSummaryFn()
+		hasDNSSum = true
+	}
+
+	var dhcpPools []DHCPPoolSummary
+	if s.dhcpPoolsFn != nil {
+		dhcpPools = s.dhcpPoolsFn()
+	}
+
+	s.mu.Lock()
+	dt := 0.0
+	if s.hasTrafficSample {
+		dt = now.Sub(s.lastTrafficAt).Seconds()
+		if dt < 0 {
+			dt = 0
+		}
+	}
+
+	// 1. Attribute conntrack flows & deltas to devices.
+	nextPrevFlows := make(map[flowKey]flowPrev, len(ctEntries))
+	devDeltaRx := make(map[string]uint64)
+	devDeltaTx := make(map[string]uint64)
+	devFlowLists := make(map[string][]FlowRecord)
+
+	for _, e := range ctEntries {
+		fk := flowKey{
+			family:  e.Family,
+			proto:   e.Protocol,
+			origSrc: e.OrigSrcIP,
+			origSP:  e.OrigSrcPort,
+			origDst: e.OrigDstIP,
+			origDP:  e.OrigDstPort,
+		}
+		nextPrevFlows[fk] = flowPrev{origBytes: e.OrigBytes, replyBytes: e.ReplyBytes}
+
+		var dOrig, dReply uint64
+		if prev, existed := s.prevFlows[fk]; existed {
+			if e.OrigBytes >= prev.origBytes {
+				dOrig = e.OrigBytes - prev.origBytes
+			} else {
+				dOrig = e.OrigBytes
+			}
+			if e.ReplyBytes >= prev.replyBytes {
+				dReply = e.ReplyBytes - prev.replyBytes
+			} else {
+				dReply = e.ReplyBytes
+			}
+		} else {
+			// Brand new flow: its counters represent bytes transferred since last snapshot
+			// (on the very first baseline sample, dt == 0 so bps stays 0 while totals seed).
+			dOrig = e.OrigBytes
+			dReply = e.ReplyBytes
+		}
+
+		origDevID := resolveIPToDevice(e.OrigSrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
+		dstIPForInbound := e.OrigDstIP
+		dstPortForInbound := e.OrigDstPort
+		dstDevID := resolveIPToDevice(dstIPForInbound, ipToDevID, devIndex, lanPrefixes, gatewayIPs)
+		// Handle DNAT inbound where OrigDstIP is WAN IP and ReplySrcIP is the internal LAN IP.
+		if dstDevID == "" && e.ReplySrcIP != "" && e.ReplySrcIP != e.OrigDstIP {
+			if dnatID := resolveIPToDevice(e.ReplySrcIP, ipToDevID, devIndex, lanPrefixes, gatewayIPs); dnatID != "" {
+				dstDevID = dnatID
+				dstIPForInbound = e.ReplySrcIP
+				dstPortForInbound = e.ReplySrcPort
+			}
+		}
+
+		protoName := protoToString(e.Protocol)
+
+		if origDevID != "" {
+			// Outbound from origDevID: Tx = Orig, Rx = Reply
+			devDeltaTx[origDevID] += dOrig
+			devDeltaRx[origDevID] += dReply
+			flowTxBps := bytesToBps(dOrig, dt)
+			flowRxBps := bytesToBps(dReply, dt)
+			var dstDomain string
+			if s.domainLookup != nil && e.OrigDstIP != "" {
+				dstDomain = s.domainLookup(e.OrigDstIP)
+			}
+			devFlowLists[origDevID] = append(devFlowLists[origDevID], FlowRecord{
+				Proto:     protoName,
+				SrcIP:     e.OrigSrcIP,
+				SrcPort:   e.OrigSrcPort,
+				DstIP:     e.OrigDstIP,
+				DstPort:   e.OrigDstPort,
+				DstDomain: dstDomain,
+				RxBytes:   e.ReplyBytes,
+				TxBytes:   e.OrigBytes,
+				RxPackets: e.ReplyPackets,
+				TxPackets: e.OrigPackets,
+				RxBps:     flowRxBps,
+				TxBps:     flowTxBps,
+			})
+		}
+
+		if dstDevID != "" && dstDevID != origDevID {
+			// Inbound to dstDevID: Rx = Orig, Tx = Reply
+			devDeltaRx[dstDevID] += dOrig
+			devDeltaTx[dstDevID] += dReply
+			flowRxBps := bytesToBps(dOrig, dt)
+			flowTxBps := bytesToBps(dReply, dt)
+			var remoteDomain string
+			if s.domainLookup != nil && e.OrigSrcIP != "" {
+				remoteDomain = s.domainLookup(e.OrigSrcIP)
+			}
+			devFlowLists[dstDevID] = append(devFlowLists[dstDevID], FlowRecord{
+				Proto:     protoName,
+				SrcIP:     dstIPForInbound,
+				SrcPort:   dstPortForInbound,
+				DstIP:     e.OrigSrcIP,
+				DstPort:   e.OrigSrcPort,
+				DstDomain: remoteDomain,
+				RxBytes:   e.OrigBytes,
+				TxBytes:   e.ReplyBytes,
+				RxPackets: e.OrigPackets,
+				TxPackets: e.ReplyPackets,
+				RxBps:     flowRxBps,
+				TxBps:     flowTxBps,
+			})
+		}
+	}
+	s.prevFlows = nextPrevFlows
+
+	// Accumulate monotonic per-device totals and build DeviceTrafficStats slice.
+	devStatsList := make([]DeviceTrafficStats, 0, len(devIndex))
+	tsdbDevRx := make(map[string]float64)
+	tsdbDevTx := make(map[string]float64)
+	var sumDevRxBps, sumDevTxBps float64
+	activeClients := 0
+	totalActiveFlows := 0
+
+	for id, meta := range devIndex {
+		tot := s.devTotals[id]
+		if tot == nil {
+			tot = &devTotals{}
+			s.devTotals[id] = tot
+		}
+		dRx := devDeltaRx[id]
+		dTx := devDeltaTx[id]
+		tot.rxBytes += dRx
+		tot.txBytes += dTx
+
+		rxBps := bytesToBps(dRx, dt)
+		txBps := bytesToBps(dTx, dt)
+		flows := devFlowLists[id]
+		sort.Slice(flows, func(i, j int) bool {
+			bi := flows[i].RxBps + flows[i].TxBps
+			bj := flows[j].RxBps + flows[j].TxBps
+			if bi != bj {
+				return bi > bj
+			}
+			return (flows[i].RxBytes + flows[i].TxBytes) > (flows[j].RxBytes + flows[j].TxBytes)
+		})
+		devFlowLists[id] = flows
+
+		online := meta.online || len(flows) > 0
+		if online {
+			activeClients++
+		}
+		totalActiveFlows += len(flows)
+		sumDevRxBps += rxBps
+		sumDevTxBps += txBps
+
+		if rxBps > 0 || txBps > 0 || len(flows) > 0 {
+			tsdbDevRx[id] = rxBps
+			tsdbDevTx[id] = txBps
+		}
+
+		groups := meta.groups
+		if groups == nil {
+			groups = []string{}
+		}
+		devStatsList = append(devStatsList, DeviceTrafficStats{
+			DeviceID:     id,
+			Hostname:     meta.hostname,
+			DisplayName:  meta.displayName,
+			MAC:          meta.mac,
+			IPv4:         meta.ipv4,
+			IPv6:         meta.ipv6,
+			Groups:       groups,
+			Online:       online,
+			RxBps:        rxBps,
+			TxBps:        txBps,
+			TotalRxBytes: tot.rxBytes,
+			TotalTxBytes: tot.txBytes,
+			ActiveFlows:  len(flows),
+			LastSeen:     meta.lastSeen,
+		})
+	}
+
+	sort.Slice(devStatsList, func(i, j int) bool {
+		bi := devStatsList[i].RxBps + devStatsList[i].TxBps
+		bj := devStatsList[j].RxBps + devStatsList[j].TxBps
+		if bi != bj {
+			return bi > bj
+		}
+		ti := devStatsList[i].TotalRxBytes + devStatsList[i].TotalTxBytes
+		tj := devStatsList[j].TotalRxBytes + devStatsList[j].TotalTxBytes
+		if ti != tj {
+			return ti > tj
+		}
+		return devStatsList[i].Hostname < devStatsList[j].Hostname
+	})
+
+	// 2. Host & Interface stats delta calculation.
+	tsdbIfaceRx := make(map[string]float64)
+	tsdbIfaceTx := make(map[string]float64)
+	hostSnap := s.hostHealth
+	wanIface := st.System.WANInterface
+	var wanRxBps, wanTxBps float64
+	wanIfaceFound := false
+
+	if haveHost {
+		cpuPct := 0.0
+		if s.hasCPU && rawHost.CPU.Total > s.prevCPU.Total {
+			dTotal := rawHost.CPU.Total - s.prevCPU.Total
+			var dIdle uint64
+			if rawHost.CPU.Idle >= s.prevCPU.Idle {
+				dIdle = rawHost.CPU.Idle - s.prevCPU.Idle
+			}
+			if dTotal > 0 {
+				busy := float64(dTotal-min(dIdle, dTotal)) / float64(dTotal)
+				cpuPct = clampPct(busy * 100.0)
+			}
+		}
+		s.prevCPU = rawHost.CPU
+		s.hasCPU = true
+
+		var memUsed uint64
+		if rawHost.MemTotalBytes >= rawHost.MemAvailBytes {
+			memUsed = rawHost.MemTotalBytes - rawHost.MemAvailBytes
+		}
+		memPct := 0.0
+		if rawHost.MemTotalBytes > 0 {
+			memPct = clampPct(float64(memUsed) * 100.0 / float64(rawHost.MemTotalBytes))
+		}
+
+		var diskUsed uint64
+		if rawHost.DiskTotalBytes >= rawHost.DiskFreeBytes {
+			diskUsed = rawHost.DiskTotalBytes - rawHost.DiskFreeBytes
+		}
+		diskPct := 0.0
+		if rawHost.DiskTotalBytes > 0 {
+			diskPct = clampPct(float64(diskUsed) * 100.0 / float64(rawHost.DiskTotalBytes))
+		}
+
+		ifaces := make([]InterfaceStats, 0, len(rawHost.Interfaces))
+		nextPrevIface := make(map[string]ifacePrev, len(rawHost.Interfaces))
+		for _, raw := range rawHost.Interfaces {
+			nextPrevIface[raw.Name] = ifacePrev{rxBytes: raw.RxBytes, txBytes: raw.TxBytes}
+			var rxBps, txBps float64
+			if prev, ok := s.prevIface[raw.Name]; ok && dt > 0 {
+				if raw.RxBytes >= prev.rxBytes {
+					rxBps = bytesToBps(raw.RxBytes-prev.rxBytes, dt)
+				}
+				if raw.TxBytes >= prev.txBytes {
+					txBps = bytesToBps(raw.TxBytes-prev.txBytes, dt)
+				}
+			}
+			tsdbIfaceRx[raw.Name] = rxBps
+			tsdbIfaceTx[raw.Name] = txBps
+			if raw.Name == wanIface {
+				wanRxBps = rxBps
+				wanTxBps = txBps
+				wanIfaceFound = true
+			}
+			ifaces = append(ifaces, InterfaceStats{
+				Name:      raw.Name,
+				OperState: raw.OperState,
+				SpeedMbps: raw.SpeedMbps,
+				RxBytes:   raw.RxBytes,
+				TxBytes:   raw.TxBytes,
+				RxPackets: raw.RxPackets,
+				TxPackets: raw.TxPackets,
+				RxBps:     rxBps,
+				TxBps:     txBps,
+			})
+		}
+		s.prevIface = nextPrevIface
+
+		acctEnabled := cloneBoolPtr(rawHost.ConntrackAccountingEnabled)
+		var warnings []string
+		if acctEnabled != nil && !*acctEnabled {
+			warnings = append(warnings, conntrackAcctWarning)
+		}
+
+		hostSnap = HostHealthSnapshot{
+			CPUPct:                     cpuPct,
+			MemUsedBytes:               memUsed,
+			MemTotalBytes:              rawHost.MemTotalBytes,
+			MemPct:                     memPct,
+			DiskUsedBytes:              diskUsed,
+			DiskTotalBytes:             rawHost.DiskTotalBytes,
+			DiskPct:                    diskPct,
+			Load1:                      rawHost.Load1,
+			Load5:                      rawHost.Load5,
+			Load15:                     rawHost.Load15,
+			UptimeSec:                  rawHost.UptimeSec,
+			Interfaces:                 ifaces,
+			ConntrackAccountingEnabled: acctEnabled,
+			Warnings:                   warnings,
+			SampledAt:                  now,
+		}
+	}
+
+	// 3. DNS QPS computation.
+	if hasDNSSum {
+		if s.hasDNS && dt > 0 && dnsSum.TotalQueries >= s.prevDNSTotal {
+			dnsSum.QPS = float64(dnsSum.TotalQueries-s.prevDNSTotal) / dt
+		}
+		s.prevDNSTotal = dnsSum.TotalQueries
+		s.hasDNS = true
+	}
+
+	totalRxBps := wanRxBps
+	totalTxBps := wanTxBps
+	if !wanIfaceFound {
+		totalRxBps = sumDevRxBps
+		totalTxBps = sumDevTxBps
+		wanRxBps = sumDevRxBps
+		wanTxBps = sumDevTxBps
+	}
+
+	var dbSize int64
+	if s.stores != nil && s.stores.Telemetry != nil {
+		dbSize = s.stores.Telemetry.SizeBytes()
+	}
+
+	s.deviceStats = devStatsList
+	s.deviceFlows = devFlowLists
+	s.hostHealth = hostSnap
+	s.overview = OverviewSnapshot{
+		WAN:                        s.wanHealth,
+		TotalRxBps:                 totalRxBps,
+		TotalTxBps:                 totalTxBps,
+		ActiveClients:              activeClients,
+		TotalDevices:               len(devStatsList),
+		ActiveFlows:                totalActiveFlows,
+		DNS:                        dnsSum,
+		Host:                       hostSnap,
+		ConntrackAccountingEnabled: cloneBoolPtr(hostSnap.ConntrackAccountingEnabled),
+		Warnings:                   cloneStrings(hostSnap.Warnings),
+		DBSizeBytes:                dbSize,
+		UpdatedAt:                  now,
+	}
+	s.hasTrafficSample = true
+	s.lastTrafficAt = now
+	wanSnap := s.wanHealth
+	s.mu.Unlock()
+
+	// 4. Persist 10s sample into TSDB.
+	if s.tsdb != nil {
+		snap := metrics.SampleSnapshot{
+			Timestamp:    now,
+			WANInterface: wanIface,
+			WANRxBps:     wanRxBps,
+			WANTxBps:     wanTxBps,
+			IfaceRxBps:   tsdbIfaceRx,
+			IfaceTxBps:   tsdbIfaceTx,
+			DeviceRxBps:  tsdbDevRx,
+			DeviceTxBps:  tsdbDevTx,
+		}
+		if !wanSnap.LastChecked.IsZero() && wanSnap.Up {
+			lat := wanSnap.LatencyMs
+			snap.WANLatencyMs = &lat
+		}
+		if haveHost {
+			cpu := hostSnap.CPUPct
+			mem := hostSnap.MemPct
+			snap.HostCPUPct = &cpu
+			snap.HostMemPct = &mem
+		}
+		if hasDNSSum {
+			qps := dnsSum.QPS
+			blk := dnsSum.BlockedPct
+			lat := dnsSum.AvgLatencyMs
+			snap.DNSQPS = &qps
+			snap.DNSBlockedPct = &blk
+			snap.DNSLatencyMs = &lat
+		}
+		if len(dhcpPools) > 0 {
+			snap.DHCPPoolPct = make(map[string]float64, len(dhcpPools))
+			for _, p := range dhcpPools {
+				key := p.NetworkID + "/" + p.PoolName
+				snap.DHCPPoolPct[key] = p.Percent
+			}
+		}
+		if err := s.tsdb.RecordSnapshot(ctx, snap); err != nil {
+			s.logger.Warn("tsdb record snapshot failed", "err", err)
+		}
+	}
+
+	// 5. Publish live traffic sample event on bus.
+	if s.bus != nil {
+		s.bus.Publish(bus.Event{
+			Type:      bus.EventTrafficSampled,
+			Timestamp: now,
+			Payload: TrafficSampleEvent{
+				Timestamp:     now,
+				WANRxBps:      wanRxBps,
+				WANTxBps:      wanTxBps,
+				TotalRxBps:    totalRxBps,
+				TotalTxBps:    totalTxBps,
+				ActiveClients: activeClients,
+				ActiveFlows:   totalActiveFlows,
+			},
+		})
+	}
+	return nil
+}
+
+// ProbeWAN runs a single WAN connectivity probe at timestamp now, updates rolling
+// latency/jitter/packet-loss/uptime statistics, detects WAN IP changes, and publishes EventWANHealth.
+func (s *Service) ProbeWAN(ctx context.Context, now time.Time) WANHealthSnapshot {
+	now = now.UTC()
+	wanIface := "wan"
+	if s.reg != nil {
+		if st, _ := s.reg.State(); st != nil && st.System.WANInterface != "" {
+			wanIface = st.System.WANInterface
+		}
+	}
+
+	var res WANProbeResult
+	if s.wan != nil {
+		res = s.wan.Probe(ctx, wanIface)
+	}
+
+	s.mu.Lock()
+	s.wanHistory = append(s.wanHistory, wanProbeSample{up: res.Up, latencyMs: res.LatencyMs})
+	if len(s.wanHistory) > wanHistoryWindow {
+		s.wanHistory = s.wanHistory[len(s.wanHistory)-wanHistoryWindow:]
+	}
+
+	var upCount int
+	var jitterSum float64
+	var jitterPairs int
+	var prevLat float64
+	hasPrevLat := false
+
+	for _, h := range s.wanHistory {
+		if h.up {
+			upCount++
+			if hasPrevLat {
+				jitterSum += math.Abs(h.latencyMs - prevLat)
+				jitterPairs++
+			}
+			prevLat = h.latencyMs
+			hasPrevLat = true
+		}
+	}
+
+	total := len(s.wanHistory)
+	uptimePct := 0.0
+	lossPct := 0.0
+	if total > 0 {
+		uptimePct = float64(upCount) * 100.0 / float64(total)
+		lossPct = float64(total-upCount) * 100.0 / float64(total)
+	}
+	jitterMs := 0.0
+	if jitterPairs > 0 {
+		jitterMs = jitterSum / float64(jitterPairs)
+	}
+
+	prevV4 := s.lastWANIPv4
+	prevV6 := s.lastWANIPv6
+	ipChanged := false
+	if res.IPv4 != "" {
+		if s.lastWANIPv4 != "" && s.lastWANIPv4 != res.IPv4 {
+			ipChanged = true
+		}
+		s.lastWANIPv4 = res.IPv4
+	}
+	if res.IPv6 != "" {
+		if s.lastWANIPv6 != "" && s.lastWANIPv6 != res.IPv6 {
+			ipChanged = true
+		}
+		s.lastWANIPv6 = res.IPv6
+	}
+
+	snap := WANHealthSnapshot{
+		Up:            res.Up,
+		Interface:     wanIface,
+		IPv4:          s.lastWANIPv4,
+		IPv6:          s.lastWANIPv6,
+		PrevIPv4:      prevV4,
+		PrevIPv6:      prevV6,
+		IPChanged:     ipChanged,
+		LatencyMs:     res.LatencyMs,
+		JitterMs:      jitterMs,
+		PacketLossPct: lossPct,
+		UptimePct:     uptimePct,
+		LastChecked:   now,
+		LastError:     res.Err,
+	}
+	s.wanHealth = snap
+	s.overview.WAN = snap
+	s.mu.Unlock()
+
+	if s.bus != nil {
+		s.bus.Publish(bus.Event{
+			Type:      bus.EventWANHealth,
+			Timestamp: now,
+			Payload:   snap,
+		})
+	}
+	return snap
+}
+
+func (s *Service) buildDeviceIndex(st *model.DesiredState, leases []model.Lease, discovered []model.DiscoveredDevice) (map[string]string, map[string]*deviceMeta) {
+	ipToDev := make(map[string]string)
+	macToDev := make(map[string]string)
+	devs := make(map[string]*deviceMeta, len(st.Devices))
+
+	for _, d := range st.Devices {
+		meta := &deviceMeta{
+			id:          d.ID,
+			hostname:    d.Hostname,
+			displayName: d.DisplayName,
+			groups:      append([]string{}, d.Groups...),
+		}
+		if len(d.MACs) > 0 {
+			meta.mac = strings.ToLower(d.MACs[0])
+		}
+		for _, m := range d.MACs {
+			macToDev[strings.ToLower(m)] = d.ID
+		}
+		for _, r := range d.Reservations {
+			if r.IPv4 != "" {
+				ipToDev[r.IPv4] = d.ID
+				if meta.ipv4 == "" {
+					meta.ipv4 = r.IPv4
+				}
+			}
+		}
+		if s.isDeviceOnline != nil && s.isDeviceOnline(d.ID) {
+			meta.online = true
+		}
+		devs[d.ID] = meta
+	}
+
+	// Enrich from active leases
+	for _, l := range leases {
+		if l.State != "active" && l.State != "" {
+			continue
+		}
+		devID := l.DeviceID
+		if devID == "" && l.MAC != "" {
+			devID = macToDev[strings.ToLower(l.MAC)]
+		}
+		if devID == "" {
+			if l.MAC != "" {
+				devID = strings.ToLower(l.MAC)
+			} else {
+				devID = l.IP
+			}
+		}
+		meta, ok := devs[devID]
+		if !ok {
+			meta = &deviceMeta{
+				id:       devID,
+				hostname: l.Hostname,
+				mac:      strings.ToLower(l.MAC),
+				groups:   []string{},
+			}
+			devs[devID] = meta
+		}
+		if l.Family == 6 || strings.Contains(l.IP, ":") {
+			if meta.ipv6 == "" {
+				meta.ipv6 = l.IP
+			}
+		} else if meta.ipv4 == "" {
+			meta.ipv4 = l.IP
+		}
+		if l.IP != "" {
+			ipToDev[l.IP] = devID
+		}
+	}
+
+	// Enrich from discovered devices
+	for _, d := range discovered {
+		mac := strings.ToLower(d.MAC)
+		devID := d.DeviceID
+		if devID == "" {
+			devID = macToDev[mac]
+		}
+		if devID == "" {
+			devID = mac
+		}
+		meta, ok := devs[devID]
+		if !ok {
+			host := d.ObservedHostname
+			if host == "" {
+				host = mac
+			}
+			meta = &deviceMeta{
+				id:       devID,
+				hostname: host,
+				mac:      mac,
+				groups:   []string{},
+			}
+			devs[devID] = meta
+		}
+		if d.Online {
+			meta.online = true
+		}
+		if d.LastSeen.After(meta.lastSeen) {
+			meta.lastSeen = d.LastSeen
+		}
+		if d.LastIPv4 != "" {
+			ipToDev[d.LastIPv4] = devID
+			if meta.ipv4 == "" {
+				meta.ipv4 = d.LastIPv4
+			}
+		}
+		if d.LastIPv6 != "" {
+			ipToDev[d.LastIPv6] = devID
+			if meta.ipv6 == "" {
+				meta.ipv6 = d.LastIPv6
+			}
+		}
+	}
+
+	return ipToDev, devs
+}
+
+func extractLANPrefixes(st *model.DesiredState) ([]netip.Prefix, map[string]struct{}) {
+	var pfxs []netip.Prefix
+	gateways := make(map[string]struct{})
+	for _, n := range st.Networks {
+		if !n.Enabled {
+			continue
+		}
+		if n.IPv4Gateway != "" {
+			gateways[n.IPv4Gateway] = struct{}{}
+		}
+		if n.IPv4CIDR != "" {
+			if p, err := netip.ParsePrefix(n.IPv4CIDR); err == nil {
+				pfxs = append(pfxs, p.Masked())
+			}
+		}
+		if n.IPv6Prefix != "" {
+			if p, err := netip.ParsePrefix(n.IPv6Prefix); err == nil {
+				pfxs = append(pfxs, p.Masked())
+			}
+		}
+	}
+	return pfxs, gateways
+}
+
+func resolveIPToDevice(ip string, ipToDev map[string]string, devIndex map[string]*deviceMeta, lanPrefixes []netip.Prefix, gatewayIPs map[string]struct{}) string {
+	if ip == "" {
+		return ""
+	}
+	if id, ok := ipToDev[ip]; ok {
+		return id
+	}
+	if _, isGW := gatewayIPs[ip]; isGW {
+		return ""
+	}
+	// If the IP belongs to a configured LAN subnet but wasn't in leases/registry yet,
+	// attribute it by IP so LAN client traffic is never silently dropped.
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	for _, p := range lanPrefixes {
+		if p.Contains(addr) {
+			ipToDev[ip] = ip
+			if _, exists := devIndex[ip]; !exists {
+				meta := &deviceMeta{
+					id:       ip,
+					hostname: ip,
+					groups:   []string{},
+				}
+				if addr.Is4() {
+					meta.ipv4 = ip
+				} else {
+					meta.ipv6 = ip
+				}
+				devIndex[ip] = meta
+			}
+			return ip
+		}
+	}
+	return ""
+}
+
+func (s *Service) prometheusDeps() metrics.PrometheusDeps {
+	return metrics.PrometheusDeps{
+		DNS: func() *metrics.DNSMetrics {
+			if s.dnsSummaryFn == nil {
+				return nil
+			}
+			d := s.dnsSummaryFn()
+			out := &metrics.DNSMetrics{
+				TotalQueries:   d.TotalQueries,
+				BlockedQueries: d.BlockedQueries,
+				CachedQueries:  d.CachedQueries,
+				LocalQueries:   d.LocalQueries,
+				ErrorQueries:   d.ErrorQueries,
+				AvgLatencyMs:   d.AvgLatencyMs,
+			}
+			for _, u := range d.Upstreams {
+				out.Upstreams = append(out.Upstreams, metrics.DNSUpstreamMetric{
+					Address:      u.Address,
+					Protocol:     u.Protocol,
+					Healthy:      u.Healthy,
+					AvgLatencyMs: u.AvgLatencyMs,
+				})
+			}
+			return out
+		},
+		DHCPPools: func() []metrics.DHCPPoolMetric {
+			if s.dhcpPoolsFn == nil {
+				return nil
+			}
+			pools := s.dhcpPoolsFn()
+			out := make([]metrics.DHCPPoolMetric, 0, len(pools))
+			for _, p := range pools {
+				out = append(out, metrics.DHCPPoolMetric{
+					NetworkID:   p.NetworkID,
+					NetworkName: p.NetworkName,
+					PoolName:    p.PoolName,
+					Total:       p.Total,
+					Used:        p.Used,
+					Percent:     p.Percent,
+				})
+			}
+			return out
+		},
+		WAN: func() *metrics.WANMetric {
+			s.mu.RLock()
+			w := s.wanHealth
+			s.mu.RUnlock()
+			if w.Interface == "" && w.LastChecked.IsZero() {
+				return nil
+			}
+			return &metrics.WANMetric{
+				Interface:     w.Interface,
+				Up:            w.Up,
+				LatencyMs:     w.LatencyMs,
+				JitterMs:      w.JitterMs,
+				PacketLossPct: w.PacketLossPct,
+			}
+		},
+		Interfaces: func() []metrics.InterfaceMetric {
+			s.mu.RLock()
+			ifaces := append([]InterfaceStats(nil), s.hostHealth.Interfaces...)
+			s.mu.RUnlock()
+			out := make([]metrics.InterfaceMetric, 0, len(ifaces))
+			for _, i := range ifaces {
+				out = append(out, metrics.InterfaceMetric{
+					Name:      i.Name,
+					RxBytes:   i.RxBytes,
+					TxBytes:   i.TxBytes,
+					RxPackets: i.RxPackets,
+					TxPackets: i.TxPackets,
+					RxBps:     i.RxBps,
+					TxBps:     i.TxBps,
+				})
+			}
+			return out
+		},
+		Devices: func() []metrics.DeviceMetric {
+			s.mu.RLock()
+			devs := append([]DeviceTrafficStats(nil), s.deviceStats...)
+			s.mu.RUnlock()
+			out := make([]metrics.DeviceMetric, 0, len(devs))
+			for _, d := range devs {
+				out = append(out, metrics.DeviceMetric{
+					DeviceID:     d.DeviceID,
+					Hostname:     d.Hostname,
+					Online:       d.Online,
+					TotalRxBytes: d.TotalRxBytes,
+					TotalTxBytes: d.TotalTxBytes,
+					RxBps:        d.RxBps,
+					TxBps:        d.TxBps,
+				})
+			}
+			return out
+		},
+		Host: func() *metrics.HostMetric {
+			s.mu.RLock()
+			h := s.hostHealth
+			s.mu.RUnlock()
+			if h.SampledAt.IsZero() {
+				return nil
+			}
+			return &metrics.HostMetric{
+				CPUPct:         h.CPUPct,
+				MemUsedBytes:   h.MemUsedBytes,
+				MemTotalBytes:  h.MemTotalBytes,
+				DiskUsedBytes:  h.DiskUsedBytes,
+				DiskTotalBytes: h.DiskTotalBytes,
+				Load1:          h.Load1,
+			}
+		},
+		DBSize: func() int64 {
+			if s.stores == nil || s.stores.Telemetry == nil {
+				return 0
+			}
+			return s.stores.Telemetry.SizeBytes()
+		},
+	}
+}
+
+func bytesToBps(deltaBytes uint64, dtSec float64) float64 {
+	if dtSec <= 0 || deltaBytes == 0 {
+		return 0
+	}
+	return float64(deltaBytes) * 8.0 / dtSec
+}
+
+func protoToString(p uint8) string {
+	switch p {
+	case 6:
+		return "tcp"
+	case 17:
+		return "udp"
+	case 1:
+		return "icmp"
+	case 58:
+		return "icmpv6"
+	default:
+		return strconv.Itoa(int(p))
+	}
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]string(nil), in...)
+}

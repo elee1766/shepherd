@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/elee1766/shepherd/pkg/model"
-	"github.com/elee1766/shepherd/pkg/registry"
+	"github.com/elee1766/shepherd/pkg/control/registry"
 )
 
 const jellyKea4Fixture = `{
